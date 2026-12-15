@@ -1,0 +1,131 @@
+# Multi-Agent Memory Feature Walkthroughs
+
+This walkthrough guides reviewers through TachikomaTap's five core user-facing flows from trigger to observable outcome, including concurrency conflicts, backpressure, retries, and graceful degradation.
+
+> **Status note:** This repository currently contains architecture and workflow documentation only. Behavior test paths listed in the traceability table at the end identify the planned tests to be linked when the corresponding implementation PRs land.
+
+## Shared Starting Conditions
+
+- One `tachikoma-tap` Rust daemon is running with Streamable HTTP MCP enabled (`http://127.0.0.1:8787/mcp`).
+- All three local models are preloaded in server process memory:
+  - Full-modality `EmbeddingGemma 2` (740M: text + vision + audio, BF16/FP32, L2-normalized 768-dim).
+  - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone + `projector.safetensors`).
+  - Local multimodal summarization and media-description LLM.
+- PostgreSQL is reachable with `pgvector` and a native BM25 index enabled; the local content-addressed blob directory is writable.
+- The pure in-process blackboard starts empty.
+- Concurrent MCP agents (`agent-planner`, `agent-debugger`, `agent-reviewer`) connect under `namespace = "tachikoma-repo"`, `session_id = "sess-42"`.
+
+---
+
+## Flow 1: Real-Time Multi-Agent Context Sync on the In-Process Blackboard
+
+- **Trigger:** `agent-debugger` discovers an operational fact and publishes it to the live session blackboard; `agent-reviewer` pulls incremental updates.
+- **Steps:**
+  1. `agent-debugger` invokes `blackboard_put` with `(namespace: "tachikoma-repo", session_id: "sess-42", topic: "pgvector-index", key: "hnsw-metric", expected_version: 0, ttl_seconds: 1800)`.
+  2. `tachikoma-mcp` validates payload and inline attachment byte limits, then delegates to `tachikoma-blackboard::put_cas`.
+  3. `tachikoma-blackboard` stores version `1`, increments `session_cursor` to `1`, and emits a non-blocking consolidation evaluation check.
+  4. `agent-reviewer` invokes `blackboard_sync` with `since_cursor: 0`.
+- **Success criteria:**
+  - `blackboard_put` returns `{ entry_id, version: 1, session_cursor: 1, expires_at }` in memory latency without waiting for PostgreSQL or model inference.
+  - `blackboard_sync` returns the version-`1` entry and `next_cursor: 1`; a subsequent call with `since_cursor: 1` returns an empty entry list.
+- **Failure and edge outcomes visible to callers:**
+  - **Concurrent write conflict:** if `agent-planner` submits `blackboard_put` on the same key with `expected_version: 0`, the call fails with `CONFLICT_VERSION_MISMATCH { expected: 0, actual: 1 }`; version `1` remains intact until the caller syncs and retries with `expected_version: 1`.
+  - **Oversized inline attachment:** attaching a raw video or multi-MB image inline fails synchronously with `MEDIA_PAYLOAD_TOO_LARGE` before entering blackboard RAM.
+  - **Daemon restart:** restarting `tachikoma-tap` wipes all blackboard state; `blackboard_sync(since_cursor: 0)` returns empty entries with `next_cursor: 0`, while already-internalized PostgreSQL memories remain intact.
+
+---
+
+## Flow 2: Direct Multimodal Memory Save and Transactional Document Replacement
+
+- **Trigger:** `agent-planner` invokes `memory_save` with a Markdown design note and an attached PNG architecture diagram (or 16 kHz audio memo).
+- **Steps:**
+  1. `tachikoma-mcp` validates MIME type, byte/duration/frame bounds, and metadata schema, then enqueues a `direct_ingest` job in `memory_jobs` and returns `{ job_id, document_id, status: "queued" }`.
+  2. `tachikoma-rag` persists the raw PNG to the local content-addressed blob directory and records its metadata (`sha256`, `storage_uri`, dimensions) for `media_assets`.
+  3. The local multimodal LLM runs `describe_media` to produce a Markdown description/table extraction (`media_caption`).
+  4. `tachikoma-rag` performs recursive Parent-Child chunking on the Markdown text (tracking `heading_path`, `chunk_order`, `overlap_prefix_len`), prepares child chunks for both text and the attached diagram, pre-tokenizes CJK + Latin terms into `lexical_tokens`, and embeds all child chunks in one unified 768-dim space via full-modality `EmbeddingGemma 2` (text chunks with `title: ... | text: ...`; diagram chunk without text task prefix).
+  5. `tachikoma-store-pg` commits `documents`, `media_assets`, `parent_chunks`, and `child_chunks` in a single PostgreSQL transaction, replacing any previous chunks for `(namespace, source_id)` if `content_hash` changed, and marks `memory_jobs.status = "succeeded"`.
+- **Success criteria:**
+  - `memory_job_status(job_id)` transitions `queued -> running -> succeeded` with the committed `document_id`.
+  - Re-saving the same `source_id` with identical content is idempotent; re-saving updated content replaces prior chunks atomically without leaving stale vectors or BM25 entries.
+- **Failure and retry outcomes visible to callers:**
+  - **Invalid media input:** unsupported MIME types or oversized assets fail synchronously at `memory_save` with `UNSUPPORTED_MEDIA_FORMAT` or `MEDIA_PAYLOAD_TOO_LARGE` (no job created, no blob written).
+  - **Queue saturation:** if the bounded ingestion queue is full, `memory_save` fails synchronously with `JOB_QUEUE_SATURATED` so callers can back off.
+  - **Transient storage or inference failure:** the worker marks the job `retry_pending` with bounded exponential backoff; once attempts are exhausted, `memory_job_status` reports `status: "failed"` with `error` diagnostics and no partial document rows committed.
+
+---
+
+## Flow 3: Automatic Blackboard Summarization into Long-Term Memory
+
+- **Trigger:** Live blackboard activity in `sess-42` crosses a consolidation threshold (entry/token count, idle timeout, pre-TTL expiration of tagged entries, or explicit `blackboard_flush`).
+- **Steps:**
+  1. `tachikoma-blackboard` emits a `ConsolidationTrigger` for `(namespace: "tachikoma-repo", session_id: "sess-42")`.
+  2. `ConsolidationWorker` snapshots unconsolidated entries up to `high_watermark_cursor` and creates a `blackboard_consolidate` job in `memory_jobs`.
+  3. Under low-priority inference scheduling (yielding to live `memory_query` calls), the local multimodal LLM runs `summarize_blackboard` to distill durable decisions, facts, tags, and referenced media into a `DistilledMemory` document.
+  4. The distilled document runs through the same Parent-Child chunking, full-modality `EmbeddingGemma 2` embedding, CJK lexical tokenization, and transactional PostgreSQL upsert as Flow 2 (using `source_kind = "blackboard_summary"`).
+  5. After PostgreSQL commit, `ConsolidationWorker` advances `consolidated_cursor` on the blackboard and marks the job `succeeded`.
+- **Success criteria:**
+  - Live `blackboard_put` / `blackboard_sync` latency stays unaffected while summarization executes in the background.
+  - Once `succeeded`, agents in later sessions (or after a daemon restart) retrieve the distilled decisions from long-term memory with provenance pointing to `blackboard:sess-42:...`.
+- **Failure and retry outcomes visible to callers:**
+  - **Malformed LLM output or temporary inference failure:** the job enters `retry_pending` (bounded retries) without advancing `consolidated_cursor`, preserving unconsolidated blackboard entries for the next attempt unless TTL expires first.
+  - **Exhausted retries:** `memory_job_status` reports `status: "failed"` with diagnostic reason; an agent can re-trigger manually via `blackboard_flush` while the entries are still live.
+
+---
+
+## Flow 4: Agent-Driven Exact Lookup and Dual-Tier Hybrid Text Query
+
+- **Trigger:** `agent-reviewer` queries TachikomaTap via `memory_query`, choosing either deterministic metadata lookup or dual-tier hybrid RAG retrieval.
+
+### Path A — Exact Metadata / ID Lookup (`mode: "metadata_exact"`)
+- **Steps:** Agent calls `memory_query(scope: "long_term", mode: "metadata_exact", filters: { metadata: { ticket_id: "TT-104" } })`.
+- **Success criteria:** `tachikoma-store-pg` resolves matching parent passages directly via indexed metadata filters without calling `EmbeddingGemma 2` or `jina-reranker-v3.5`.
+
+### Path B — Dual-Tier Hybrid Text Query (`scope: "both", mode: "hybrid", query_modality: "text", rerank: true`)
+- **Steps:**
+  1. `tachikoma-rag` executes short-term blackboard lookup and long-term hybrid retrieval in parallel.
+  2. Long-term retrieval encodes the text query with `EmbeddingGemma 2` (`task: search result | query: ...`), fetches BM25 Top-50 (over text + `media_caption`) and `pgvector` `<#>` Top-50 (over all modalities in the shared 768-dim space), and merges candidates via RRF (`k = 60`).
+  3. `jina-reranker-v3.5` scores the merged Top-50 candidate texts and `media_caption` surrogates in one LBNL listwise pass and selects Top-K.
+  4. `tachikoma-rag` maps child hits to parents (deduplicating repeated parent hits), stitches overlapping adjacent chunks using `overlap_prefix_len`, wraps each passage in `<memory_block ...>` delimiters, sorts blocks in **ascending relevance order (highest score at the tail)**, and attaches original `media_attachments[]` for any hit linked to `media_assets`.
+- **Success criteria:**
+  - Response clearly distinguishes `tier="short_term"` live blackboard entries from `tier="long_term"` internalized blocks.
+  - Multimodal matches (e.g., Flow 2's PNG diagram) return both their text caption block and the original image attachment reference.
+  - Highest-relevance block appears last in `formatted_context`.
+- **Failure and degradation outcomes visible to callers:**
+  - **Reranker runtime failure (e.g., OOM on oversized batch):** `tachikoma-rag` retries with a reduced candidate window or falls back to RRF ordering, returning `degraded: true` and `degradation_reason: "reranker_unavailable"` so the agent knows reranking did not run.
+
+---
+
+## Flow 5: Cross-Modal Non-Text Query (Image, Audio, or Video)
+
+- **Trigger:** An agent calls `memory_query` with `scope: "long_term"`, `query_modality: "image"` (or `"audio"` / `"video"`), and a `query_attachments[]` item.
+- **Steps:**
+  - **Default path (`enable_query_captioning: false`, no companion `query` text):**
+    1. `tachikoma-models` validates and normalizes the query media and encodes it directly via full-modality `EmbeddingGemma 2` (omitting text task prefixes).
+    2. `tachikoma-store-pg` runs metadata-filtered `pgvector` `<#>` similarity search across all stored modalities (text, images, audio, video).
+    3. Text-only BM25 and text-only `jina-reranker-v3.5` are skipped cleanly.
+  - **Opt-in caption-assisted path (`enable_query_captioning: true` or companion `query` text supplied):**
+    1. The local multimodal LLM generates a text surrogate for the query media (or uses the caller's companion text), enabling full BM25 + cross-modal `pgvector` RRF fusion and `jina-reranker-v3.5` listwise reranking.
+- **Success criteria:**
+  - Default path returns cross-modal hits with `degraded: false` and `rerank_skipped_reason: "non_text_query_without_text_surrogate"`.
+  - Caption-assisted path returns hybrid + listwise-reranked results with `rerank_skipped_reason: null`.
+- **Failure outcomes visible to callers:**
+  - Calling `mode: "lexical_bm25"` with a pure non-text query and `enable_query_captioning: false` fails synchronously with `INVALID_QUERY_ROUTING`.
+
+---
+
+## Behavior Test Traceability (Planned)
+
+| Walkthrough Flow | Target Implementation PR | Planned Behavior Test Suite |
+| --- | --- | --- |
+| Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-and-mcp-core` | `crates/tachikoma-mcp/tests/blackboard_sync.rs` |
+| Flow 2: Direct multimodal save & atomic replacement | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/multimodal_ingest.rs` |
+| Flow 3: Background LLM auto-summarization & retry | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/blackboard_consolidation.rs` |
+| Flow 4: Exact metadata & dual-tier hybrid text query | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/hybrid_query.rs` |
+| Flow 5: Cross-modal non-text query & reranker skip | `feat/local-model-runtime` + `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/cross_modal_query.rs` |
+
+## Related Documents
+
+- [Architecture Overview](../architecture/overview.md)
+- [Memory Tiers, Storage, and RAG Pipeline](../architecture/memory-and-rag.md)
+- [Local Full-Modality Models and MCP Contract](../architecture/local-models-and-mcp.md)
+- [Feature Record: Multi-Agent Dual-Tier RAG Memory](../feature-record/multi-agent-rag-memory.md)

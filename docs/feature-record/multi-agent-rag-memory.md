@@ -468,7 +468,7 @@ No `docs/architecture/` or `docs/feature-walkthroughs/` pages exist yet in the r
 
 <!-- Start empty. For each substantive amendment, append the next numbered entry (distinguishing proposed vs. approved). Use the same three subjects as the initial plan; include only those affected. -->
 
-### [001]: Load full-modality local model runtime in-process (Proposed)
+### [001]: Load full-modality local model runtime in-process (Approved)
 
 Supersedes the text-only `EmbeddingGemma 2` (270M) and text-only `Summarizer` baseline in [1. Initial plan](#1-initial-plan) based on review feedback requiring the local model runtime to load all modalities from v1.
 
@@ -572,7 +572,11 @@ Supersedes the text-only `EmbeddingGemma 2` (270M) and text-only `Summarizer` ba
         ADD COLUMN media_caption  TEXT;                           -- LLM-generated description indexed into lexical_tokens & reranker
     ```
   - **`tachikoma-mcp` contract delta:** `blackboard_put` and `memory_save` accept optional `attachments[]` (inline base64 under size limit or local blob URI); `memory_query` adds `query_modality`, `query_attachments[]`, and `enable_query_captioning` (default `false`), and `QueryResponse` returns original `media_attachments[]` alongside `<memory_block>` results plus optional `rerank_skipped_reason`.
-  - **Follow-up PR split & Phase 3 doc alignment:** full-modality model loading moves into `feat/local-model-runtime`, multimodal asset storage and captioning move into `feat/postgres-hybrid-rag`, and `feat/rag-eval-and-extensions` narrows to Contextual Retrieval and RAG evaluation metrics. Phase 3 long-lived docs (`docs/architecture/*.md` and `docs/feature-walkthroughs/multi-agent-memory-flows.md`) will incorporate this amendment upon approval.
+  - **Follow-up PR split & Phase 3 doc alignment:** full-modality model loading moves into `feat/local-model-runtime`, multimodal asset storage and captioning move into `feat/postgres-hybrid-rag`, and `feat/rag-eval-and-extensions` narrows to Contextual Retrieval and RAG evaluation metrics. Long-lived architecture and walkthrough pages materialized under this approved design:
+    - [Architecture Overview](../architecture/overview.md)
+    - [Memory Tiers, Storage, and RAG Pipeline](../architecture/memory-and-rag.md)
+    - [Local Full-Modality Models and MCP Contract](../architecture/local-models-and-mcp.md)
+    - [Multi-Agent Memory Feature Walkthroughs](../feature-walkthroughs/multi-agent-memory-flows.md)
 
 - **Rejected alternatives and reasons:**
   - **Loading only the 270M text backbone of `EmbeddingGemma 2` in v1 (supersedes [1. Initial plan](#1-initial-plan)):** rejected per reviewer requirement to support full-modality local inference from the start, avoiding later breaking rewrites across `Embedder`, `child_chunks`, and MCP schemas and enabling native cross-modal search in the shared 768-dim space immediately.
