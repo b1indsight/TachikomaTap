@@ -467,3 +467,114 @@ No `docs/architecture/` or `docs/feature-walkthroughs/` pages exist yet in the r
 ## 2. PR change timeline
 
 <!-- Start empty. For each substantive amendment, append the next numbered entry (distinguishing proposed vs. approved). Use the same three subjects as the initial plan; include only those affected. -->
+
+### [001]: Load full-modality local model runtime in-process (Proposed)
+
+Supersedes the text-only `EmbeddingGemma 2` (270M) and text-only `Summarizer` baseline in [1. Initial plan](#1-initial-plan) based on review feedback requiring the local model runtime to load all modalities from v1.
+
+- **Acceptance demo:**
+  - **Multimodal ingestion and cross-modal text retrieval (aligns with [blog §1.1](https://blog.b1indsight.dev/posts/2026_rag/#11-文档处理)):** `agent-planner` calls `memory_save` with a Markdown note plus a PNG architecture diagram (or 16 kHz audio memo / short video clip). The ingestion worker stores the raw asset in the content-addressed local blob store (recorded in `media_assets`), encodes the media directly into the unified 768-dim vector space using full-modality `EmbeddingGemma 2` (without text task prefixes), and invokes the in-process multimodal local LLM to generate a structured `media_caption` (converting tables/charts to Markdown when possible) indexed into BM25 `lexical_tokens`. When `agent-reviewer` runs `memory_query` with `scope: "long_term", mode: "hybrid", query_modality: "text"`, the diagram/audio chunk is recalled via both cross-modal `pgvector` similarity and BM25 on `media_caption`, reranked by text-only `jina-reranker-v3.5` using its `media_caption` surrogate, and returned with both its `<memory_block>` metadata/caption and the original `media_attachments[]` reference so the calling agent can inspect the original image/media directly.
+  - **Pure non-text query routing:** when an agent calls `memory_query` with `query_modality: "image"` (or `"audio"` / `"video"`) and no companion text `query`, the server encodes the query media natively via full-modality `EmbeddingGemma 2`, runs metadata-filtered cross-modal `pgvector` retrieval, skips text-only BM25 and text-only `jina-reranker-v3.5`, and returns `degraded: false, rerank_skipped_reason: "non_text_query_without_text_surrogate"` (unless the caller also passes a companion text `query` or sets `enable_query_captioning: true` to synthesize a text query surrogate via the local multimodal LLM before hybrid+rerank).
+  - **Media validation boundary:** submitting an unsupported MIME type or an asset exceeding configured limits (max image bytes, max audio duration ~5.5 min per 8K chunk window, or max video frames) fails deterministically before tensor allocation with `UNSUPPORTED_MEDIA_FORMAT` or `MEDIA_PAYLOAD_TOO_LARGE`.
+
+- **Cross-module interface and behavior:**
+  - **`tachikoma-models` (full-modality in-process runtime):**
+    - **`EmbeddingGemma 2` (full 740M load, Apache 2.0):** loads all three modular components in process memory—**270M text/code backbone + 170M vision encoder + 300M audio encoder** (~1.5 GB in BF16)—sharing one 8,192-token window and one L2-normalized 768-dim vector space. Precision remains **BF16 or FP32** (never FP16). Input normalization at the model boundary: images (JPEG/PNG/WebP; default 280 tokens/image, configurable 70–1,120), video (default 1 fps frame sampling, ~140 tokens/frame), audio (resampled to mono 16 kHz from 16–48 kHz sources, ~25 tokens/sec). Asymmetric task prefixes (`task: search result | query: ...` and `title: {title|none} | text: ...`) apply to **pure text only**; non-text inputs omit text prefixes.
+    - **Local multimodal LLM (`Summarizer`):** loads an in-process multimodal (text + vision + audio) local instruct checkpoint (configured via local model path) responsible for both blackboard auto-summarization (including referenced media attachments) and ingestion-time media OCR/captioning/transcription (`describe_media`).
+    - **`jina-reranker-v3.5` (strictly text-only boundary):** remains a text-only Qwen3-0.6B LBNL listwise reranker + `projector.safetensors` (`CC-BY-NC-4.0`). Multimodal candidates enter reranking via their `media_caption` text surrogate when a text query is available; pure non-text queries without text surrogates bypass `jina-reranker-v3.5` cleanly.
+    - **Inference Resource Governor:** accounts for resident RAM/VRAM across all three `EmbeddingGemma 2` encoders (740M) + `jina-reranker-v3.5` (0.6B) + multimodal summarizer, runs media decoding/resampling on bounded blocking worker threads before GPU/CPU tensor allocation, and preserves interactive query preemption over background captioning/summarization.
+  - **`tachikoma-core` revised trait contracts:**
+    ```rust
+    pub enum MediaModality {
+        Image,
+        Audio,
+        Video,
+    }
+
+    pub struct MediaAssetRef {
+        pub asset_id: AssetId,
+        pub modality: MediaModality,
+        pub mime_type: String,
+        pub storage_uri: String,
+        pub byte_size: u64,
+    }
+
+    pub enum ModalityPart {
+        Text(String),
+        Image { mime_type: String, bytes: Vec<u8>, token_budget: Option<u32> },
+        Audio { mime_type: String, pcm_16k_mono: Vec<f32> },
+        VideoFrames { fps: f32, frames_rgb_bytes: Vec<Vec<u8>> },
+    }
+
+    pub struct ModalityInput {
+        /// Used only for pure-text document framing ("title: {title|none} | text: ...").
+        pub title: Option<String>,
+        pub parts: Vec<ModalityPart>,
+    }
+
+    pub struct MediaDescription {
+        pub caption_markdown: String,
+        pub extracted_tags: Vec<String>,
+    }
+
+    #[async_trait]
+    pub trait Embedder: Send + Sync {
+        fn dimension(&self) -> usize;
+        /// Encodes text (with query task prefix) or non-text/mixed query modalities
+        /// into the unified L2-normalized 768-dim space.
+        async fn embed_query(&self, input: &ModalityInput) -> Result<Vec<f32>, ModelError>;
+        /// Encodes text (with title prefix) or non-text/mixed document chunks
+        /// into the unified L2-normalized 768-dim space.
+        async fn embed_documents(
+            &self,
+            inputs: &[ModalityInput],
+        ) -> Result<Vec<Vec<f32>>, ModelError>;
+    }
+
+    #[async_trait]
+    pub trait Summarizer: Send + Sync {
+        async fn summarize_blackboard(
+            &self,
+            batch: &SummarizationBatch,
+        ) -> Result<DistilledMemory, ModelError>;
+        /// Generates textual OCR/table/audio/video descriptions for BM25 indexing
+        /// and text-only reranking while preserving the original media asset.
+        async fn describe_media(
+            &self,
+            media: &ModalityPart,
+            context_hint: Option<&str>,
+        ) -> Result<MediaDescription, ModelError>;
+    }
+    ```
+  - **`tachikoma-blackboard` boundary delta:** `BlackboardEntry` adds optional `attachments: Vec<BlackboardAttachment>` with strict per-entry and global in-memory byte limits; inline bytes are allowed only under a small cap (e.g., screenshots/snippets), while larger media must reference content-addressed local blob URIs so pure process memory remains bounded.
+  - **`tachikoma-store-pg` schema delta:**
+    ```sql
+    -- Metadata and content-addressed storage handles for raw multimodal assets
+    CREATE TABLE media_assets (
+        asset_id        UUID PRIMARY KEY,
+        namespace       TEXT NOT NULL,
+        modality        TEXT NOT NULL,            -- 'image' | 'audio' | 'video'
+        mime_type       TEXT NOT NULL,
+        byte_size       BIGINT NOT NULL,
+        sha256          TEXT NOT NULL,
+        storage_uri     TEXT NOT NULL,            -- local content-addressed blob path/URI
+        duration_ms     INTEGER,
+        width           INTEGER,
+        height          INTEGER,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (namespace, sha256)
+    );
+
+    -- Extensions to child_chunks for multimodal embeddings and text surrogates
+    ALTER TABLE child_chunks
+        ADD COLUMN modality       TEXT NOT NULL DEFAULT 'text',  -- 'text' | 'image' | 'audio' | 'video' | 'mixed'
+        ADD COLUMN asset_id       UUID REFERENCES media_assets(asset_id) ON DELETE SET NULL,
+        ADD COLUMN media_caption  TEXT;                           -- LLM-generated description indexed into lexical_tokens & reranker
+    ```
+  - **`tachikoma-mcp` contract delta:** `blackboard_put` and `memory_save` accept optional `attachments[]` (inline base64 under size limit or local blob URI); `memory_query` adds `query_modality`, `query_attachments[]`, and `enable_query_captioning` (default `false`), and `QueryResponse` returns original `media_attachments[]` alongside `<memory_block>` results plus optional `rerank_skipped_reason`.
+  - **Follow-up PR split & Phase 3 doc alignment:** full-modality model loading moves into `feat/local-model-runtime`, multimodal asset storage and captioning move into `feat/postgres-hybrid-rag`, and `feat/rag-eval-and-extensions` narrows to Contextual Retrieval and RAG evaluation metrics. Phase 3 long-lived docs (`docs/architecture/*.md` and `docs/feature-walkthroughs/multi-agent-memory-flows.md`) will incorporate this amendment upon approval.
+
+- **Rejected alternatives and reasons:**
+  - **Loading only the 270M text backbone of `EmbeddingGemma 2` in v1 (supersedes [1. Initial plan](#1-initial-plan)):** rejected per reviewer requirement to support full-modality local inference from the start, avoiding later breaking rewrites across `Embedder`, `child_chunks`, and MCP schemas and enabling native cross-modal search in the shared 768-dim space immediately.
+  - **Adding a fourth dedicated visual reranker (e.g., `jina-reranker-m0`) alongside `jina-reranker-v3.5`:** rejected because a fourth resident local model would significantly increase RAM/VRAM contention alongside full-modality `EmbeddingGemma 2` (740M) and the local multimodal LLM; generating `media_caption` surrogates via the already-loaded multimodal LLM feeds both BM25 and `jina-reranker-v3.5` while still returning original raw media to the calling agent.
+  - **Storing raw image/audio/video binary blobs inside PostgreSQL `BYTEA` columns or unbounded blackboard RAM:** rejected because large media blobs inflate PostgreSQL WAL/vacuum overhead and risk OOMing the pure in-process blackboard; storing content-addressed local blob URIs in `media_assets` with strict inline byte caps preserves transactional metadata without bloating database pages or process memory.
