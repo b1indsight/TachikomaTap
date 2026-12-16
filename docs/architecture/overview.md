@@ -1,0 +1,71 @@
+# TachikomaTap Architecture Overview
+
+TachikomaTap is a single-daemon Rust MCP server providing shared external memory for multi-agent systems. It combines a volatile, sub-millisecond **pure in-process memory blackboard** for live context synchronization with a durable **PostgreSQL + `pgvector` + BM25** long-term knowledge store modeled on the hybrid RAG architecture in [2026的RAG](https://blog.b1indsight.dev/posts/2026_rag/). All machine learning inference—embeddings, listwise reranking, and multimodal summarization/captioning—runs locally inside the server process.
+
+## System Topology
+
+```mermaid
+flowchart LR
+    A1["Agent A (MCP Client)"] -->|Streamable HTTP| MCP["tachikoma-mcp"]
+    A2["Agent B (MCP Client)"] -->|Streamable HTTP| MCP
+    A3["Agent C (MCP Client)"] -->|Streamable HTTP| MCP
+
+    MCP --> BB["tachikoma-blackboard (In-Process RAM)"]
+    MCP --> RAG["tachikoma-rag (Ingestion & Retrieval)"]
+
+    BB -->|"Consolidation Triggers"| RAG
+    RAG --> MODELS["tachikoma-models (Full-Modality Local Runtime)"]
+    RAG --> PG["tachikoma-store-pg (PostgreSQL + pgvector + BM25)"]
+    RAG --> BLOB["Local Content-Addressed Blob Store"]
+
+    MCP -.-> CORE["tachikoma-core"]
+    BB -.-> CORE
+    RAG -.-> CORE
+    MODELS -.-> CORE
+    PG -.-> CORE
+```
+
+## Single-Daemon Deployment Model
+
+TachikomaTap runs as **one long-lived Rust server process** (`tachikoma-tap`) exposing **Streamable HTTP MCP** rather than spawning an isolated stdio subprocess per agent:
+
+1. **Shared pure in-process blackboard:** Multiple concurrent agents read and write the same live short-term state in process memory with optimistic concurrency control. Per-client stdio processes cannot share in-process memory.
+2. **Single resident model footprint:** Full-modality `EmbeddingGemma 2` (740M), `jina-reranker-v3.5` (0.6B + MLP projector), and the local multimodal summarization LLM are loaded once at daemon startup and shared across all connected agents behind an internal compute governor.
+3. **Optional future stdio bridge:** Clients restricted to stdio MCP can connect via a thin forwarding proxy to the local Streamable HTTP daemon without duplicating memory or model weights.
+
+## Module Map
+
+The Rust workspace is partitioned into six crates. Dependencies flow strictly downward toward `tachikoma-core`; lower crates never depend on higher orchestration or transport layers.
+
+| Module (crate) | Responsibility | Direct dependencies | Boundary inputs / outputs |
+| --- | --- | --- | --- |
+| `tachikoma-core` | Shared domain models, IDs, structured error codes, configuration types, and cross-module traits (`BlackboardStore`, `LongTermStore`, `Embedder`, `Reranker`, `Summarizer`, `Chunker`, `ContextFormatter`). | None | Typed domain structs, modality enums, trait interfaces, error taxonomy. |
+| `tachikoma-blackboard` | Pure in-process concurrent short-term memory partitioned by `(namespace, session_id, topic, key)` with CAS versioning, monotonic `session_cursor`, TTL/capacity eviction, byte-capped media attachment handles, lightweight lexical matching, and consolidation trigger emission. | `tachikoma-core` | `BlackboardEntry`, `SyncPage`, `BlackboardQuery`, `ConsolidationTrigger` events. |
+| `tachikoma-models` | In-process loading, input normalization, and priority-governed execution of full-modality `EmbeddingGemma 2` (740M), text-only `jina-reranker-v3.5` (Qwen3-0.6B + `projector.safetensors`), and a local multimodal summarization/captioning LLM. | `tachikoma-core` | `ModalityInput` -> normalized 768-dim vectors; `(query, candidates)` -> listwise scores; `SummarizationBatch` / `ModalityPart` -> `DistilledMemory` / `MediaDescription`. |
+| `tachikoma-rag` | End-to-end orchestration of direct ingestion, asynchronous blackboard auto-summarization (`ConsolidationWorker`), recursive Parent-Child chunking, agent-routed retrieval, RRF (`k=60`), listwise reranking, Parent-Child aggregation, overlap stitching, and tail-weighted `<memory_block>` formatting. | `tachikoma-core` (depends on stores and models via traits) | `MemorySaveRequest`, `ConsolidationTrigger`, `MemoryQuery` -> `MemoryJobReceipt`, `QueryResponse`. |
+| `tachikoma-store-pg` | Transactional PostgreSQL persistence for documents, Parent-Child chunks, `media_assets` metadata, `memory_jobs`, `pgvector` HNSW inner-product search, CJK-aware BM25 lexical search, and metadata filtering. | `tachikoma-core` | SQL migrations, atomic document upsert/delete, ranked candidate lists, parent/neighbor chunk fetches, job state transitions. |
+| `tachikoma-mcp` | Daemon lifecycle, Streamable HTTP MCP transport (`rmcp` + `axum`), schema validation, attachment size gating, request routing, and graceful shutdown (bounded draining of in-flight consolidation jobs). | `tachikoma-core`, `tachikoma-blackboard`, `tachikoma-models`, `tachikoma-rag`, `tachikoma-store-pg` | MCP JSON-RPC tool requests/responses and structured error envelopes. |
+
+## Cross-Cutting Invariants
+
+- **Durability boundary:** Short-term blackboard state lives strictly in process RAM and resets to empty on daemon restart. Long-term knowledge commits atomically in PostgreSQL, while raw binary media payloads reside in a local content-addressed blob directory referenced by `media_assets.storage_uri`.
+- **Inference priority governance:** Interactive agent queries (`embed_query`, `rerank`) preempt background internalization work (`summarize_blackboard`, `describe_media`, `embed_documents`) so live agent reads remain low-latency during consolidation bursts.
+- **Modality bridging:** Full-modality `EmbeddingGemma 2` encodes text, images, audio, and video into one 768-dim space, while `jina-reranker-v3.5` is strictly text-only. Multimodal long-term chunks store both a native cross-modal vector and an LLM-generated `media_caption` text surrogate so they participate in BM25 and text reranking while returning original media references to calling agents.
+- **Licensing isolation:** `EmbeddingGemma 2` is licensed under Apache 2.0, whereas `jina-reranker-v3.5` carries a `CC-BY-NC-4.0` (non-commercial) license. Isolating reranking behind `tachikoma_core::Reranker` enables commercial deployments to swap in an Apache-2.0 reranker (such as `Qwen3-Reranker-4B`) without modifying storage, RAG orchestration, or MCP contracts.
+- **Explicit v1 non-goals:** No knowledge graph or entity-relation tables (GraphRAG / Graphiti) are built in v1. Temporal and provenance fields (`valid_from`, `valid_until`, `recorded_at`, `source_id`) are reserved in PostgreSQL so a bitemporal graph layer can be added later without schema breakage.
+
+## Planned Implementation Breakdown
+
+Each subsystem will be implemented in a dedicated follow-up feature record and PR against this architecture baseline:
+
+1. `feat/blackboard-and-mcp-core`: Rust workspace scaffolding, `tachikoma-core` domain contracts, `tachikoma-blackboard`, and the Streamable HTTP `tachikoma-mcp` shell.
+2. `feat/local-model-runtime`: `tachikoma-models` in-process full-modality loading (`EmbeddingGemma 2` 740M, `jina-reranker-v3.5` + projector, local multimodal LLM) and the Inference Resource Governor.
+3. `feat/postgres-hybrid-rag`: `tachikoma-store-pg` migrations/indexes, local content-addressed blob storage, `tachikoma-rag` ingestion, `ConsolidationWorker`, hybrid retrieval, Parent-Child stitching, and tail-weighted formatting.
+4. `feat/rag-eval-and-extensions`: Optional prefix-cached Contextual Retrieval stage and automated RAG evaluation suite (statement-level recall, rank-aware precision, answer relevance).
+
+## Related Documents
+
+- [Memory Tiers, Storage, and RAG Pipeline](./memory-and-rag.md)
+- [Local Full-Modality Models and MCP Contract](./local-models-and-mcp.md)
+- [Multi-Agent Memory Feature Walkthroughs](../feature-walkthroughs/multi-agent-memory-flows.md)
+- [Feature Record: Multi-Agent Dual-Tier RAG Memory](../feature-record/multi-agent-rag-memory.md)

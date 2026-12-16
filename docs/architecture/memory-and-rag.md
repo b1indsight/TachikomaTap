@@ -1,0 +1,238 @@
+# Memory Tiers, Storage, and RAG Pipeline
+
+This document specifies the module-boundary behavior of TachikomaTap's two memory tiers (`tachikoma-blackboard` and `tachikoma-store-pg`) and the ingestion/retrieval orchestration connecting them (`tachikoma-rag`), aligning with the retrieval pipeline described in [2026的RAG](https://blog.b1indsight.dev/posts/2026_rag/).
+
+## 1. Short-Term Memory: Pure In-Process Blackboard (`tachikoma-blackboard`)
+
+The blackboard acts as a live shared scratchpad for concurrent agents collaborating within a `namespace` and `session_id`.
+
+### Partitioning and Concurrency
+- **Keying:** Entries are addressed by `(namespace, session_id, topic, key)`.
+- **Optimistic concurrency (CAS):** Every entry carries a monotonically increasing integer `version` (starting at `1`). Writes supply `expected_version` (`0` for create-only; `N` to update version `N`). A mismatch fails atomically with `CONFLICT_VERSION_MISMATCH` without modifying state.
+- **Incremental sync cursor:** Each `(namespace, session_id)` maintains a strictly monotonic `session_cursor` incremented on every put or delete. Agents poll or sync via `since_cursor` to observe only new mutations.
+- **Ephemerality:** State resides exclusively in process RAM. Daemon restart clears all entries and resets `session_cursor` to `0`.
+
+### Eviction and Attachment Bounds
+- **TTL & capacity eviction:** Entries carry a required `ttl_seconds` (bounded by server max TTL) and expire lazily on read plus periodically via a background sweeper. Per-session and global entry/byte caps enforce LRU eviction when full.
+- **Media attachment caps:** `BlackboardEntry` may carry `attachments[]`. Inline raw bytes are permitted only under a small per-entry and global RAM budget (e.g., screenshots or short snippets); larger images, audio, or video must reference a content-addressed local blob URI so raw media cannot exhaust process memory.
+
+### Consolidation Triggers
+The blackboard never blocks writes on model inference. Instead, it emits non-blocking `ConsolidationTrigger` events to `tachikoma-rag` when any of the following occur:
+- Unconsolidated entries in a `(namespace, session_id)` exceed a configured count or token threshold.
+- A session becomes idle for a configured window with unconsolidated entries pending.
+- Tagged or high-priority entries approach TTL expiration.
+- An agent calls `blackboard_flush` explicitly.
+
+---
+
+## 2. Long-Term Internalization and Auto-Summarization (`tachikoma-rag`)
+
+Long-term memory accepts knowledge from two sources: direct agent saves (`memory_save`) and asynchronous blackboard distillation (`ConsolidationWorker`).
+
+```mermaid
+sequenceDiagram
+    participant Agent as MCP Agent
+    participant MCP as tachikoma-mcp
+    participant BB as tachikoma-blackboard
+    participant Worker as ConsolidationWorker
+    participant Models as tachikoma-models
+    participant Blob as Local Blob Store
+    participant PG as tachikoma-store-pg
+
+    Agent->>MCP: blackboard_put(namespace, session, topic, key, content, attachments)
+    MCP->>BB: put_cas(entry)
+    BB-->>MCP: Ok(version, session_cursor)
+    MCP-->>Agent: Sub-ms ack
+
+    BB-->>Worker: ConsolidationTrigger (threshold / idle / pre-TTL / flush)
+    Worker->>BB: snapshot_unconsolidated_batch(session, cursor_range)
+    Worker->>PG: create_job(blackboard_consolidate, status=running)
+    Worker->>Models: summarize_blackboard(batch) [multimodal local LLM]
+    Models-->>Worker: DistilledMemory(title, summary_markdown, tags, source_refs)
+    opt Media attachments present
+        Worker->>Blob: persist_content_addressed(bytes) -> storage_uri
+        Worker->>Models: describe_media(media) -> MediaDescription
+    end
+    Worker->>Worker: recursive_parent_child_chunk + heading/metadata framing
+    Worker->>Models: embed_documents(modality_inputs) [EmbeddingGemma 2 740M]
+    Models-->>Worker: L2-normalized 768-dim vectors
+    Worker->>PG: upsert_document_tx(doc, parents, children, media_assets, vectors, lexical_tokens)
+    PG-->>Worker: Committed(document_id)
+    Worker->>BB: mark_consolidated(session, up_to_cursor)
+    Worker->>PG: update_job(status=succeeded, document_id)
+```
+
+### Ingestion Stages (Module Boundary)
+1. **Media validation & blob persistence:** Validate MIME types, byte caps, audio duration (~5.5 min per 8K chunk window), and video frame limits before tensor allocation. Persist validated raw assets to the local content-addressed blob directory (keyed by SHA-256) before writing PostgreSQL metadata.
+2. **Media description (blog §1.1):** Invoke the in-process multimodal LLM (`Summarizer::describe_media`) to turn charts/tables into Markdown and generate precise textual descriptions/transcripts (`media_caption`) for images, audio, and video.
+3. **Recursive Parent-Child chunking (blog §1.2–§1.3):** Split documents along structural boundaries (headings, paragraphs, lists) with configurable overlap into larger `parent_chunks` and smaller `child_chunks`. Record `chunk_order`, `overlap_prefix_len`, and `heading_path` on every child chunk.
+4. **Full-modality embedding (blog §1.4):** Encode pure-text chunks with the `title: {heading_path|none} | text: {content}` prefix and non-text/mixed chunks without text task prefixes via full-modality `EmbeddingGemma 2` into unified L2-normalized 768-dim vectors.
+5. **Lexical pre-tokenization (blog §2.2):** Tokenize combined `heading_path + content + media_caption` in Rust using a CJK + Latin tokenizer so mixed Chinese/English queries receive accurate BM25 scoring.
+6. **Atomic replacement (blog §3.3):** Upsert by `(namespace, source_id)` inside a single PostgreSQL transaction. When `content_hash` changes, old `parent_chunks` and `child_chunks` for that document are replaced atomically, preventing orphaned vectors or stale lexical entries.
+
+### Backpressure and Failure Handling
+- `ConsolidationWorker` pulls jobs from a bounded queue (`memory_jobs`).
+- If the local LLM or embedder fails or produces invalid structured output, the job transitions to `retry_pending` with bounded exponential backoff and eventually `failed` with diagnostics visible via `memory_job_status`.
+- Blackboard writes remain non-blocking throughout, and unconsolidated entries stay untouched on the blackboard until consolidation commits or TTL expires.
+
+---
+
+## 3. PostgreSQL + `pgvector` + BM25 Storage Schema (`tachikoma-store-pg`)
+
+All durable relational metadata, Parent-Child chunks, dense embeddings, BM25 lexical tokens, and asynchronous job records live inside a single PostgreSQL database. Large binary media payloads live outside PostgreSQL in the content-addressed blob store and are referenced transactionally via `media_assets`.
+
+```sql
+CREATE TABLE documents (
+    document_id     UUID PRIMARY KEY,
+    namespace       TEXT NOT NULL,
+    source_id       TEXT NOT NULL,            -- caller key or "blackboard:{session}:{batch}"
+    source_kind     TEXT NOT NULL,            -- 'direct_save' | 'blackboard_summary'
+    title           TEXT NOT NULL,
+    agent_id        TEXT,
+    tags            TEXT[] NOT NULL DEFAULT '{}',
+    metadata        JSONB NOT NULL DEFAULT '{}',
+    content_hash    TEXT NOT NULL,
+    valid_from      TIMESTAMPTZ NOT NULL DEFAULT now(),  -- reserved for future bitemporal/graph evolution
+    valid_until     TIMESTAMPTZ,
+    recorded_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (namespace, source_id)
+);
+
+CREATE TABLE media_assets (
+    asset_id        UUID PRIMARY KEY,
+    namespace       TEXT NOT NULL,
+    modality        TEXT NOT NULL,            -- 'image' | 'audio' | 'video'
+    mime_type       TEXT NOT NULL,
+    byte_size       BIGINT NOT NULL,
+    sha256          TEXT NOT NULL,
+    storage_uri     TEXT NOT NULL,            -- local content-addressed blob URI
+    duration_ms     INTEGER,
+    width           INTEGER,
+    height          INTEGER,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (namespace, sha256)
+);
+
+CREATE TABLE parent_chunks (
+    parent_id       UUID PRIMARY KEY,
+    document_id     UUID NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    namespace       TEXT NOT NULL,
+    parent_order    INTEGER NOT NULL,
+    heading_path    TEXT NOT NULL DEFAULT '',
+    content         TEXT NOT NULL,
+    token_count     INTEGER NOT NULL,
+    UNIQUE (document_id, parent_order)
+);
+
+CREATE TABLE child_chunks (
+    chunk_id            UUID PRIMARY KEY,
+    parent_id           UUID NOT NULL REFERENCES parent_chunks(parent_id) ON DELETE CASCADE,
+    document_id         UUID NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    namespace           TEXT NOT NULL,
+    chunk_order         INTEGER NOT NULL,
+    overlap_prefix_len  INTEGER NOT NULL DEFAULT 0,
+    heading_path        TEXT NOT NULL DEFAULT '',
+    modality            TEXT NOT NULL DEFAULT 'text',  -- 'text' | 'image' | 'audio' | 'video' | 'mixed'
+    asset_id            UUID REFERENCES media_assets(asset_id) ON DELETE SET NULL,
+    content             TEXT NOT NULL,
+    media_caption       TEXT,                          -- LLM-generated text surrogate for BM25 & rerank
+    contextual_prefix   TEXT,                          -- reserved for optional Contextual Retrieval
+    lexical_tokens      TEXT NOT NULL,                 -- Rust CJK + English pre-tokenized text
+    embedding           vector(768) NOT NULL,          -- L2-normalized EmbeddingGemma 2 vector
+    embedding_model     TEXT NOT NULL,                 -- e.g. "embeddinggemma-2-full:768"
+    UNIQUE (document_id, chunk_order)
+);
+
+CREATE TABLE memory_jobs (
+    job_id          UUID PRIMARY KEY,
+    namespace       TEXT NOT NULL,
+    job_kind        TEXT NOT NULL,            -- 'direct_ingest' | 'blackboard_consolidate'
+    status          TEXT NOT NULL,            -- 'queued' | 'running' | 'succeeded' | 'retry_pending' | 'failed'
+    document_id     UUID REFERENCES documents(document_id) ON DELETE SET NULL,
+    attempt_count   INTEGER NOT NULL DEFAULT 0,
+    error_message   TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+### Indexing Strategy
+- **Dense vectors:** `pgvector` HNSW index on `child_chunks (embedding vector_ip_ops)`. Because `EmbeddingGemma 2` vectors are L2-normalized, inner product (`<#>`) is monotonically equivalent to negative cosine similarity with lower compute cost.
+- **Full-text BM25:** Native PostgreSQL BM25 index on `child_chunks (lexical_tokens)` via `pg_textsearch` (`USING bm25`) or ParadeDB `pg_search` (`USING paradedb`), fed by Rust-side CJK + Latin tokenization so Chinese and English terms share consistent tokenization at both index and query time.
+- **Metadata & provenance:** GIN indexes on `documents (metadata jsonb_path_ops)` and `documents (tags)`, plus B-tree indexes on `(namespace, source_id)` and `(namespace, recorded_at DESC)`.
+- **Vector compatibility guard:** `child_chunks.embedding_model` records the active embedding checkpoint and dimension to detect mismatches before query execution or during future migrations.
+
+---
+
+## 4. Agent-Driven Retrieval and Context Assembly (`tachikoma-rag`)
+
+Calling agents control **which tier** (`scope`) and **which strategy** (`mode`) to invoke, matching [blog §3.2](https://blog.b1indsight.dev/posts/2026_rag/#32-agent自检索) so exact identifier lookups never trigger vector search.
+
+```mermaid
+sequenceDiagram
+    participant Agent as MCP Agent
+    participant MCP as tachikoma-mcp
+    participant BB as tachikoma-blackboard
+    participant RAG as tachikoma-rag
+    participant Models as tachikoma-models
+    participant PG as tachikoma-store-pg
+
+    Agent->>MCP: memory_query(scope, mode, query_modality, query, attachments, filters, top_k, rerank)
+    MCP->>RAG: execute_query(req)
+
+    par Short-term lookup (when scope is short_term or both)
+        RAG->>BB: query_entries(namespace, session, query, filters)
+        BB-->>RAG: BlackboardHits
+    and Long-term lookup (when scope is long_term or both)
+        alt mode == metadata_exact
+            RAG->>PG: query_metadata_exact(filters, top_k)
+            PG-->>RAG: ParentHits
+        else mode == lexical_bm25 | vector | hybrid
+            opt mode includes vector
+                RAG->>Models: embed_query(modality_input) [EmbeddingGemma 2 740M]
+                Models-->>RAG: Normalized 768-dim query vector
+            end
+            RAG->>PG: query_candidates(bm25_top=50, vector_top=50, filters)
+            PG-->>RAG: LexicalRanks + VectorRanks
+            RAG->>RAG: rrf_fuse(k=60) -> Top-50 child candidates
+            opt rerank == true and text query available
+                RAG->>Models: rerank(text_query, child_texts_and_captions, top_k) [jina-reranker-v3.5]
+                Models-->>RAG: RelevanceScores -> Top-K child hits
+            end
+            RAG->>PG: fetch_parents_neighbors_and_assets(top_k_child_ids)
+            PG-->>RAG: ParentChunks + AdjacentChunks + MediaAssetRefs
+            RAG->>RAG: parent_child_dedup + overlap_stitch + ascending_tail_format
+        end
+    end
+
+    RAG-->>MCP: QueryResponse(blocks, formatted_context, media_attachments, degraded_flags)
+    MCP-->>Agent: MCP tool result
+```
+
+### Routing Matrix
+
+| `mode` | `query_modality` | Retrieval paths executed | Reranking (`jina-reranker-v3.5`) |
+| --- | --- | --- | --- |
+| `metadata_exact` | Any | PostgreSQL metadata/tag/ID filter only | Skipped (deterministic match) |
+| `lexical_bm25` | `text` | PostgreSQL BM25 over `lexical_tokens` | Optional when `rerank: true` |
+| `vector` | `text` / `image` / `audio` / `video` / `mixed` | Full-modality `EmbeddingGemma 2` -> `pgvector` `<#>` | Runs if text query present; skipped with `rerank_skipped_reason` on pure non-text query unless `enable_query_captioning: true` |
+| `hybrid` | `text` (or `mixed` with text) | Metadata filter + BM25 Top-50 + `pgvector` Top-50 -> RRF (`k=60`) Top-50 | Single-pass listwise over child text + `media_caption` surrogates -> Top-K (default 20) |
+| `hybrid` | Pure `image` / `audio` / `video` | Native cross-modal `pgvector` Top-50 (plus BM25 if `enable_query_captioning: true` generates a text query) | Skipped with `rerank_skipped_reason: "non_text_query_without_text_surrogate"` unless `enable_query_captioning: true` |
+
+### Post-Rerank Aggregation and Cache-Friendly Formatting (blog §2.5)
+1. **Parent-Child deduplication:** Map selected child chunks to their `parent_id`, deduplicating multiple hits under the same parent while retaining the highest child score for that parent.
+2. **Adjacent overlap stitching:** When neighboring chunks from the same document appear in the result set, strip overlapping prefix characters (`overlap_prefix_len`) and stitch them in `chunk_order`.
+3. **Delimiter framing and tail-weighted ordering:** Wrap each returned passage in fixed metadata delimiters (`<memory_block tier="..." doc_id="..." parent_id="..." score="..." source="..." heading="...">...</memory_block>`) and sort blocks in **ascending relevance order** so the highest-scoring context sits at the tail—leveraging LLM recency attention without invalidating prompt prefix caches.
+4. **Original media passthrough:** Any hit linked to `media_assets` includes its `media_attachments[]` reference/payload alongside the text block so the calling agent can inspect the original diagram, image, audio, or video directly.
+
+### Reserved Evolution Hooks
+- **Contextual Retrieval (blog §1.3):** `child_chunks.contextual_prefix` is reserved to store prefix-cached document background summaries in a subsequent feature without schema migration.
+- **Knowledge Graph (blog §3.3):** `documents.valid_from`, `valid_until`, and `recorded_at` preserve bitemporal semantics so a Graphiti-style entity/relation layer can attach cleanly after v1.
+- **Automated Evaluation (blog §3.1):** Retrieval trace fields (candidate IDs, RRF ranks, rerank scores, and degradation flags) support downstream evaluation of statement-level recall, rank-aware precision, and answer relevance.
+
+## Related Documents
+
+- [Architecture Overview](./overview.md)
+- [Local Full-Modality Models and MCP Contract](./local-models-and-mcp.md)
+- [Multi-Agent Memory Feature Walkthroughs](../feature-walkthroughs/multi-agent-memory-flows.md)
