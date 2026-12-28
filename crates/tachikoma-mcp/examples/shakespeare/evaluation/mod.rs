@@ -1,4 +1,6 @@
 //! Run all measured queries through the same HTTP endpoint as the smoke test.
+mod decompose;
+
 use super::{Client, Cluster, Daemon};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -14,6 +16,7 @@ use std::{
 use tachikoma_models::LocalModels;
 use tokio::time::timeout;
 
+const TOP_K: usize = 5;
 const QUESTIONS: &str = include_str!("questions.tsv");
 const ROUTES: [(&str, bool); 4] = [
     ("lexical_bm25", false),
@@ -72,7 +75,7 @@ async fn ingest(client: &Client, root: &Path) -> Result<()> {
 
 fn request(text: &str, mode: &str, rerank: bool) -> Value {
     json!({"namespace":"shakespeare-eval","scope":"long_term","mode":mode,
-        "query":text,"query_modality":"text","top_k":5,"rerank":rerank})
+        "query":text,"query_modality":"text","top_k":TOP_K,"rerank":rerank})
 }
 
 /// Check the vector path and metadata boundary on a fresh daemon before any writes.
@@ -88,6 +91,67 @@ async fn probe(client: &Client) -> Result<Value> {
                 .is_some_and(|s| s.starts_with("hamlet:")))
     );
     Ok(result["blocks"].clone())
+}
+
+async fn search(client: &Client, q: &str, mode: &str, rerank: bool) -> Result<Value> {
+    let args = request(q, mode, rerank);
+
+    let mut result = timeout(Duration::from_secs(180), client.call("memory_query", args)).await??;
+
+    ensure!(result["degraded"] == false, "Degradation in {mode} for {q}");
+    if mode != "lexical_bm25" {
+        let trace = result["trace"]
+            .as_object()
+            .context("missing candidate trace")?;
+        ensure!(
+            trace
+                .values()
+                .filter(|t| t["vector_rank"].is_number())
+                .count()
+                == 50,
+            "Missing vector pool"
+        );
+        if rerank {
+            ensure!(
+                trace
+                    .values()
+                    .filter(|t| t["rerank_score"].is_number())
+                    .count()
+                    == 50,
+                "Incomplete reranking"
+            );
+        }
+    }
+    let blocks = result["blocks"].as_array_mut().context("missing blocks")?;
+    blocks.reverse();
+    Ok(result)
+}
+
+/// Share the measured single request when no split applies. For a split, charge
+/// both independent MCP calls and the merge, excluding the control request.
+async fn decomposed(client: &Client, q: &str, control: &Value, elapsed: Duration) -> Result<Value> {
+    let tick = Instant::now();
+    let mut row = json!({"route":"decomposed","question":q});
+    if let Some((left, right)) = decompose::split(q) {
+        let a = search(client, left, "hybrid", true).await?;
+        let b = search(client, right, "hybrid", true).await?;
+        let hits = decompose::merge(
+            a["blocks"].as_array().unwrap(),
+            b["blocks"].as_array().unwrap(),
+            TOP_K,
+        );
+        row["latency_ms"] = json!(tick.elapsed().as_secs_f64() * 1000.0);
+        row["hits"] = json!(hits);
+        row["subqueries"] = json!([
+            {"query":left,"hits":a["blocks"],"trace":a["trace"]},
+            {"query":right,"hits":b["blocks"],"trace":b["trace"]}
+        ]);
+    } else {
+        row["latency_ms"] = json!((elapsed + tick.elapsed()).as_secs_f64() * 1000.0);
+        row["hits"] = control["blocks"].clone();
+        row["trace"] = control["trace"].clone();
+    }
+    Ok(row)
 }
 
 async fn measure(client: &Client, root: &Path) -> Result<()> {
@@ -109,46 +173,20 @@ async fn measure(client: &Client, root: &Path) -> Result<()> {
             .await?;
         let start = Instant::now();
         for (i, q) in questions.iter().enumerate() {
-            let args = request(q, mode, rerank);
             let tick = Instant::now();
-            let mut result =
-                timeout(Duration::from_secs(180), client.call("memory_query", args)).await??;
-            let elapsed = tick.elapsed().as_secs_f64() * 1000.0;
-            ensure!(
-                result["degraded"] == false,
-                "Degradation in {label} question {i}"
-            );
-            if mode != "lexical_bm25" {
-                let trace = result["trace"]
-                    .as_object()
-                    .context("missing candidate trace")?;
-                ensure!(
-                    trace
-                        .values()
-                        .filter(|t| t["vector_rank"].is_number())
-                        .count()
-                        == 50,
-                    "Missing vector pool"
-                );
-                if rerank {
-                    ensure!(
-                        trace
-                            .values()
-                            .filter(|t| t["rerank_score"].is_number())
-                            .count()
-                            == 50,
-                        "Incomplete reranking"
-                    );
-                }
-            }
-            let blocks = result["blocks"].as_array_mut().context("missing blocks")?;
-            blocks.reverse();
+            let result = search(client, q, mode, rerank).await?;
+            let elapsed = tick.elapsed();
             writeln!(
                 log,
                 "{}",
-                json!({"route":label,"question":q,"latency_ms":elapsed,
+                json!({"route":label,"question":q,
+                "latency_ms":elapsed.as_secs_f64()*1000.0,
                 "hits":result["blocks"],"trace":result["trace"]})
             )?;
+            if rerank {
+                let row = decomposed(client, q, &result, elapsed).await?;
+                writeln!(log, "{row}")?;
+            }
             if i == 0 || (i + 1) % 10 == 0 {
                 println!(
                     "{label} {}/160 in {:.1}s",

@@ -40,7 +40,11 @@ rank fusion (constant 60). Optional reranking scores the best 50 before
 the final cutoff. Distinct speeches from the same scene can all qualify.
 The response includes candidate ranks, fusion and reranker scores. A
 reranking failure preserves the previous ordering and marks degradation.
-The benchmark rejects degraded runs.
+The benchmark rejects degraded runs. Its optional comparison of intact and
+split questions lives in the [example client](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/decompose.rs).
+The client sends separate hybrid requests for two search targets, then merges
+the ranked lists by passage ID. The server receives ordinary requests and
+has no access to the question types or reference answers.
 
 The remaining sections describe the target architecture. The demo omits
 native vector and BM25 indexes, automatic summaries, media handling and

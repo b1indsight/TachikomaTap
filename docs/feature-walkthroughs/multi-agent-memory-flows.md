@@ -55,14 +55,29 @@ test passages.
    without play, speaker or scene filters. Each play contributes one quotation,
    two paraphrases and one two-speech prompt. Twelve further prompts cross
    play boundaries. The server never receives the labels.
-3. Warm each route once and time 160 sequential Streamable HTTP tool calls.
-   Each call requests five hits. The evaluator checks for missing model
-   scores or degradation and reverses the best-last MCP blocks once.
-   Model startup, ingestion and offline scoring are outside query timing.
-4. Inspect `summary.json` for aggregate and per-type metrics. `rankings.tsv`
+3. Warm each server route once and issue 160 sequential Streamable HTTP
+   requests per route. Each requests five hits. The evaluator checks for
+   missing model scores or degradation and reverses the best-last MCP blocks
+   once. Model startup, ingestion and offline scoring are outside query timing.
+4. During hybrid reranking, compare the intact prompt with a client-side
+   [split and merge](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/decompose.rs).
+   For example, “Who murders sleep, and who wonders what dreams may follow
+   death?” yields two independent searches. The English rules recognize
+   repeated question words after “and”, coordinated targets after “find”,
+   “identify” or “locate”, and “compare … with …”. Double-quoted text
+   remains intact. Neither labels nor other questions guide the split.
+   Keep the first five distinct IDs when alternating the two lists by rank,
+   starting with the left list. Each subquery has its own reranker scores.
+   A failed or degraded subquery invalidates the run. Time both sequential
+   requests plus split and merge. Unsplit questions reuse the baseline
+   response and its measured time plus the split check.
+5. Inspect `summary.json` for aggregate and per-type metrics. `rankings.tsv`
    contains the five best-first IDs per method in question order. The full
    `report.json` includes per-question hits, candidate traces, extractive
    answers, citations, gold evidence, latencies and metrics at 1, 3 and 5.
+   For split questions, inspect `subqueries` for the two original lists
+   and traces, or [splits.tsv](shakespeare/splits.tsv) for the subquery
+   text and paired statement recall at five.
    The PostgreSQL cluster is discarded after the run. Identical document
    batches can reuse cached vectors. Queries are embedded live.
 
@@ -71,6 +86,7 @@ To rescore an existing run after checking the frozen labels, use Python 3.12.
 ```sh
 evaluation=crates/tachikoma-mcp/examples/shakespeare/evaluation
 python3 -m unittest discover -s "$evaluation"
+cargo test --example shakespeare --features models evaluation::decompose
 python3 "$evaluation/score.py" "${SHAKESPEARE_DATA:-target/shakespeare}"
 ```
 

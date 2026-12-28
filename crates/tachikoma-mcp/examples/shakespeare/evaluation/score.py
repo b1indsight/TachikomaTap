@@ -13,7 +13,7 @@ from pathlib import Path
 from prepare import REPOS
 
 HERE = Path(__file__).resolve().parent
-ROUTES = ("lexical_bm25", "vector", "hybrid", "hybrid_rerank")
+ROUTES = ("lexical_bm25", "vector", "hybrid", "hybrid_rerank", "decomposed")
 CUTOFFS = (1, 3, 5)
 
 
@@ -189,6 +189,26 @@ def score(root):
                     ),
                 ]
             )
+    # Expose the actual search inputs separately from the question labels.
+    with (root / "splits.tsv").open("w", encoding="utf8", newline="") as output:
+        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+        writer.writerow(
+            ["question_number", "left", "right", "statement_recall_before@5", "after@5"]
+        )
+        for number, question in enumerate(gold, 1):
+            row = routes["decomposed"][question]
+            if "subqueries" in row:
+                left, right = row["subqueries"]
+                before = routes["hybrid_rerank"][question]
+                writer.writerow(
+                    [
+                        number,
+                        left["query"],
+                        right["query"],
+                        before["scores"][5]["statement_recall"],
+                        row["scores"][5]["statement_recall"],
+                    ]
+                )
     print("Full report:", root / "report.json")
 
 

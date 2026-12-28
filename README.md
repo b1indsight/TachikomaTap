@@ -39,10 +39,11 @@ weights). Jina lists its model under CC BY-NC 4.0. The script checks file
 hashes before loading the local checkpoints, including Jina's Python model
 code. Inference uses Apple MPS when available and CPU otherwise.
 
-The run compares BM25, vector search, reciprocal rank fusion and listwise
-reranking on 160 questions over 31,014 speeches. Allow time for the initial
-embedding pass and 640 measured MCP calls. The script keeps the corpus,
-models, document embedding cache, `summary.json` and per-question
+The run compares BM25, vector search, reciprocal rank fusion, listwise
+reranking and client-side query decomposition on 160 questions over 31,014
+speeches. Allow time for the initial embedding pass, 640 baseline MCP calls
+and two more calls per split question. The script keeps the corpus,
+models, document embedding cache, `summary.json`, `splits.tsv` and per-question
 `report.json` under `target/shakespeare`. Set `SHAKESPEARE_DATA` to a
 dedicated absolute directory to preserve them across `cargo clean`.
 See the [measured results](docs/feature-walkthroughs/shakespeare/README.md)

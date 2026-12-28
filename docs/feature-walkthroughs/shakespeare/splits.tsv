@@ -1,0 +1,47 @@
+question_number	left	right	statement_recall_before@5	after@5
+4	the wish for warrior wives	the assurance that Antony and his beloved shared one fate	0.0	0.0
+12	the banishment from court	the question about leaving someone to a hungry lioness	0.5	0.5
+16	Who debates whether there is time for everything	who blames absences from home on love	1.0	0.5
+20	the plan to write to Rome from the tent	the lament about a possible consulship	0.5	1.0
+24	Imogen's account of unexplained sadness	the prison joke about cooking and hanging	0.0	0.5
+28	Which fairy asks Titania to mend the quarrel	who blesses the royal walks and table	0.5	1.0
+32	the list of vices Polonius permits	the battle used to date a gravedigger's career	0.0	0.0
+36	Which promise divides a robbery's proceeds	what joke compares a thief to a dairy product	0.5	0.5
+40	Gower's thanks to Sir John	the inquiry about the place of a royal collapse	0.0	0.5
+44	the embassy seeking admission	the captain ordered out of the way before treason is punished	0.5	0.5
+48	the warning at the chamber doors	the call for Charles to march to Paris	1.0	1.0
+52	What meeting place east of a grove does the cardinal propose	which buildings does Cade target	0.5	0.5
+56	Which speaker invokes his father's treatment as a model for mercy	which king advises concealing his claim	0.0	0.5
+60	the king's question about a lady	Gardiner's account of Suffolk's card game	0.0	0.0
+64	the morning greeting that interrupts Brutus	his later instruction to lie down while he thinks	0.5	0.5
+68	the citizen's allegiance to England	the cardinal's restoration of power under the pope	0.0	0.0
+72	one daughter's complaint about unruly retainers	another daughter's gratitude to Kent	0.0	0.0
+76	the princess's warning of perjury	Rosaline's puzzle about forfeiture by the plaintiffs	0.0	0.0
+80	the comparison to a night in Russia	the thanks offered for Varrius's haste	1.0	1.0
+84	the doctor's marital hopes for Anne	the advice given to jealous Ford	0.0	0.5
+88	Macbeth's offer of honour for cooperation	Malcolm's proposal to heal grief with revenge	0.5	0.5
+92	the father's doubts about Launcelot's identity	the duke's threat to revoke clemency	0.0	0.0
+96	the threat to leave at the next turning	the joke about old men without teeth	1.0	1.0
+100	Roderigo defending a woman's character	Iago shouting in the silent town	0.0	0.5
+104	the prince's determination to rise	Boult's cautious offer of a placement	0.0	0.0
+108	the comparison of delay to daylight lamps	the servant's test of a cook's skill	0.5	0.5
+112	the dying man's wish to advise the king	York's insistence on inspecting a document	0.0	0.0
+116	Catesby's summons to the court	Richard's description of the height of honour	0.0	0.0
+120	the denial of a performed identity	the introduction of the curate visiting Malvolio	0.5	0.5
+124	Petruchio dismissing a scold's reputation	explaining the jealousy caused by earlier amusement	0.0	0.5
+128	Prospero's metaphor for eyelids	his explanation of the performers' magical origins	0.0	0.0
+132	the guest who prefers expulsion	the question comparing flatterers with other things	0.5	0.5
+136	Chiron's challenge about daring	Lucius's conditional promise to care for a child	0.0	0.0
+140	the insult about a beef-witted lord	the joke about singing a woman by her clef	0.5	1.0
+144	Valentine's puzzle about recognition by gazing	Silvia's burial metaphor for love	0.0	0.5
+148	the king's order to take the child away	the clown's fear of being flayed	0.0	0.5
+149	Who murders sleep	who wonders what dreams may follow death	1.0	0.5
+152	Who calls jealousy a green-eyed monster	who prescribes prayer for Ford's jealousy	1.0	1.0
+153	Who asks Romans for their ears	who addresses a happy few as a band of brothers	0.0	0.0
+154	Denmark's rottenness	the winter of discontent transformed by the sun of York	1.0	1.0
+155	Who wants to overdose on music as love's food	who says true love never runs smoothly	0.5	1.0
+156	Which speaker sees a dagger he cannot clutch	which says the actors were spirits melted into air	1.0	1.0
+157	Who tells Brutus the fault lies in ourselves rather than the stars	who says thoughtless words cannot reach heaven	0.5	1.0
+158	Which king cries out for a horse in exchange for his kingdom	which asks where he swooned	0.5	0.5
+159	Which lover calls a name her enemy	which says her love is buried in a grave	0.5	1.0
+160	the senator who denies that revenge is valour	the prince who proposes revenge as a cure	0.5	1.0

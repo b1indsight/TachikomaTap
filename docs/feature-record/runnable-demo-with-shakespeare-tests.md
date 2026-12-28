@@ -3,8 +3,8 @@
 **Goal**
 
 Let two MCP clients share a reading note and retrieve individual Shakespeare
-speeches across a daemon restart. Compare dense retrieval, rank fusion
-and a learned reranker across the full dialogue of 37 plays. The
+speeches across a daemon restart. Compare dense retrieval, rank fusion,
+learned reranking and query decomposition across 37 plays. The
 [memory flows](../feature-walkthroughs/multi-agent-memory-flows.md) remain
 text-only. The three-excerpt demo stays available as a quick smoke test.
 
@@ -138,14 +138,18 @@ cargo run --release --example shakespeare --features models -- --evaluate
    Retrieving just one of those two facts earns half the statement recall.
    Record misses as measured outcomes. Never force either passage into the
    candidate list or assert that reranking must improve a score.
-3. Run BM25, vector-only, hybrid and hybrid with reranking on the same
+3. Run BM25, vector-only, hybrid, hybrid with reranking and its query
+   decomposition variant on the same
    160 questions. For each play include one quotation, two paraphrases
    and one question requiring multiple speeches. Add 12 cross-play
    questions, including the sleep comparison. Search all 37 plays on
    every scored query without prefiltering by the expected play, scene
    or speaker. Freeze relevant passage IDs, supporting spans per reference
    claim and answer relevance labels before scoring. Keep all labels on
-   the evaluator side.
+   the evaluator side. For the sleep comparison, search the two questions
+   about murder and dreams separately and return at most five distinct
+   passages total. Leave a single question or quoted line intact. Compare
+   recall and latency with the intact prompt even when splitting hurts.
 4. Print a comparison table and write a machine-readable report with corpus
    and model revisions, questions, gold IDs, ranked hits, stage scores, cited
    answers, per-play passage counts, per-query metrics, overall macro
@@ -199,6 +203,11 @@ database writes or play-specific server logic.
   on ranked long-term searches. Metadata lookup bypasses inference.
   Unsupported combinations still return `INVALID_QUERY_ROUTING`.
   The lightweight profile and volatile blackboard retain their existing behavior.
+- The demo client detects two coordinated English requests from the prompt
+  alone. It sends each through the existing reranked hybrid MCP route and
+  interleaves best-first hits by rank, keeping each passage once. Retain
+  both traces and fail the run if either model path degrades. This leaves
+  the server contract and single-query baselines unchanged.
 - `tachikoma-core` defines `Embedder`, `Reranker` and passage store contracts.
   Allow `memory_save` to carry ordered text span boundaries and provenance.
   Preserve single-passage saves when spans are absent. Extend long-term
@@ -244,3 +253,6 @@ checkpoint-backed measurement run.
 - Requiring a native vector index would complicate disposable cluster setup.
   Exact scans provide a reproducible baseline but do not test HNSW speed or
   approximate recall. Keep model downloads optional for the original demo.
+- Reusing the separately labelled paraphrases would supply information
+  unavailable at query time. Text-only rules keep the experiment local
+  and reproducible but miss implicit requests and ambiguous conjunctions.
