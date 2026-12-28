@@ -25,3 +25,5 @@ rustc-ice-*.txt
 
 # Local validation artifacts
 /.cache/
+__pycache__/
+.ruff_cache/

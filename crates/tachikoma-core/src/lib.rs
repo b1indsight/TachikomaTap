@@ -50,7 +50,17 @@ pub struct SyncPage {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Span {
+    /// Exclusive UTF-8 byte offset. Consecutive spans are separated by a newline.
+    pub end: usize,
+    pub metadata: Map<String, Value>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Save {
+    #[serde(default)]
+    pub spans: Vec<Span>,
     pub namespace: String,
     pub source_id: String,
     pub title: String,
@@ -68,7 +78,7 @@ pub enum Scope {
     Both,
 }
 
-#[derive(Deserialize, JsonSchema, Default)]
+#[derive(Deserialize, JsonSchema, Default, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
     #[serde(default)]
@@ -99,6 +109,9 @@ pub enum Tier {
 
 #[derive(Serialize)]
 pub struct Block {
+    pub passage_id: String,
+    pub position: usize,
+    pub metadata: Value,
     pub tier: Tier,
     pub doc_id: Uuid,
     pub source: String,
@@ -117,6 +130,8 @@ pub struct Job {
     pub job_id: Uuid,
     pub document_id: Uuid,
     pub status: String,
+    pub passage_ids: Vec<String>,
+    pub embedding_count: i32,
     pub attempt_count: i32,
     pub error: Option<String>,
 }
@@ -128,10 +143,33 @@ pub trait BlackboardStore: Send + Sync {
     fn search(&self, namespace: &str, session: &str, terms: &[String]) -> Vec<Block>;
 }
 
+/// A prepared child. Its position in the parent defines its stable identity.
+#[derive(Serialize, Debug)]
+pub struct Passage {
+    pub content: String,
+    pub metadata: Map<String, Value>,
+    pub tokens: Vec<String>,
+    pub vector: Option<Vec<f32>>,
+}
+
+pub trait Embedder: Send + Sync {
+    fn model_id(&self) -> &'static str;
+    fn documents(&self, title: &str, texts: Vec<&str>) -> anyhow::Result<Vec<Vec<f32>>>;
+    fn query(&self, text: &str) -> anyhow::Result<Vec<f32>>;
+}
+
+pub trait Reranker: Send + Sync {
+    /// Return one score per candidate in the original order.
+    fn rerank(&self, text: &str, candidates: Vec<&str>) -> anyhow::Result<Vec<f64>>;
+}
+
+pub trait TextModels: Embedder + Reranker {}
+
 /// Validated long-term routes. Only the lexical route invokes the scorer.
 pub enum Search<'a> {
     Metadata,
     Bm25(&'a [String]),
+    Vector(&'a [f32], &'a str),
 }
 
 /// One worker consumes reserved jobs. A successful write publishes the passage
@@ -139,7 +177,15 @@ pub enum Search<'a> {
 #[async_trait]
 pub trait LongTermStore: Send + Sync {
     async fn enqueue(&self, request: &Save) -> anyhow::Result<Job>;
-    async fn ingest(&self, job_id: Uuid, request: Save) -> anyhow::Result<()>;
+    async fn begin(&self, id: Uuid) -> anyhow::Result<()>;
+    async fn commit(
+        &self,
+        id: Uuid,
+        request: Save,
+        passages: Vec<Passage>,
+        model: Option<&str>,
+    ) -> anyhow::Result<()>;
+    async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<()>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
     async fn search(
         &self,

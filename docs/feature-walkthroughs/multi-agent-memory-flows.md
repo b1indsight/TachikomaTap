@@ -30,6 +30,55 @@ runs this same scenario with `cargo test --example shakespeare`. A failed
 check, failed ingestion or timeout exits with an error. The temporary
 cluster lasts only for this run.
 
+## Full-play retrieval evaluation
+
+See the [measured results](shakespeare/README.md) for quality at three
+cutoffs, question-type breakdowns, query latencies and individual rankings.
+
+Run [the benchmark script](../../scripts/evaluate-shakespeare.sh) using
+the [README prerequisites](../../README.md#evaluate-all-37-plays).
+The preparation step checks the [XML manifest](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/plays.sha256)
+and [model hashes](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/models.sha256).
+The source is the [Moby text in Jon Bosak's XML edition](https://www.ibiblio.org/xml/examples/shakespeare/).
+The evaluation uses all 37 plays, with no additional copies of the smoke
+test passages.
+
+1. Convert 750 scenes and 21 other sections into ordered speech spans.
+   A reader sends each section to `memory_save`. Check the IDs and embedding
+   counts reported by `memory_job_status`. All 31,014 speeches must be present.
+   Repeated lines retain their individual locations. A citation such as
+   `hamlet:8:19` identifies the XML file, one-based section and speech.
+   Each hit includes the section title, speaker list and play-relative
+   dialogue lines. The original spelling and punctuation are retained.
+2. Compare filtered vector hits before and after restarting the daemon.
+   Then run the [160 questions](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/questions.tsv)
+   without play, speaker or scene filters. Each play contributes one quotation,
+   two paraphrases and one two-speech prompt. Twelve further prompts cross
+   play boundaries. The server never receives the labels.
+3. Warm each route once and time 160 sequential Streamable HTTP tool calls.
+   Each call requests five hits. The evaluator checks for missing model
+   scores or degradation and reverses the best-last MCP blocks once.
+   Model startup, ingestion and offline scoring are outside query timing.
+4. Inspect `summary.json` for aggregate and per-type metrics. `rankings.tsv`
+   contains the five best-first IDs per method in question order. The full
+   `report.json` includes per-question hits, candidate traces, extractive
+   answers, citations, gold evidence, latencies and metrics at 1, 3 and 5.
+   The PostgreSQL cluster is discarded after the run. Identical document
+   batches can reuse cached vectors. Queries are embedded live.
+
+To rescore an existing run after checking the frozen labels, use Python 3.12.
+
+```sh
+evaluation=crates/tachikoma-mcp/examples/shakespeare/evaluation
+python3 -m unittest discover -s "$evaluation"
+python3 "$evaluation/score.py" "${SHAKESPEARE_DATA:-target/shakespeare}"
+```
+
+The [deterministic MCP test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+injects model failures and reverses a top-one decision to verify the order
+of candidate selection and reranking. It also checks namespace isolation,
+metadata filters, idempotent saves and removal of stale vectors.
+
 ## Shared Starting Conditions
 
 - One `tachikoma-tap` Rust daemon is running with Streamable HTTP MCP enabled (`http://127.0.0.1:8787/mcp`).

@@ -3,6 +3,10 @@
 mod client;
 mod cluster;
 mod corpus;
+#[cfg(feature = "models")]
+mod evaluation;
+#[cfg(test)]
+mod passage_tests;
 
 use anyhow::{Result, ensure};
 use client::Client;
@@ -200,6 +204,12 @@ async fn run() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--evaluate") {
+        #[cfg(feature = "models")]
+        return evaluation::run().await;
+        #[cfg(not(feature = "models"))]
+        anyhow::bail!("Use --features models with --evaluate");
+    }
     run().await
 }
 

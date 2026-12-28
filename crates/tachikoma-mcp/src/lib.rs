@@ -12,7 +12,7 @@ use rmcp::{
 use serde_json::json;
 use std::sync::Arc;
 use tachikoma_blackboard::Blackboard;
-use tachikoma_core::{BlackboardStore, JobRequest, Put, Query, Save, SyncRequest};
+use tachikoma_core::{BlackboardStore, JobRequest, Put, Query, Save, SyncRequest, TextModels};
 use tachikoma_rag::{Memory, MemoryError, format_context};
 use tachikoma_store_pg::PgStore;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -115,16 +115,16 @@ impl Tools {
     }
 
     #[tool(
-        description = "Search text with lexical_bm25 or long_term metadata_exact. Set rerank=false."
+        description = "Use lexical_bm25 or metadata_exact. With local models, long_term supports vector, hybrid and reranking."
     )]
     async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
         if request.namespace.trim().is_empty() || request.top_k == 0 {
             return invalid("Provide namespace and a positive top_k");
         }
         match self.memory.query(request).await {
-            Ok(blocks) => CallToolResult::structured(json!({
-                "formatted_context": format_context(&blocks), "blocks": blocks,
-                "media_attachments": [], "degraded": false
+            Ok(result) => CallToolResult::structured(json!({
+                "formatted_context": format_context(&result.blocks), "blocks": result.blocks, "trace": result.trace,
+                "media_attachments": [], "degraded": result.degraded, "degradation_reason": result.degraded.then_some("reranker_unavailable")
             })),
             Err(error) => memory_error(error),
         }
@@ -149,11 +149,19 @@ pub struct Daemon {
 impl Daemon {
     /// Start on an available loopback port using a private PostgreSQL database.
     pub async fn start(database: &str) -> anyhow::Result<Self> {
+        Self::with_models(database, None).await
+    }
+
+    /// Bind a daemon with an optional shared text runtime.
+    pub async fn with_models(
+        database: &str,
+        models: Option<Arc<dyn TextModels>>,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let board = Arc::new(Blackboard::default());
         let store = Arc::new(PgStore::connect(database).await?);
-        let (memory, worker) = Memory::start(board.clone(), store);
+        let (memory, worker) = Memory::start(board.clone(), store, models);
         let tools = Tools {
             board,
             memory: Arc::new(memory),

@@ -10,24 +10,41 @@ clients share one loopback HTTP listener. Each daemon owns one in-memory
 blackboard and a bounded ingestion worker. Restarting it creates a fresh
 blackboard and reconnects to the same temporary PostgreSQL cluster.
 
-The workspace contains five crates. `tachikoma-mcp` wires the blackboard and
-PostgreSQL store into `tachikoma-rag` through `tachikoma-core` traits. The
-example alone owns the excerpts and manages the cluster. A short passage
-fits a single document row, so the demo needs no separate chunk tables.
-The store reserves a stable document ID per namespace and source, then
-commits text, tokens, metadata and the job's success together. Unfinished
+The six crates share contracts in `tachikoma-core`. The example owns the
+corpus, annotations and disposable cluster. `tachikoma-mcp` wires the
+blackboard, store and optional text models into `tachikoma-rag`. Clients
+can pass ordered `spans` to `memory_save`, each with an exclusive UTF-8 byte
+end and metadata. A newline separates successive spans. With no spans the
+whole text is one passage. RAG validates coverage before embedding.
+The store reserves a stable parent ID per namespace and source, then
+replaces all child rows and marks the job successful in one transaction.
+Each child carries the source ID plus its one-based position as its passage
+ID. Job status includes committed IDs and an embedding count. Unfinished
 jobs are marked failed on startup because their payloads lived in RAM.
 
 The demo supports long-term metadata lookup and lexical text search.
 PostgreSQL computes [BM25](../../crates/tachikoma-store-pg/src/bm25.sql)
 over filtered rows. Live notes score by the fraction of query words matched.
 For both tiers together the demo sorts these raw scores and puts the best
-hit last. The scores are uncalibrated across tiers. This small-corpus path
-scans documents and does not measure production search performance.
+hit last. The scores are uncalibrated across tiers.
+
+With the `models` feature, the evaluation daemon hosts `tachikoma-models`
+through PyO3. It loads EmbeddingGemma 2's text path and Jina Reranker v3.5.
+The store filters by namespace and parent metadata, then scores normalized
+768-dimensional PostgreSQL arrays by exact inner product in Rust. The
+single-writer store caches one filtered set of vectors in RAM. A different
+namespace, filter or model requires a reload. Replacement invalidates the
+cache under the same lock as the transaction. Hybrid
+queries fuse lexical and dense top-50 lists by passage ID with reciprocal
+rank fusion (constant 60). Optional reranking scores the best 50 before
+the final cutoff. Distinct speeches from the same scene can all qualify.
+The response includes candidate ranks, fusion and reranker scores. A
+reranking failure preserves the previous ordering and marks degradation.
+The benchmark rejects degraded runs.
 
 The remaining sections describe the target architecture. The demo omits
-`tachikoma-models`, vector indexes, reranking, automatic summaries, media
-handling and capacity eviction. It expires notes on access.
+native vector and BM25 indexes, automatic summaries, media handling and
+capacity eviction. It expires notes on access.
 
 ## System Topology
 

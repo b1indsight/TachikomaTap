@@ -1,8 +1,11 @@
 //! Bounded text ingestion and agent-directed retrieval.
 
+mod ingest;
+mod retrieve;
+pub use retrieve::Response;
 use std::{fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, Tier, words,
+    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, Tier, words,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
@@ -16,6 +19,7 @@ pub enum MemoryError {
 pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
+    models: Option<Arc<dyn TextModels>>,
     queue: mpsc::Sender<(Uuid, Save)>,
 }
 
@@ -24,12 +28,19 @@ impl Memory {
     pub fn start(
         board: Arc<dyn BlackboardStore>,
         store: Arc<dyn LongTermStore>,
+        models: Option<Arc<dyn TextModels>>,
     ) -> (Self, JoinHandle<()>) {
         let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
         let writer = store.clone();
+        let encoder = models.clone();
         let worker = tokio::spawn(async move {
             while let Some((id, request)) = jobs.recv().await {
-                if let Err(error) = writer.ingest(id, request).await {
+                if let Err(error) =
+                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request).await
+                {
+                    if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
+                        eprintln!("Cannot mark {id} failed: {write_error:#}");
+                    }
                     eprintln!("Ingestion {id} failed: {error:#}");
                 }
             }
@@ -39,6 +50,7 @@ impl Memory {
                 board,
                 store,
                 queue,
+                models,
             },
             worker,
         )
@@ -64,30 +76,56 @@ impl Memory {
     }
 
     /// Validate routing before searching either tier, then put the best hit last.
-    pub async fn query(&self, query: Query) -> Result<Vec<Block>, MemoryError> {
-        use MemoryError::InvalidRoute;
-        if query.rerank || query.query_modality != "text" {
-            return Err(InvalidRoute("Use text with rerank=false"));
+    pub async fn query(&self, query: Query) -> Result<Response, MemoryError> {
+        use MemoryError::{InvalidRoute, Store};
+        if query.query_modality != "text" || query.top_k == 0 {
+            return Err(InvalidRoute("Expected text and positive top_k"));
         }
-        let mut terms;
-        let mut blocks = Vec::new();
-        let search = match query.mode.as_str() {
-            "metadata_exact" => {
-                if !matches!(query.scope, Scope::LongTerm) || query.filters.metadata.is_empty() {
+        let long = matches!(query.scope, Scope::LongTerm);
+        let mut response = Response::default();
+        if query.mode == "metadata_exact" {
+            if !long || query.rerank || query.filters.metadata.is_empty() {
+                return Err(InvalidRoute(
+                    "Use long_term metadata filters without reranking",
+                ));
+            }
+            response.blocks = self
+                .store
+                .search(
+                    &query.namespace,
+                    &query.filters,
+                    Search::Metadata,
+                    query.top_k,
+                )
+                .await
+                .map_err(Store)?;
+        } else {
+            let mut terms = words(query.query.as_deref().unwrap_or_default());
+            if terms.is_empty()
+                || !matches!(query.mode.as_str(), "lexical_bm25" | "vector" | "hybrid")
+            {
+                return Err(InvalidRoute("Provide text and a supported retrieval mode"));
+            }
+            terms.sort_unstable();
+            terms.dedup();
+            if query.mode != "lexical_bm25"
+                || query.rerank
+                || (self.models.is_some() && long && query.top_k <= 50)
+            {
+                if !long || query.top_k > 50 {
                     return Err(InvalidRoute(
-                        "metadata_exact requires long_term scope and metadata filters",
+                        "Use long_term and top_k <= 50 for model retrieval",
                     ));
                 }
-                Search::Metadata
-            }
-            "lexical_bm25" => {
-                terms = words(query.query.as_deref().unwrap_or_default());
-                if terms.is_empty() {
-                    return Err(InvalidRoute("Provide a text query with at least one word"));
-                }
-                terms.sort_unstable();
-                terms.dedup();
-                if !matches!(query.scope, Scope::LongTerm) {
+                let models = self
+                    .models
+                    .clone()
+                    .ok_or(InvalidRoute("Start with local models enabled"))?;
+                response = retrieve::ranked(self.store.as_ref(), models, &query, &terms)
+                    .await
+                    .map_err(Store)?;
+            } else {
+                if !long {
                     let session = query
                         .session_id
                         .as_deref()
@@ -96,28 +134,32 @@ impl Memory {
                     if !query.filters.metadata.is_empty() {
                         return Err(InvalidRoute("Metadata filters require long_term scope"));
                     }
-                    blocks = self.board.search(&query.namespace, session, &terms);
+                    response.blocks = self.board.search(&query.namespace, session, &terms);
                 }
-                Search::Bm25(&terms)
+                if !matches!(query.scope, Scope::ShortTerm) {
+                    response.blocks.extend(
+                        self.store
+                            .search(
+                                &query.namespace,
+                                &query.filters,
+                                Search::Bm25(&terms),
+                                query.top_k,
+                            )
+                            .await
+                            .map_err(Store)?,
+                    );
+                }
             }
-            _ => return Err(InvalidRoute("Use lexical_bm25 or metadata_exact")),
-        };
-        if !matches!(query.scope, Scope::ShortTerm) {
-            blocks.extend(
-                self.store
-                    .search(&query.namespace, &query.filters, search, query.top_k)
-                    .await
-                    .map_err(MemoryError::Store)?,
-            );
         }
+        let blocks = &mut response.blocks;
         blocks.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.passage_id.cmp(&b.passage_id))
         });
         blocks.truncate(query.top_k);
         blocks.reverse();
-        Ok(blocks)
+        Ok(response)
     }
 }
 
@@ -139,8 +181,8 @@ pub fn format_context(blocks: &[Block]) -> String {
         };
         writeln!(
             context,
-            r#"<memory_block tier="{tier}" doc_id="{}" score="{}" source="{}">{}</memory_block>"#,
-            block.doc_id,
+            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}" source="{}">{}</memory_block>"#,
+            block.doc_id, escape(&block.passage_id),
             block.score,
             escape(&block.source),
             escape(&block.content)

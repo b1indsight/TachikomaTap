@@ -55,21 +55,24 @@ impl Client {
 
     /// Wait for the committed passage before allowing the editor to search.
     pub async fn save(&self, passage: &Passage) -> Result<Value> {
-        let job = self
-            .call(
-                "memory_save",
-                json!({
-                    "namespace": "shakespeare", "source_id": passage.source, "agent_id": "reader",
-                    "title": passage.play, "content": passage.text,
-                    "metadata": {"play": passage.play, "act": passage.act, "scene": passage.scene}
-                }),
-            )
+        let status = self
+            .save_document(json!({
+                "namespace": "shakespeare", "source_id": passage.source, "agent_id": "reader",
+                "title": passage.play, "content": passage.text,
+                "metadata": {"play": passage.play, "act": passage.act, "scene": passage.scene}
+            }))
             .await?;
+        Ok(status["document_id"].clone())
+    }
+
+    /// Follow the job receipt to a terminal state before any dependent read.
+    pub async fn save_document(&self, request: Value) -> Result<Value> {
+        let job = self.call("memory_save", request).await?;
         ensure!(
             job["status"] == "queued" && job["document_id"].is_string(),
             "Bad receipt: {job}"
         );
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(180), async {
             loop {
                 let status = self
                     .call("memory_job_status", json!({"job_id": job["job_id"]}))
@@ -80,7 +83,7 @@ impl Client {
                             status["document_id"] == job["document_id"],
                             "Wrong document: {status}"
                         );
-                        return Ok(job["document_id"].clone());
+                        return Ok(status);
                     }
                     Some("queued" | "running") => sleep(Duration::from_millis(10)).await,
                     _ => bail!("Ingestion failed: {status}"),

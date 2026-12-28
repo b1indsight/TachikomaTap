@@ -1,0 +1,10 @@
+[package]
+name = "tachikoma-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pyo3 = { version = "0.28", features = ["auto-initialize"], optional = true}
+tachikoma-core.workspace = true

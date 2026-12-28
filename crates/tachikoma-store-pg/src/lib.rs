@@ -2,11 +2,21 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tachikoma_core::{Block, Filters, Job, LongTermStore, Save, Search, Tier, words};
+use tachikoma_core::{Block, Filters, Job, LongTermStore, Passage, Save, Search, Tier};
+use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls, Row, types::Json};
 use uuid::Uuid;
 
-pub struct PgStore(Client);
+mod dense;
+
+pub struct PgStore(Mutex<State>);
+
+struct State {
+    client: Client,
+    // Only this daemon writes the private schema. Keep at most one filtered
+    // snapshot to avoid transferring the full embedding matrix per query.
+    vectors: Option<dense::Snapshot>,
+}
 
 impl PgStore {
     /// Initialize an isolated schema in the demo's private database.
@@ -18,7 +28,10 @@ impl PgStore {
             }
         });
         client.batch_execute(include_str!("schema.sql")).await?;
-        Ok(Self(client))
+        Ok(Self(Mutex::new(State {
+            client,
+            vectors: None,
+        })))
     }
 }
 
@@ -29,6 +42,23 @@ fn job(row: Row) -> Job {
         status: row.get("status"),
         attempt_count: row.get("attempt_count"),
         error: row.get("error"),
+        passage_ids: row.get("passage_ids"),
+        embedding_count: row.get("embedding_count"),
+    }
+}
+
+fn block(row: Row) -> Block {
+    let source: String = row.get("source_id");
+    let position = row.get::<_, i32>("position") as usize;
+    Block {
+        tier: Tier::LongTerm,
+        doc_id: row.get("document_id"),
+        passage_id: format!("{source}:{position}"),
+        position,
+        source,
+        metadata: row.get("provenance"),
+        content: row.get("content"),
+        score: row.get("score"),
     }
 }
 
@@ -37,6 +67,9 @@ impl LongTermStore for PgStore {
     async fn enqueue(&self, request: &Save) -> Result<Job> {
         let row = self
             .0
+            .lock()
+            .await
+            .client
             .query_one(
                 "WITH reserved AS (
                 INSERT INTO documents (namespace, source_id) VALUES ($1, $2)
@@ -50,40 +83,85 @@ impl LongTermStore for PgStore {
         Ok(job(row))
     }
 
-    async fn ingest(&self, job_id: Uuid, request: Save) -> Result<()> {
+    async fn begin(&self, id: Uuid) -> Result<()> {
         self.0
+            .lock()
+            .await
+            .client
             .execute(
                 "UPDATE jobs SET status = 'running', attempt_count = 1 WHERE job_id = $1",
-                &[&job_id],
+                &[&id],
             )
             .await?;
-        let tokens = words(&request.content);
-        let result = self.0.execute(
-            "WITH saved AS (
-                UPDATE documents SET title = $2, agent_id = $3, content = $4, metadata = $5, tokens = $6
-                WHERE document_id = (SELECT document_id FROM jobs WHERE job_id = $1)
-                RETURNING document_id
+        Ok(())
+    }
+
+    async fn fail(&self, id: Uuid, reason: &str) -> Result<()> {
+        self.0
+            .lock()
+            .await
+            .client
+            .execute(
+                "UPDATE jobs SET status = 'failed', error = $2 WHERE job_id = $1",
+                &[&id, &reason],
             )
-            UPDATE jobs SET status = 'succeeded' FROM saved
-            WHERE job_id = $1 AND jobs.document_id = saved.document_id",
-            &[&job_id, &request.title, &request.agent_id, &request.content,
-                &Json(request.metadata), &tokens],
-        ).await;
-        if let Err(error) = result {
-            self.0
-                .execute(
-                    "UPDATE jobs SET status = 'failed', error = $2 WHERE job_id = $1",
-                    &[&job_id, &error.to_string()],
-                )
-                .await?;
-            return Err(error.into());
-        }
+            .await?;
+        Ok(())
+    }
+
+    async fn commit(
+        &self,
+        id: Uuid,
+        request: Save,
+        passages: Vec<Passage>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let mut state = self.0.lock().await;
+        // Invalidate before awaiting COMMIT, even if the caller is cancelled.
+        state.vectors = None;
+        let tx = state.client.transaction().await?;
+        let row = tx
+            .query_one(
+                "UPDATE documents SET title = $2, agent_id = $3, metadata = $4
+             WHERE document_id = (SELECT document_id FROM jobs WHERE job_id = $1)
+             RETURNING document_id",
+                &[
+                    &id,
+                    &request.title,
+                    &request.agent_id,
+                    &Json(request.metadata),
+                ],
+            )
+            .await?;
+        let parent: Uuid = row.get(0);
+        tx.execute("DELETE FROM passages WHERE document_id = $1", &[&parent])
+            .await?;
+        tx.execute(
+            "INSERT INTO passages (document_id, position, content, metadata, tokens, embedding, model)
+             SELECT $1, i, content, metadata, tokens, vector, $3
+             FROM ROWS FROM(jsonb_to_recordset($2) AS
+                (content text, metadata jsonb, tokens text[], vector real[]))
+             WITH ORDINALITY AS batch(content, metadata, tokens, vector, i)",
+            &[&parent, &Json(passages), &model]).await?;
+        tx.execute(
+            "UPDATE jobs SET status = 'succeeded',
+                passage_ids = (SELECT array_agg($2::text || ':' || position ORDER BY position)
+                               FROM passages WHERE document_id = $3),
+                embedding_count = (SELECT count(embedding) FROM passages WHERE document_id = $3)
+             WHERE job_id = $1",
+            &[&id, &request.source_id, &parent],
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     async fn status(&self, id: Uuid) -> Result<Job> {
         Ok(job(self
             .0
+            .lock()
+            .await
+            .client
             .query_one("SELECT * FROM jobs WHERE job_id = $1", &[&id])
             .await?))
     }
@@ -95,36 +173,31 @@ impl LongTermStore for PgStore {
         search: Search<'_>,
         limit: usize,
     ) -> Result<Vec<Block>> {
-        let limit = i64::try_from(limit)?;
+        let mut state = self.0.lock().await;
+        let State { client, vectors } = &mut *state;
         let metadata = Json(&filters.metadata);
+        let limit = i64::try_from(limit)?;
         let rows = match search {
-            Search::Metadata => self
-                .0
-                .query(
-                    "SELECT document_id, source_id, content, 1.0::float8 AS score FROM documents
-                 WHERE namespace = $1 AND content IS NOT NULL AND metadata @> $2
-                 ORDER BY source_id LIMIT $3",
-                    &[&namespace, &metadata, &limit],
-                )
-                .await?,
-            Search::Bm25(terms) => {
-                self.0
-                    .query(
-                        include_str!("bm25.sql"),
-                        &[&namespace, &metadata, &terms, &limit],
-                    )
-                    .await?
+            Search::Metadata => client.query(
+                "SELECT document_id, source_id, position, content, d.metadata || p.metadata AS provenance,
+                 1.0::float8 AS score FROM documents d JOIN passages p USING(document_id)
+                 WHERE namespace = $1 AND d.metadata @> $2 ORDER BY source_id, position LIMIT $3",
+                &[&namespace, &metadata, &limit],
+            ).await?,
+            Search::Bm25(terms) => client.query(include_str!("bm25.sql"),
+                &[&namespace, &metadata, &terms, &limit]).await?,
+            Search::Vector(query, model) => {
+                if vectors.as_ref().is_none_or(|s| !s.matches(namespace,filters,model)) {
+                    *vectors = Some(dense::Snapshot::load(client,namespace,filters,model).await?);
+                }
+                let (ids, positions, scores) = vectors.as_ref().unwrap().top(query,limit as usize);
+                client.query(
+                    "SELECT document_id, source_id, position, content, d.metadata || p.metadata AS provenance, score
+                     FROM unnest($1::uuid[], $2::int[], $3::float8[]) WITH ORDINALITY AS hits(document_id, position, score, i)
+                     JOIN passages p USING(document_id, position) JOIN documents d USING(document_id) ORDER BY i",
+                    &[&ids,&positions,&scores]).await?
             }
         };
-        Ok(rows
-            .into_iter()
-            .map(|row| Block {
-                tier: Tier::LongTerm,
-                doc_id: row.get("document_id"),
-                source: row.get("source_id"),
-                content: row.get("content"),
-                score: row.get("score"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(block).collect())
     }
 }

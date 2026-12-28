@@ -1,18 +1,27 @@
 CREATE SCHEMA IF NOT EXISTS shakespeare_demo;
 SET search_path TO shakespeare_demo;
 
--- One short passage is both parent and child. A new source reserves an ID
--- immediately but remains invisible to readers until its first successful job.
+-- Reserve the parent ID before ingestion. Only committed children are searchable.
 CREATE TABLE IF NOT EXISTS documents (
     document_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     namespace text NOT NULL,
     source_id text NOT NULL,
     title text,
     agent_id text,
-    content text,
     metadata jsonb,
-    tokens text[],
     UNIQUE (namespace, source_id)
+);
+
+CREATE TABLE IF NOT EXISTS passages (
+    document_id uuid NOT NULL REFERENCES documents ON DELETE CASCADE,
+    position integer NOT NULL,
+    content text NOT NULL,
+    metadata jsonb NOT NULL,
+    tokens text[] NOT NULL,
+    embedding real[] CHECK (cardinality(embedding) = 768),
+    model text,
+    PRIMARY KEY (document_id, position),
+    CHECK ((embedding IS NULL) = (model IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -20,6 +29,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     document_id uuid NOT NULL REFERENCES documents,
     status text NOT NULL DEFAULT 'queued',
     attempt_count int NOT NULL DEFAULT 0,
+    passage_ids text[] NOT NULL DEFAULT '{}',
+    embedding_count integer NOT NULL DEFAULT 0,
     error text
 );
 
