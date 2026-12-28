@@ -2,15 +2,15 @@
 
 **Goal**
 
-Let two MCP clients share a reading note, save Shakespeare passages and retrieve
-the right passage after a server restart. The repository currently describes
-these [memory flows](../feature-walkthroughs/multi-agent-memory-flows.md) but
-has no executable entry point. This demo covers the text paths of flows 1, 2
-and 4. It does not measure model quality or implement the full server.
+Let two MCP clients share a reading note and retrieve individual Shakespeare
+passages across a daemon restart. Measure how dense retrieval, rank fusion
+and a learned reranker affect the evidence and answers returned for the same
+questions. The [memory flows](../feature-walkthroughs/multi-agent-memory-flows.md)
+remain text-only. The existing lightweight demo stays runnable without models.
 
 ## Plan
 
-### Acceptance demo
+### Acceptance demo without model downloads
 
 With Rust and PostgreSQL server tools on the path, run the following from the
 repository root as an ordinary user.
@@ -73,6 +73,83 @@ these independent expectations, using a top-one limit for the other queries.
    content and then replaces a passage under the same source ID, checking for
    duplicates and stale matches.
 
+### Passage retrieval and evaluation
+
+With the pinned local checkpoints and Python inference dependencies installed
+as documented in the README, run the model-enabled example from the workspace.
+
+```sh
+cargo run --release --example shakespeare --features models -- --evaluate
+```
+
+1. Load a fixed English corpus from Hamlet, Macbeth and Romeo and Juliet.
+   Include at least 60 separately addressable passages so the top-50 pool
+   can miss relevant evidence. Include the original excerpts, adjacent
+   speeches and similar distractors. Bundle edition attribution and preserve
+   play, act, scene, speaker and line or passage offsets.
+2. Send each scene through `memory_save`, wait for successful jobs, and
+   query individual passages through `memory_query`. For example, compare
+   the evidence for sleep in two plays with the following tool arguments.
+
+```json
+{
+  "namespace": "shakespeare-eval",
+  "scope": "long_term",
+  "mode": "hybrid",
+  "query_modality": "text",
+  "query": "Who murders sleep, and who wonders what dreams may follow death?",
+  "top_k": 5,
+  "rerank": true
+}
+```
+
+   The reference answer requires evidence from Macbeth 2.2 and Hamlet 3.1.
+   Retrieving just one of those two facts earns half the statement recall.
+   Record misses as measured outcomes. Never force either passage into the
+   candidate list or assert that reranking must improve a score.
+3. Run BM25, vector-only, hybrid and hybrid with reranking over identical
+   questions and filters. Use at least 20 fixed questions covering quotations,
+   paraphrases and multiple evidence passages. Freeze relevant passage IDs,
+   acceptable supporting spans per reference claim and answer relevance
+   labels before scoring. Keep all labels on the evaluator side.
+4. Print a comparison table and write a machine-readable report with corpus
+   and model revisions, questions, gold IDs, ranked hits, stage scores, cited
+   answers, per-query metrics and macro averages. Capture warm query p50/p95
+   latency separately from startup, ingestion and evaluation. Publish measured
+   results and reproduction instructions with the walkthrough.
+5. Restart against the same cluster and check stored vectors are reusable.
+   Re-saving a scene must preserve passage identity without duplicates.
+   Replacing it must remove stale text and vector candidates together. A
+   failed embedding must leave the previous complete scene visible. Verify
+   filters apply to both retrieval paths and reranking sees candidates
+   beyond the final cutoff.
+
+### Metric definitions
+
+Use best-first unique passage IDs, reversing the MCP context order once.
+Score the same ranking at K = 1, 3 and 5. Count missing slots as misses and
+count each relevant passage or reference fact at most once. For answerable
+questions with no hits, give zero credit and record an empty answer.
+
+| Metric | Per-question calculation |
+| --- | --- |
+| Hit@K, Precision@K, Recall@K | Any relevant hit, relevant hits divided by K, and relevant hits divided by all gold passages |
+| MRR@K | Reciprocal rank of the first relevant hit within K, zero if absent, averaged across questions |
+| MAP@K | Sum of precision at relevant ranks divided by min(K, gold count), averaged across questions |
+| nDCG@K | Binary gain discounted by log2(rank + 1), divided by ideal discounted gain |
+| Statement recall@K | Fraction of reference claims supported by at least one retrieved gold evidence span |
+| Extractive answer relevance@K | Fraction of returned answer statements labelled relevant to the question |
+
+For answer evaluation, take the first complete sentence of each selected
+passage in rank order, deduplicate and cite it. Use the same extraction rule
+for all routes. Label sentence relevance independently of passage relevance.
+Check every citation against its stored text. This measures the relevance of
+an extractive answer, with no claim about generative model faithfulness.
+Validate metric arithmetic with a small hand-ranked case including a missed
+fact, a duplicate and an irrelevant first result. See the
+[evaluation goals](../architecture/memory-and-rag.md#reserved-evolution-hooks)
+and [RAG evaluation discussion](https://blog.b1indsight.dev/posts/2026_rag/).
+
 ### Cross-module interface and behavior
 
 Use the [Rust module boundaries](../architecture/overview.md#module-map) and
@@ -80,35 +157,50 @@ the [MCP tool fields](../architecture/local-models-and-mcp.md#mcp-tool-surface).
 The example owns the corpus and expectations. It talks to the same daemon as
 other clients, with no direct database writes or play-specific server logic.
 
-- `tachikoma-mcp` hosts the five tools above with `rmcp` and `axum`.
-  It validates text-only inputs and exposes only supported capabilities.
-  Unsupported query routes, including vector, hybrid and reranking requests,
-  return `INVALID_QUERY_ROUTING`. Attachments are rejected at the boundary.
-- `tachikoma-core` defines the shared request, response, error and store
-  contracts. `tachikoma-blackboard` owns in-process key isolation, version
-  checks, session cursors and TTL. Writes return `consolidation_scheduled: false`.
-  Automatic summarization and capacity eviction are outside the demo.
-- `tachikoma-rag` accepts a text save, returns a queued job receipt and
-  runs ingestion in a bounded worker. It routes queries through the core
-  store contracts, combines tier results and formats source-labelled blocks
-  in ascending score order. Each short excerpt fits one parent and one child.
-- `tachikoma-store-pg` owns job transitions, atomic replacement keyed by
-  `(namespace, source_id)`, metadata filtering and BM25 scoring over stored
-  text. Use an isolated demo schema and compute BM25 with ordinary PostgreSQL
-  SQL for this small corpus. This avoids extension installation and full
-  model startup, at the cost of scanning the eligible passages on each query.
-  It leaves the [production index and vector design](../architecture/memory-and-rag.md#indexing-strategy)
-  unchanged. No existing data or clients require migration.
+- `tachikoma-mcp` hosts the same five tools. The model-enabled daemon
+  accepts long-term text `vector` and `hybrid` routes and `rerank: true`
+  on ranked long-term searches. Metadata lookup bypasses inference.
+  Unsupported combinations still return `INVALID_QUERY_ROUTING`.
+  The lightweight profile and volatile blackboard retain their existing behavior.
+- `tachikoma-core` defines `Embedder`, `Reranker` and passage store contracts.
+  Extend long-term blocks with stable passage ID, parent ID, position and
+  provenance. Trace lexical and vector ranks, fusion score and rerank score
+  per candidate. Preserve `doc_id`, `source` and best-last formatted context.
+- `tachikoma-models` runs the text path of
+  [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)
+  and listwise [Jina Reranker v3.5](https://huggingface.co/jinaai/jina-reranker-v3.5)
+  locally through an optional in-process Python binding. Pin dependencies
+  and model revisions, review any custom model code before loading and
+  keep weights outside Git. Document Jina's non-commercial license.
+  Use the [documented prefixes and precision](../architecture/local-models-and-mcp.md#2-in-process-full-modality-local-model-runtime-tachikoma-models)
+  and reject nonfinite or mismatched embeddings.
+- `tachikoma-rag` splits each scene into ordered, non-overlapping speech
+  passages before embedding. The scene is the parent. Each independently
+  retrievable passage is a child. Preserve multiple hits from one scene for
+  passage evaluation. Retrieve up to 50 per route, fuse by passage ID with
+  reciprocal rank fusion (constant 60), then rerank up to 50 candidates
+  before applying `top_k`. Report degradation on inference failure. The
+  evaluator must fail visibly if a requested model stage did not run.
+- `tachikoma-store-pg` commits the scene, passages, tokens, normalized
+  768-dimensional vectors, model identity and job success atomically.
+  Filter namespace and metadata before scoring. Compute BM25 over passages
+  and exact inner products over PostgreSQL arrays for the small demo corpus.
+  The private cluster starts clean, so this change needs no persistent
+  schema migration. The [production index design](../architecture/memory-and-rag.md#indexing-strategy)
+  remains unchanged.
 
-Add the entry command and prerequisites to the README, distinguish the demo
-profile in the architecture overview, and link the Shakespeare walkthrough and
-its automated behavior test from the existing flows.
+Update the README, architecture overview and walkthrough together with
+the implementation. Separate deterministic fixture checks from the full
+checkpoint-backed measurement run.
 
 ### Rejected alternatives and reasons
 
 - A search over files alone cannot demonstrate independent clients sharing
   live state or the different restart behavior of the two tiers.
-- Requiring the full multimodal runtime and native search extensions would
-  make three short text lookups depend on model downloads and custom database
-  setup. The selected lexical route exercises real ranking and persistence
-  while leaving semantic search, reranking and media handling untested.
+- A three-passage corpus fits entirely inside the candidate pool. It cannot
+  expose first-stage recall losses or distinguish several hits in one scene.
+- Using lexical overlap as a substitute for either model would undermine
+  the comparison of semantic retrieval and learned reranking.
+- Requiring a native vector index would complicate disposable cluster setup.
+  Exact scans provide a reproducible baseline but do not test HNSW speed or
+  approximate recall. Keep model downloads optional for the original demo.
