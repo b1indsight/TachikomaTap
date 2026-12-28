@@ -2,6 +2,33 @@
 
 TachikomaTap is a single-daemon Rust MCP server providing shared external memory for multi-agent systems. It combines a volatile, sub-millisecond **pure in-process memory blackboard** for live context synchronization with a durable **PostgreSQL + `pgvector` + BM25** long-term knowledge store modeled on the hybrid RAG architecture in [2026的RAG](https://blog.b1indsight.dev/posts/2026_rag/). All machine learning inference—embeddings, listwise reranking, and multimodal summarization/captioning—runs locally inside the server process.
 
+## Runnable text demo
+
+The [Shakespeare example](../../crates/tachikoma-mcp/examples/shakespeare/main.rs)
+implements a text subset of the target design below. Two independent MCP
+clients share one loopback HTTP listener. Each daemon owns one in-memory
+blackboard and a bounded ingestion worker. Restarting it creates a fresh
+blackboard and reconnects to the same temporary PostgreSQL cluster.
+
+The workspace contains five crates. `tachikoma-mcp` wires the blackboard and
+PostgreSQL store into `tachikoma-rag` through `tachikoma-core` traits. The
+example alone owns the excerpts and manages the cluster. A short passage
+fits a single document row, so the demo needs no separate chunk tables.
+The store reserves a stable document ID per namespace and source, then
+commits text, tokens, metadata and the job's success together. Unfinished
+jobs are marked failed on startup because their payloads lived in RAM.
+
+The demo supports long-term metadata lookup and lexical text search.
+PostgreSQL computes [BM25](../../crates/tachikoma-store-pg/src/bm25.sql)
+over filtered rows. Live notes score by the fraction of query words matched.
+For both tiers together the demo sorts these raw scores and puts the best
+hit last. The scores are uncalibrated across tiers. This small-corpus path
+scans documents and does not measure production search performance.
+
+The remaining sections describe the target architecture. The demo omits
+`tachikoma-models`, vector indexes, reranking, automatic summaries, media
+handling and capacity eviction. It expires notes on access.
+
 ## System Topology
 
 ```mermaid

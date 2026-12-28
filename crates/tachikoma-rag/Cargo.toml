@@ -1,0 +1,11 @@
+[package]
+name = "tachikoma-rag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tachikoma-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+uuid.workspace = true

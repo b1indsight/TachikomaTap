@@ -2,7 +2,33 @@
 
 This walkthrough guides reviewers through TachikomaTap's five core user-facing flows from trigger to observable outcome, including concurrency conflicts, backpressure, retries, and graceful degradation.
 
-> **Status note:** This repository currently contains architecture and workflow documentation only. Behavior test paths listed in the traceability table at the end identify the planned tests to be linked when the corresponding implementation PRs land.
+## Shakespeare text demo
+
+Follow the [setup instructions](../../README.md#run-the-shakespeare-demo)
+and run `cargo run --example shakespeare`. This executable subset of flows
+1, 2 and 4 starts its own PostgreSQL cluster and chooses a free loopback
+port. The full-system prerequisites below apply only to the planned flows.
+
+1. The reader publishes a note. The editor sees it once via incremental
+   sync. A stale write fails with `CONFLICT_VERSION_MISMATCH`, leaving the
+   original note at cursor 1. Another session sees nothing.
+2. The reader queues [three excerpts](../../crates/tachikoma-mcp/examples/shakespeare/corpus.rs)
+   through `memory_save` and polls `memory_job_status` before querying.
+   The editor searches with `rerank: false`. The best matches are Hamlet
+   for `sleep perchance`, Macbeth for `murder sleep` and Romeo and Juliet
+   for `rose sweet`. The highest-scoring block appears last in the context.
+3. A combined search shows the live note and two saved passages with tier
+   labels. A metadata filter selects only Macbeth. An unrelated word and a
+   different namespace return no hits. Hybrid routing is rejected.
+4. After the daemon restarts, both clients reconnect. The blackboard starts
+   at cursor 0 and all three searches still pass before any new writes.
+   Saving Hamlet again yields one hit. Replacing it under the same source
+   removes the previous match for `perchance` and makes `arrows` searchable.
+
+The [behavior test](../../crates/tachikoma-mcp/examples/shakespeare/main.rs)
+runs this same scenario with `cargo test --example shakespeare`. A failed
+check, failed ingestion or timeout exits with an error. The temporary
+cluster lasts only for this run.
 
 ## Shared Starting Conditions
 
