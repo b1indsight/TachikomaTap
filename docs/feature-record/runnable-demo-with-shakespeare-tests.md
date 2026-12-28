@@ -3,10 +3,10 @@
 **Goal**
 
 Let two MCP clients share a reading note and retrieve individual Shakespeare
-passages across a daemon restart. Measure how dense retrieval, rank fusion
-and a learned reranker affect the evidence and answers returned for the same
-questions. The [memory flows](../feature-walkthroughs/multi-agent-memory-flows.md)
-remain text-only. The existing lightweight demo stays runnable without models.
+speeches across a daemon restart. Compare dense retrieval, rank fusion
+and a learned reranker across the full dialogue of 37 plays. The
+[memory flows](../feature-walkthroughs/multi-agent-memory-flows.md) remain
+text-only. The three-excerpt demo stays available as a quick smoke test.
 
 ## Plan
 
@@ -73,6 +73,36 @@ these independent expectations, using a top-one limit for the other queries.
    content and then replaces a passage under the same source ID, checking for
    duplicates and stale matches.
 
+### Full-play evaluation corpus
+
+Use all 37 plays in the [Moby Shakespeare XML collection](https://www.ibiblio.org/xml/examples/shakespeare/)
+marked up by Jon Bosak. Keep the source attribution and the original English
+spelling, punctuation and line order. Bundle the verified corpus or provide
+a checksum-pinned download with a reusable local cache. Keep the three
+smoke-test excerpts out of this index to avoid duplicating those speeches.
+
+| Coverage of the pinned edition | Speeches | Dialogue lines | English words |
+| --- | ---: | ---: | ---: |
+| Hamlet | 1,138 | 4,014 | 29,559 |
+| Macbeth | 649 | 2,385 | 16,436 |
+| Romeo and Juliet | 841 | 3,093 | 23,905 |
+| All 37 plays, including the three above | 31,014 | 107,791 | 811,350 |
+
+Count each XML `SPEECH` once, including speeches with several speakers.
+Count its `LINE` elements and match `[A-Za-z]+(?:['-][A-Za-z]+)*` in their
+text after excluding inline stage directions. Preserve dialogue following
+an inline direction. The SHA-256 of the source manifest is
+`16bc159610ab57e2ad49c3f531d7bad64accb7cb8bf042ac398d03fdf2399d71`.
+Reconstruct the manifest in the source directory with
+`shasum -a 256 *.xml | LC_ALL=C sort -k2` using the original filenames.
+
+Index one non-overlapping passage per speech. Keep each occurrence even
+when a line repeats elsewhere. A stable citation identifies the play, act,
+scene or special section, speech ordinal, speaker list and line range.
+The 750 scenes contain 30,993 speeches. Include the other 21 speeches
+directly under prologues, epilogues and inductions as well. Do not pad
+the corpus by duplicating text or counting overlapping windows.
+
 ### Passage retrieval and evaluation
 
 With the pinned local checkpoints and Python inference dependencies installed
@@ -82,13 +112,14 @@ as documented in the README, run the model-enabled example from the workspace.
 cargo run --release --example shakespeare --features models -- --evaluate
 ```
 
-1. Load a fixed English corpus from Hamlet, Macbeth and Romeo and Juliet.
-   Include at least 60 separately addressable passages so the top-50 pool
-   can miss relevant evidence. Include the original excerpts, adjacent
-   speeches and similar distractors. Bundle edition attribution and preserve
-   play, act, scene, speaker and line or passage offsets.
-2. Send each scene through `memory_save`, wait for successful jobs, and
-   query individual passages through `memory_query`. For example, compare
+1. Verify the corpus manifest and send each scene or special section through
+   `memory_save`. Wait for successful jobs. Before scoring, reconcile the
+   source inventory with committed passage IDs and embedding counts from
+   `memory_job_status` per section and per play. Require all
+   31,014 passages to be searchable by both retrieval methods. Stop on
+   missing, duplicated, truncated or unembedded speeches. Print coverage
+   separately from the quality scores.
+2. Query individual passages through `memory_query`. For example, compare
    the evidence for sleep in two plays with the following tool arguments.
 
 ```json
@@ -107,14 +138,18 @@ cargo run --release --example shakespeare --features models -- --evaluate
    Retrieving just one of those two facts earns half the statement recall.
    Record misses as measured outcomes. Never force either passage into the
    candidate list or assert that reranking must improve a score.
-3. Run BM25, vector-only, hybrid and hybrid with reranking over identical
-   questions and filters. Use at least 20 fixed questions covering quotations,
-   paraphrases and multiple evidence passages. Freeze relevant passage IDs,
-   acceptable supporting spans per reference claim and answer relevance
-   labels before scoring. Keep all labels on the evaluator side.
+3. Run BM25, vector-only, hybrid and hybrid with reranking on the same
+   160 questions. For each play include one quotation, two paraphrases
+   and one question requiring multiple speeches. Add 12 cross-play
+   questions, including the sleep comparison. Search all 37 plays on
+   every scored query without prefiltering by the expected play, scene
+   or speaker. Freeze relevant passage IDs, supporting spans per reference
+   claim and answer relevance labels before scoring. Keep all labels on
+   the evaluator side.
 4. Print a comparison table and write a machine-readable report with corpus
    and model revisions, questions, gold IDs, ranked hits, stage scores, cited
-   answers, per-query metrics and macro averages. Capture warm query p50/p95
+   answers, per-play passage counts, per-query metrics, overall macro
+   averages and breakdowns by question type. Capture warm query p50/p95
    latency separately from startup, ingestion and evaluation. Publish measured
    results and reproduction instructions with the walkthrough.
 5. Restart against the same cluster and check stored vectors are reusable.
@@ -141,7 +176,8 @@ questions with no hits, give zero credit and record an empty answer.
 | Extractive answer relevance@K | Fraction of returned answer statements labelled relevant to the question |
 
 For answer evaluation, take the first complete sentence of each selected
-passage in rank order, deduplicate and cite it. Use the same extraction rule
+speech in rank order, using the full speech for a sentence fragment.
+Deduplicate and cite the extracts. Use the same extraction rule
 for all routes. Label sentence relevance independently of passage relevance.
 Check every citation against its stored text. This measures the relevance of
 an extractive answer, with no claim about generative model faithfulness.
@@ -154,8 +190,9 @@ and [RAG evaluation discussion](https://blog.b1indsight.dev/posts/2026_rag/).
 
 Use the [Rust module boundaries](../architecture/overview.md#module-map) and
 the [MCP tool fields](../architecture/local-models-and-mcp.md#mcp-tool-surface).
-The example owns the corpus and expectations. It talks to the same daemon as
-other clients, with no direct database writes or play-specific server logic.
+The example owns XML parsing, source attribution, the corpus inventory and
+expectations. It talks to the same daemon as other clients, with no direct
+database writes or play-specific server logic.
 
 - `tachikoma-mcp` hosts the same five tools. The model-enabled daemon
   accepts long-term text `vector` and `hybrid` routes and `rerank: true`
@@ -163,8 +200,10 @@ other clients, with no direct database writes or play-specific server logic.
   Unsupported combinations still return `INVALID_QUERY_ROUTING`.
   The lightweight profile and volatile blackboard retain their existing behavior.
 - `tachikoma-core` defines `Embedder`, `Reranker` and passage store contracts.
-  Extend long-term blocks with stable passage ID, parent ID, position and
-  provenance. Trace lexical and vector ranks, fusion score and rerank score
+  Allow `memory_save` to carry ordered text span boundaries and provenance.
+  Preserve single-passage saves when spans are absent. Extend long-term
+  blocks with stable passage ID, parent ID, position and provenance.
+  Trace lexical and vector ranks, fusion score and rerank score
   per candidate. Preserve `doc_id`, `source` and best-last formatted context.
 - `tachikoma-models` runs the text path of
   [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)
@@ -174,17 +213,17 @@ other clients, with no direct database writes or play-specific server logic.
   keep weights outside Git. Document Jina's non-commercial license.
   Use the [documented prefixes and precision](../architecture/local-models-and-mcp.md#2-in-process-full-modality-local-model-runtime-tachikoma-models)
   and reject nonfinite or mismatched embeddings.
-- `tachikoma-rag` splits each scene into ordered, non-overlapping speech
-  passages before embedding. The scene is the parent. Each independently
-  retrievable passage is a child. Preserve multiple hits from one scene for
+- `tachikoma-rag` validates the spans, splits each scene or special section
+  at those boundaries and embeds the passages in batches. Each section is
+  a parent and each speech is a retrievable child. Preserve multiple hits from one scene for
   passage evaluation. Retrieve up to 50 per route, fuse by passage ID with
   reciprocal rank fusion (constant 60), then rerank up to 50 candidates
   before applying `top_k`. Report degradation on inference failure. The
   evaluator must fail visibly if a requested model stage did not run.
-- `tachikoma-store-pg` commits the scene, passages, tokens, normalized
+- `tachikoma-store-pg` commits the parent, passages, tokens, normalized
   768-dimensional vectors, model identity and job success atomically.
   Filter namespace and metadata before scoring. Compute BM25 over passages
-  and exact inner products over PostgreSQL arrays for the small demo corpus.
+  and exact inner products over PostgreSQL arrays for the full corpus.
   The private cluster starts clean, so this change needs no persistent
   schema migration. The [production index design](../architecture/memory-and-rag.md#indexing-strategy)
   remains unchanged.
@@ -197,8 +236,9 @@ checkpoint-backed measurement run.
 
 - A search over files alone cannot demonstrate independent clients sharing
   live state or the different restart behavior of the two tiers.
-- A three-passage corpus fits entirely inside the candidate pool. It cannot
-  expose first-stage recall losses or distinguish several hits in one scene.
+- A few dozen hand-picked excerpts leave most of the corpus inside the
+  top-50 pool. Whole plays supply competing speeches, recurring imagery and
+  similar wording across works without selecting distractors to fit the queries.
 - Using lexical overlap as a substitute for either model would undermine
   the comparison of semantic retrieval and learned reranking.
 - Requiring a native vector index would complicate disposable cluster setup.
