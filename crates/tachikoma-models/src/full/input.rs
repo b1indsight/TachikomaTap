@@ -27,11 +27,30 @@ pub(super) struct Budget {
     metadata: usize,
     parts: usize,
     frames: usize,
-    audio_ms: usize,
-    clips: usize,
+    audio: Vec<(u128, u128)>,
 }
 
 impl Budget {
+    fn charge_audio(&mut self, frames: usize, rate: usize) -> Result<(), ModelError> {
+        // Feature extraction pads all clips to the longest in the request.
+        require(self.audio.len() < 8, "audio budget exceeded")?;
+        self.audio.push((frames as u128, rate as u128));
+
+        // Add fractional seconds in exact common ticks. Keeping whole seconds
+        // separate bounds the fractional sum by 8 * 48000^8, which fits u128.
+        let ticks_per_second: u128 = self.audio.iter().map(|&(_, rate)| rate).product();
+        let mut seconds = 0;
+        let mut ticks = 0;
+        for &(frames, rate) in &self.audio {
+            seconds += frames / rate;
+            ticks += (frames % rate) * (ticks_per_second / rate);
+        }
+        require(
+            seconds + ticks.div_ceil(ticks_per_second) <= 60,
+            "audio budget exceeded",
+        )
+    }
+
     // Half the 1 MiB overhead allowance is for container allocations. The
     // remainder covers bounded text, sampling metadata and up to 32 vectors.
     pub fn container<T>(&mut self, items: &Vec<T>) -> Result<(), ModelError> {
@@ -74,13 +93,7 @@ impl Budget {
                         && (rate.div_ceil(100)..=rate * 30).contains(&(pcm.len() / channels)),
                     "expected 10ms to 30s of mono/stereo PCM at 16–48 kHz",
                 )?;
-                self.audio_ms += (pcm.len() * 1000).div_ceil(rate * channels);
-                // Feature extraction pads all clips to the longest in the request.
-                self.clips += 1;
-                require(
-                    self.audio_ms <= 60000 && self.clips <= 8,
-                    "audio budget exceeded",
-                )?;
+                self.charge_audio(pcm.len() / channels, rate)?;
                 self.bytes += pcm.capacity() * size_of::<f32>();
             }
             ModalityPart::VideoFrames {
@@ -195,4 +208,52 @@ pub(super) fn framed(input: ModalityInput, query: bool) -> Vec<ModalityPart> {
         }
     }
     vec![ModalityPart::Text(text)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admit_audio(clips: &[(usize, u32, u8)]) -> Result<(), ModelError> {
+        let mut budget = Budget::default();
+        for &(frames, sample_rate, channels) in clips {
+            budget.media(&ModalityPart::Audio {
+                sample_rate,
+                channels,
+                pcm: vec![0.; frames * usize::from(channels)],
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_duration_counts_frames_before_rounding_the_total() {
+        // The first and second clips straddle an exact millisecond boundary.
+        for (second, allowed) in [(319_998, true), (319_999, true), (320_000, false)] {
+            let clips = [
+                (320_001, 16_000, 1),
+                (second, 16_000, 1),
+                (320_000, 16_000, 1),
+            ];
+            assert_eq!(admit_audio(&clips).is_ok(), allowed);
+        }
+        // One extra 16 kHz frame offsets exactly three 48 kHz stereo frames.
+        for (last, allowed) in [(959_996, true), (959_997, true), (959_998, false)] {
+            let clips = [
+                (320_001, 16_000, 1),
+                (882_000, 44_100, 2),
+                (last, 48_000, 2),
+            ];
+            assert_eq!(admit_audio(&clips).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn audio_clip_limits_still_apply_at_the_duration_boundary() {
+        assert!(admit_audio(&[(360_000, 48_000, 1); 8]).is_ok());
+        assert!(admit_audio(&[(160, 16_000, 1); 9]).is_err());
+        assert!(admit_audio(&[(159, 16_000, 2)]).is_err());
+        assert!(admit_audio(&[(480_000, 16_000, 2); 2]).is_ok());
+        assert!(admit_audio(&[(480_001, 16_000, 2)]).is_err());
+    }
 }

@@ -67,7 +67,8 @@ def weight_bytes(directory, dtype, cls):
             model = cls.from_config(config, trust_remote_code=True)
         else:
             model = cls(config)
-    expected = model.state_dict()
+    # Preserve Parameter identity. Meta tensors have no usable storage pointers.
+    expected = model.state_dict(keep_vars=True)
     seen = set()
     count = 0
     for path in paths:
@@ -82,11 +83,18 @@ def weight_bytes(directory, dtype, cls):
                     raise ValueError(f"Unexpected tensor or shape: {key}")
                 seen.add(key)
                 count += math.prod(shape)
-    # Tied output heads share the embedding matrix and may be omitted on disk.
+    # Transformers can restore a tied group from any stored member. Require
+    # both the config-derived mapping and actual sharing on the meta model.
+    groups = {}
+    for alias, source in model.all_tied_weights_keys.items():
+        if alias in expected and expected[alias] is expected.get(source):
+            groups.setdefault(source, {source}).add(alias)
     missing = expected.keys() - seen
-    for key in missing:
-        if model.all_tied_weights_keys.get(key) not in seen:
-            raise ValueError(f"Missing tensor: {key}")
+    for names in groups.values():
+        if names & seen:
+            missing.difference_update(names)
+    if missing:
+        raise ValueError(f"Missing tensor: {min(missing)}")
     resident = sum(p.numel() * dtype.itemsize for p in model.parameters())
     resident += sum(b.numel() * b.element_size() for b in model.buffers())
     return max(resident, count * dtype.itemsize)

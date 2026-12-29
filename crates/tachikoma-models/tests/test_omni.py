@@ -22,6 +22,8 @@ from transformers import (
     BatchFeature,
     BertConfig,
     BertModel,
+    Gemma4Config,
+    Gemma4ForConditionalGeneration,
     Gemma4Processor,
     Gemma4VideoProcessor,
     GemmaTokenizer,
@@ -434,6 +436,83 @@ class BoundaryTests(unittest.TestCase):
                     model.parameters(), loaded.parameters(), strict=True
                 ):
                     self.assertTrue(torch.equal(expected, actual))
+
+    @staticmethod
+    def tiny_gemma(tied):
+        common = {"hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2}
+        attention = dict(
+            **common, num_key_value_heads=1, head_dim=8, intermediate_size=32
+        )
+        return Gemma4ForConditionalGeneration(
+            Gemma4Config(
+                tie_word_embeddings=tied,
+                text_config=dict(
+                    **attention,
+                    vocab_size=32,
+                    hidden_size_per_layer_input=0,
+                    global_head_dim=8,
+                    layer_types=["full_attention"],
+                    tie_word_embeddings=tied,
+                ),
+                vision_config=dict(**attention, position_embedding_size=16),
+                audio_config=dict(
+                    **common, output_proj_dims=16, subsampling_conv_channels=[4, 2]
+                ),
+            )
+        )
+
+    def test_gemma_preflight_accepts_either_stored_name_of_a_shared_matrix(self):
+        model = self.tiny_gemma(tied=True)
+        head, embedding = "lm_head.weight", "model.language_model.embed_tokens.weight"
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            model.config.save_pretrained(directory)
+            resident = sum(
+                t.numel() * t.element_size()
+                for t in (*model.parameters(), *model.buffers())
+            )
+            for omitted in (head, embedding):
+                with self.subTest(omitted=omitted):
+                    state = model.state_dict()
+                    del state[omitted]
+                    save_file(state, directory / "model.safetensors")
+                    self.assertEqual(
+                        omni.weight_bytes(directory, torch.float32, type(model)),
+                        resident,
+                    )
+                    loaded = omni.load_gemma(type(model), directory, torch.float32)
+                    self.assertIs(
+                        loaded.get_parameter(head), loaded.get_parameter(embedding)
+                    )
+                    actual = loaded.state_dict()
+                    for key, tensor in model.state_dict().items():
+                        self.assertTrue(torch.equal(actual[key], tensor), key)
+
+    def test_gemma_preflight_rejects_missing_or_misshaped_matrices(self):
+        head, embedding = "lm_head.weight", "model.language_model.embed_tokens.weight"
+        for tied, omitted, malformed in (
+            (True, (head, embedding), None),
+            (False, (embedding,), None),
+            (False, (head,), None),
+            (True, (embedding,), head),
+            (True, (head,), embedding),
+        ):
+            with (
+                self.subTest(tied=tied, omitted=omitted, malformed=malformed),
+                TemporaryDirectory() as temp,
+            ):
+                directory = Path(temp)
+                model = self.tiny_gemma(tied)
+                model.config.save_pretrained(directory)
+                state = model.state_dict()
+                for key in omitted:
+                    del state[key]
+                if malformed:
+                    state[malformed] = state[malformed][:-1]
+                save_file(state, directory / "model.safetensors")
+                error = "Unexpected tensor or shape" if malformed else "Missing tensor"
+                with self.assertRaisesRegex(ValueError, error):
+                    omni.weight_bytes(directory, torch.float32, type(model))
 
     def test_missing_tensor_rejected_before_materializing_weights(self):
         with TemporaryDirectory() as temp:
