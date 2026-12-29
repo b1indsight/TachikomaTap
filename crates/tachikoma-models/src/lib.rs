@@ -13,8 +13,8 @@ const MODEL: &str = "embeddinggemma2-f9972ac2-v1";
 fn runtime_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     PyModule::from_code(
         py,
-        c_str!(include_str!("runtime.py")),
-        c_str!("runtime.py"),
+        c_str!(include_str!("tachikoma_runtime.py")),
+        c_str!("tachikoma_runtime.py"),
         c_str!("tachikoma_runtime"),
     )
 }

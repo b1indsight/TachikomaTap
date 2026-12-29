@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 use tachikoma_core::models::{ModelError, Priority};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 type Job<M> = Box<dyn FnOnce(&M) + Send>;
 
@@ -24,6 +24,15 @@ struct Shared<M> {
 pub(crate) struct Scheduler<M> {
     shared: Arc<Shared<M>>,
     capacity: usize,
+    payloads: Arc<Semaphore>,
+}
+
+/// One reservation covers all inputs, intermediate results and unread replies.
+/// A mutable borrow allows only one queued job per reservation.
+pub(crate) struct Admission<'a, M> {
+    scheduler: &'a Scheduler<M>,
+    payload: Arc<OwnedSemaphorePermit>,
+    priority: Priority,
 }
 
 /// Removing cancelled requests also releases their captured media immediately.
@@ -86,9 +95,26 @@ impl<M: 'static> Scheduler<M> {
                 }
             })
             .map_err(|error| ModelError::Load(error.to_string()))?;
-        let scheduler = Self { shared, capacity };
+        let scheduler = Self {
+            shared,
+            capacity,
+            payloads: Arc::new(Semaphore::new(capacity + 1)),
+        };
         status.await.map_err(|_| ModelError::Worker)??;
         Ok(scheduler)
+    }
+
+    pub fn admit(&self, priority: Priority) -> Result<Admission<'_, M>, ModelError> {
+        let permit = self
+            .payloads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ModelError::Busy)?;
+        Ok(Admission {
+            scheduler: self,
+            priority,
+            payload: Arc::new(permit),
+        })
     }
 
     pub async fn run<T: Send + 'static>(
@@ -96,10 +122,24 @@ impl<M: 'static> Scheduler<M> {
         priority: Priority,
         work: impl FnOnce(&M) -> Result<T, ModelError> + Send + 'static,
     ) -> Result<T, ModelError> {
+        self.admit(priority)?.run(work).await
+    }
+}
+
+impl<M> Admission<'_, M> {
+    pub async fn run<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&M) -> Result<T, ModelError> + Send + 'static,
+    ) -> Result<T, ModelError> {
+        let priority = self.priority;
+        let shared = &self.scheduler.shared;
+        // Keep the permit with the job and its reply even if the caller drops
+        // its admission while a native operation is still running.
+        let payload = self.payload.clone();
         let (tx, rx) = oneshot::channel();
         let _ticket = {
-            let mut pending = self.shared.pending.lock().unwrap();
-            if pending.queue.len() >= self.capacity {
+            let mut pending = shared.pending.lock().unwrap();
+            if pending.queue.len() >= self.scheduler.capacity {
                 return Err(ModelError::Busy);
             }
             let id = pending.next;
@@ -113,14 +153,15 @@ impl<M: 'static> Scheduler<M> {
                     priority,
                     id,
                     Box::new(move |models| {
-                        let _ = tx.send(work(models));
+                        let _ = tx.send((work(models), payload));
                     }),
                 ),
             );
-            self.shared.ready.notify_one();
-            Ticket(&self.shared, id)
+            shared.ready.notify_one();
+            Ticket(shared, id)
         };
-        rx.await.map_err(|_| ModelError::Worker)?
+        let (result, _payload) = rx.await.map_err(|_| ModelError::Worker)?;
+        result
     }
 }
 
@@ -139,6 +180,18 @@ mod tests {
         sync::mpsc,
         task::{Context, Waker},
     };
+
+    #[tokio::test]
+    async fn enqueue_failure_returns_an_already_acquired_reservation() {
+        // A zero-length test queue forces the enqueue failure independently
+        // of worker timing, after admission has committed its payload slot.
+        let queue = Scheduler::start(0, || Ok(())).await.unwrap();
+        assert!(matches!(
+            queue.run(Save, |_| Ok(())).await,
+            Err(ModelError::Busy)
+        ));
+        assert_eq!(queue.payloads.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn dispatches_queries_first_and_releases_cancelled_and_failed_slots() {
@@ -161,6 +214,7 @@ mod tests {
         pending(active.as_mut());
         assert_ne!(ready.await.unwrap(), thread::current().id());
         drop(active);
+        assert_eq!(queue.payloads.available_permits(), 4);
         let order = Arc::new(Mutex::new(vec![]));
         let enqueue = |priority, label| {
             let order = order.clone();
@@ -180,6 +234,7 @@ mod tests {
             Err(ModelError::Busy)
         ));
         drop(cancelled);
+        assert_eq!(queue.payloads.available_permits(), 1);
         let rerank = enqueue(Interactive, "rerank");
         release.send(()).unwrap();
         for job in [summary, save, query, rerank] {
@@ -196,5 +251,6 @@ mod tests {
             Err(ModelError::Worker)
         ));
         assert_eq!(queue.run(Save, |_| Ok(42)).await.unwrap(), 42);
+        assert_eq!(queue.payloads.available_permits(), 5);
     }
 }

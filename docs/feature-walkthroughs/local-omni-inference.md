@@ -53,21 +53,29 @@ cargo test --locked -p tachikoma-models --features pyo3 --test offline -- --igno
    `cargo test --locked -p tachikoma-models --features pyo3 --lib`.
    The [scheduler test](../../crates/tachikoma-models/src/scheduler.rs)
    holds one active call, fills the queue, releases a cancelled slot and
-   checks dispatch order and recovery after a panic. For processor arguments
+   checks dispatch order and recovery after a panic. The
+   [paused batch test](../../crates/tachikoma-models/src/full/python.rs)
+   stops four callers after their second document finishes. With three queue
+   slots and one worker, a fifth batch must return `Busy` until a caller
+   consumes its results or cancels. For processor arguments
    and generation limits run
    `PYTHONPATH=crates/tachikoma-models/src "$PYO3_PYTHON" -m unittest discover -s crates/tachikoma-models/tests`.
 
 ## Handle failures
 
-- Leave room for the active job and all queued inputs. Startup fails on missing
-  components, incompatible packages or insufficient budget. A full queue
-  returns `Busy` immediately. Retry outside the model layer.
+- Leave room for all outstanding requests, including replies waiting for a
+  receiver. Startup fails on missing or mismatched tensors, incompatible
+  packages or insufficient budget. A full queue or exhausted reservations
+  return `Busy` immediately. Retry outside the model layer.
 - Keep requests within 32 KiB of text, 16 MiB of media and 64 parts. Byte
-  budgets count allocated buffer capacity. Each model call permits 16 million
-  image pixels in total. Supply at most eight normalized PCM clips of 10 ms
+  budgets count allocated buffer capacity. Logical counts use actual lengths.
+  Outer vectors and nested collection allocations share a separate 512 KiB
+  limit. Each model call permits 16 million image pixels in total. Supply at most eight normalized PCM clips of 10 ms
   to 30 s each (60 s aggregate, 16–48 kHz, mono or stereo). Supply at most
   256 RGB frames per clip and 32 sampled frames per request. Split longer
   inputs before submission. Expanded prompts must also fit the context window.
+- Correct malformed image bytes, MIME mismatches and reserved chat tokens
+  before resubmission. These return `ModelError::Invalid`.
 - Reject malformed output before committing any data. For document batches
   only a complete ordered result is returned. Keep the original job payload
   available for a bounded retry.

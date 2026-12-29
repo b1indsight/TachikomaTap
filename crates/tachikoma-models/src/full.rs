@@ -76,20 +76,10 @@ impl FullModels {
             scheduler,
         })
     }
+}
 
-    async fn embed(
-        &self,
-        input: ModalityInput,
-        query: bool,
-        priority: Priority,
-    ) -> Result<Vec<f32>, ModelError> {
-        self.scheduler
-            .run(priority, move |runtime| {
-                let vector = runtime.embed(framed(input, query))?;
-                validate_vector(vector)
-            })
-            .await
-    }
+fn embed(runtime: &Runtime, input: ModalityInput, query: bool) -> Result<Vec<f32>, ModelError> {
+    validate_vector(runtime.embed(framed(input, query))?)
 }
 
 fn validate_vector(vector: Vec<f32>) -> Result<Vec<f32>, ModelError> {
@@ -148,7 +138,11 @@ impl ModelRuntime for FullModels {
 
     async fn embed_query(&self, input: ModalityInput) -> Result<Vec<f32>, ModelError> {
         Budget::default().document(&input)?;
-        self.embed(input, true, Priority::Interactive).await
+        self.scheduler
+            .run(Priority::Interactive, move |runtime| {
+                embed(runtime, input, true)
+            })
+            .await
     }
 
     async fn embed_documents(
@@ -156,26 +150,33 @@ impl ModelRuntime for FullModels {
         inputs: Vec<ModalityInput>,
         priority: Priority,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
-        if inputs.is_empty() || inputs.capacity() > 32 {
+        if inputs.is_empty() || inputs.len() > 32 {
             return Err(ModelError::Invalid("expected 1–32 documents".into()));
         }
         let mut budget = Budget::default();
+        budget.container(&inputs)?;
         for input in &inputs {
             budget.document(input)?;
         }
         // Re-enter the queue between documents so queries can overtake bulk ingestion.
+        let mut admission = self.scheduler.admit(priority)?;
         let mut vectors = Vec::with_capacity(inputs.len());
         for input in inputs {
-            vectors.push(self.embed(input, false, priority).await?);
+            vectors.push(
+                admission
+                    .run(move |runtime| embed(runtime, input, false))
+                    .await?,
+            );
         }
         Ok(vectors)
     }
 
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError> {
-        if candidates.is_empty() || candidates.len() > 125 || candidates.capacity() > 256 {
+        if candidates.is_empty() || candidates.len() > 125 {
             return Err(ModelError::Invalid("expected 1–125 candidates".into()));
         }
         let mut budget = Budget::default();
+        budget.container(&candidates)?;
         for text in std::iter::once(&query).chain(&candidates) {
             budget.text(text)?;
             if text.trim().is_empty() {

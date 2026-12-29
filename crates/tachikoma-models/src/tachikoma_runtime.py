@@ -16,7 +16,7 @@ if not hasattr(tqdm, "_lock"):
     tqdm.set_lock(threading.RLock())
 
 
-def load_ranker(rerank, dtype, device):
+def verify_ranker(rerank):
     """Both paths use the pinned Jina package with its bundled projector."""
     for name, expected in (
         (
@@ -31,6 +31,10 @@ def load_ranker(rerank, dtype, device):
         with (rerank / name).open("rb") as source:
             if hashlib.file_digest(source, "sha256").hexdigest() != expected:
                 raise ValueError(f"Unexpected Jina {name}")
+
+
+def load_ranker(rerank, dtype, device):
+    verify_ranker(rerank)
     ranker, info = AutoModel.from_pretrained(
         rerank,
         local_files_only=True,

@@ -82,9 +82,12 @@ Only pure text gets `task: search result | query: {query}` or
 `title: {title} | text: {content}` with `none` for a missing title. Mixed
 inputs preserve their part order with native placeholders. Supply JPEG, PNG
 or WebP bytes, interleaved float PCM, or RGB8 frames with dimensions and source
-fps. The processor converts images to RGB, resamples audio to mono 16 kHz and
-samples video at up to 1 fps with source timestamps and 140 tokens per frame.
-Image budgets are 70, 140, 280, 560 or 1,120 tokens.
+fps. Rust selects up to one frame per second. Only selected frames, their
+source indices, the source frame count and timing cross into Python. The
+embedding processor expands timestamps in the prompt and uses up to 140
+tokens per frame. The worker converts images to RGB and resamples audio to
+mono 16 kHz. It pads 10 ms clips to 161 samples so the first analysis window
+is valid. Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 
 ### B. Text-only Jina reranking
 
@@ -98,7 +101,9 @@ oversized batches at the caller or narrow the candidate set.
 ### C. Local instruct generation
 
 A configured Transformers Gemma 4 instruct checkpoint with vision, audio
-and a chat template processes attachments directly. The runtime reserves
+and a chat template processes attachments directly. The runtime rejects
+tokenizer control strings in user-supplied text before rendering the chat
+template, including in entry fields and caption hints. It reserves
 space for the configured completion in the context window, requests greedy
 generation, decodes only new tokens and validates a single JSON object
 (optionally fenced as JSON). Unknown fields, blank required text, invalid tags
@@ -110,19 +115,28 @@ A [dedicated thread](../../crates/tachikoma-models/src/scheduler.rs) owns
 initialization, decoding, preprocessing and inference. One slot serializes
 all three models. The bounded queue dispatches interactive work first,
 then saves, then background consolidation. Ties preserve submission order.
-Documents re-enter individually. Active work finishes even if its caller
-cancels. Dropping a queued request removes it immediately. Continuous queries
-can delay background work.
+Documents re-enter the dispatch queue individually so a query can run
+between documents. Continuous queries can delay background work.
 
-The runtime reserves a configured workspace plus 17 MiB per queued and active
-request for captured inputs. It checks weight shapes at the requested precision
-before loading, then checks actual parameter and buffer sizes. The budget is
-admission control. Allocator overhead and peak activation memory depend on
+The scheduler also limits outstanding requests to queue capacity plus one.
+One reservation covers the whole batch through delivery, including remaining
+inputs, accumulated results and unread replies while the caller is suspended.
+Cancellation removes queued work immediately. Active work keeps its reservation
+until the worker finishes. Either admission or enqueue can return `Busy`.
+
+The runtime reserves a configured workspace plus 17 MiB per outstanding
+request for media, text, container allocations and results. Before loading,
+it constructs model shapes on the PyTorch meta device and checks each
+safetensors package against them, allowing tied heads to share their source
+matrix. After loading it checks actual parameter and buffer sizes. This
+controls admission. Allocator overhead and peak activation memory depend on
 the host and inputs. Size the workspace accordingly.
 
-Rust checks byte, MIME, duration and frame limits before admission. The worker
-checks image headers, sample values, visual token budgets and exact prompt
-lengths before the corresponding expensive operations. `ModelError` distinguishes
+Rust checks item counts separately from allocated buffer sizes. MIME, duration
+and frame limits apply before admission. The worker checks WebP canvas headers
+against the remaining pixel budget before opening the decoder. It checks
+sample values, visual token budgets and exact prompt lengths before the
+corresponding expensive operations. `ModelError` distinguishes
 invalid input, overload (`Busy`), startup, worker, inference and output failures.
 Callers own backoff and retry decisions.
 

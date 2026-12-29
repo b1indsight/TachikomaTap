@@ -35,8 +35,17 @@ fn append(list: &Bound<'_, PyList>, part: &ModalityPart) -> PyResult<()> {
             fps,
             frames,
         } => {
-            let frames: Vec<_> = frames.iter().map(Vec::as_slice).collect();
-            list.append(("video", *width, *height, *fps, frames))
+            let indices: Vec<_> = super::input::video_indices(frames.len(), *fps).collect();
+            let sampled: Vec<_> = indices.iter().map(|&i| frames[i].as_slice()).collect();
+            list.append((
+                "video",
+                *width,
+                *height,
+                *fps,
+                frames.len(),
+                indices,
+                sampled,
+            ))
         }
     }
 }
@@ -186,6 +195,124 @@ class Recorder:
             model_id: "test".into(),
             scheduler,
         }
+    }
+
+    #[test]
+    fn marshals_only_selected_rgb_buffers_and_original_timing() {
+        let mut frames = Vec::with_capacity(512);
+        frames.extend((0..240u8).map(|i| vec![i; 192]));
+        let video = ModalityPart::VideoFrames {
+            width: 8,
+            height: 8,
+            fps: 120.,
+            frames,
+        };
+        crate::full::Budget::default().media(&video).unwrap();
+        Python::attach(|py| {
+            let list = parts(py, &[video]).unwrap();
+            let item = list.get_item(0).unwrap();
+            assert_eq!(item.get_item(4).unwrap().extract::<usize>().unwrap(), 240);
+            assert_eq!(
+                item.get_item(5).unwrap().extract::<Vec<usize>>().unwrap(),
+                [0, 120]
+            );
+            assert_eq!(
+                item.get_item(6).unwrap().extract::<Vec<Vec<u8>>>().unwrap(),
+                [vec![0; 192], vec![120; 192]]
+            );
+        });
+    }
+
+    fn document() -> ModalityInput {
+        ModalityInput {
+            title: None,
+            parts: vec![ModalityPart::Text("chart".into())],
+        }
+    }
+
+    // Stop polling as soon as the worker signals a reply. No sleeps or races
+    // with the caller resuming and submitting the next document.
+    async fn pause_at_reply<F: Future + ?Sized>(mut batch: std::pin::Pin<&mut F>) {
+        use std::{
+            sync::Arc,
+            task::{Context, Wake, Waker},
+        };
+        struct Reply(tokio::sync::Notify);
+        impl Wake for Reply {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        let signal = Arc::new(Reply(tokio::sync::Notify::new()));
+        let waker = Waker::from(signal.clone());
+        // The recorder needs the GIL, so its reply cannot race this first poll.
+        Python::attach(|_| {
+            assert!(
+                batch
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            )
+        });
+        signal.0.notified().await;
+    }
+
+    #[tokio::test]
+    async fn paused_batches_hold_their_inputs_and_replies_until_consumed_or_cancelled() {
+        let models = recording_models().await;
+        let submit =
+            || models.embed_documents(vec![document(), document(), document()], Priority::Save);
+        let mut paused = Vec::new();
+        // Pause with one accumulated vector, one unread reply and one input.
+        for _ in 0..4 {
+            let mut batch = submit();
+            pause_at_reply(batch.as_mut()).await;
+            pause_at_reply(batch.as_mut()).await;
+            paused.push(batch);
+        }
+        assert!(matches!(submit().await, Err(ModelError::Busy)));
+        drop(paused.pop());
+        assert_eq!(models.embed_query(document()).await.unwrap()[0], 1.);
+        for batch in paused {
+            assert_eq!(batch.await.unwrap().len(), 3);
+        }
+        // Failure in a later document must return the batch's reservation too.
+        for _ in 0..5 {
+            let bad = ModalityInput {
+                title: None,
+                parts: vec![ModalityPart::Text("unknown".into())],
+            };
+            assert!(matches!(
+                models
+                    .embed_documents(vec![document(), bad], Priority::Save)
+                    .await,
+                Err(ModelError::Invalid(_))
+            ));
+        }
+        assert_eq!(submit().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn counts_items_independently_of_buffer_capacity() {
+        let models = recording_models().await;
+        let mut oversized = Vec::with_capacity(32768);
+        oversized.push(document());
+        assert!(matches!(
+            models.embed_documents(oversized, Priority::Save).await,
+            Err(ModelError::Invalid(_))
+        ));
+        let mut docs = Vec::with_capacity(64);
+        let mut doc = document();
+        doc.parts.reserve(100);
+        docs.push(doc);
+        assert_eq!(
+            models
+                .embed_documents(docs, Priority::Save)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

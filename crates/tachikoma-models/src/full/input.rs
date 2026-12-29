@@ -14,10 +14,19 @@ fn require(condition: bool, message: &str) -> Result<(), ModelError> {
     }
 }
 
+/// One sample per second at most. Admission uses the iterator's exact
+/// length, while the worker evaluates the indices once for the Python call.
+pub(super) fn video_indices(frames: usize, fps: f32) -> impl ExactSizeIterator<Item = usize> {
+    let step = f64::from(fps.max(1.));
+    let count = (frames as f64 / step).ceil() as usize;
+    (0..count).map(move |i| (i as f64 * step) as usize)
+}
+
 #[derive(Default)]
 pub(super) struct Budget {
     bytes: usize,
     text: usize,
+    metadata: usize,
     parts: usize,
     frames: usize,
     audio_ms: usize,
@@ -25,6 +34,16 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    // Half the 1 MiB overhead allowance is for container allocations. The
+    // remainder covers bounded text, sampling metadata and up to 32 vectors.
+    pub fn container<T>(&mut self, items: &Vec<T>) -> Result<(), ModelError> {
+        self.metadata += items.capacity() * size_of::<T>();
+        require(
+            self.metadata <= 512 * 1024,
+            "container allocation budget exceeded",
+        )
+    }
+
     pub fn text(&mut self, text: &String) -> Result<(), ModelError> {
         self.text += text.capacity();
         require(self.text <= 32768, "text budget exceeded")
@@ -54,7 +73,7 @@ impl Budget {
                     (16000..=48000).contains(&rate)
                         && (1..=2).contains(&channels)
                         && pcm.len().is_multiple_of(channels)
-                        && (rate / 100..=rate * 30).contains(&(pcm.len() / channels)),
+                        && (rate.div_ceil(100)..=rate * 30).contains(&(pcm.len() / channels)),
                     "expected 10ms to 30s of mono/stereo PCM at 16–48 kHz",
                 )?;
                 self.audio_ms += (pcm.len() * 1000).div_ceil(rate * channels);
@@ -77,10 +96,11 @@ impl Budget {
                         && (8..=8192).contains(height)
                         && (0.1..=120.).contains(fps)
                         && !frames.is_empty()
-                        && frames.capacity() <= 256,
+                        && frames.len() <= 256,
                     "invalid RGB video dimensions, rate or frame count",
                 )?;
-                self.frames += (frames.len() as f64 / f64::from(fps.max(1.))).ceil() as usize;
+                self.container(frames)?;
+                self.frames += video_indices(frames.len(), *fps).len();
                 require(self.frames <= 32, "sampled video frame budget exceeded")?;
                 for frame in frames {
                     require(
@@ -98,11 +118,10 @@ impl Budget {
         if let Some(title) = &input.title {
             self.text(title)?;
         }
+        self.container(&input.parts)?;
         self.parts += input.parts.len();
         require(
-            !input.parts.is_empty()
-                && input.parts.capacity() <= MAX_PARTS
-                && self.parts <= MAX_PARTS,
+            !input.parts.is_empty() && self.parts <= MAX_PARTS,
             "invalid input part count",
         )?;
         for part in &input.parts {
@@ -118,9 +137,10 @@ impl Budget {
 
     pub fn summary(&mut self, batch: &SummarizationBatch) -> Result<(), ModelError> {
         require(
-            !batch.entries.is_empty() && batch.entries.capacity() <= 32,
+            !batch.entries.is_empty() && batch.entries.len() <= 32,
             "invalid entry count",
         )?;
+        self.container(&batch.entries)?;
         self.text(&batch.namespace)?;
         self.text(&batch.session_id)?;
         for (i, (entry, attachments)) in batch.entries.iter().enumerate() {
@@ -133,15 +153,14 @@ impl Budget {
             for text in [&entry.topic, &entry.key, &entry.agent_id, &entry.content] {
                 self.text(text)?;
             }
-            require(entry.tags.capacity() <= 64, "too many entry tags")?;
+            self.container(&entry.tags)?;
+            self.container(attachments)?;
+            require(entry.tags.len() <= 64, "too many entry tags")?;
             for tag in &entry.tags {
                 self.text(tag)?;
             }
             self.parts += attachments.len();
-            require(
-                attachments.capacity() <= MAX_PARTS && self.parts <= MAX_PARTS,
-                "too many attachments",
-            )?;
+            require(self.parts <= MAX_PARTS, "too many attachments")?;
             for attachment in attachments {
                 self.media(attachment)?;
             }

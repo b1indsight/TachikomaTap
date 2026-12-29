@@ -35,7 +35,9 @@ pixels, duration, frames, unsupported media and context overflow before inferenc
 With one active job, queue a summary, a save and a query. The next dispatch
 must run the query, then the save, then the summary. Check FIFO ties, bounded
 admission, cancellation, worker failure and resource recovery without blocking
-the async executor.
+the async executor. Pause multiple document batches with replies outstanding.
+Keep all retained inputs and results within the admission budget until each
+receiver completes or cancels. An additional batch at capacity returns `Busy`.
 
 ### Cross-module interface and behavior
 
