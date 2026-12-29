@@ -22,7 +22,7 @@ println!("{}", daemon.url);
 daemon.stop().await?;
 ```
 
-The arguments are parent size, child size including overlap, and overlap
+The arguments are parent size, child size including overlap, and maximum overlap
 in Unicode characters. These are the defaults. For the small
 [acceptance example](../feature-record/postgres-memory-recursive-chunking.md)
 use `Chunking::new(64, 12, 3)?`. Send the requests to the printed MCP URL.
@@ -65,3 +65,15 @@ They verify migration of legacy Chinese text, recursive splitting, native
 index scans, tied results, checkpoint rejection, transaction rollback,
 overlapping workers, restart and namespace-scoped deletion. The production
 tests are opt-in so the demo still runs without extensions.
+
+For the overlap case, use the small settings and save `foo bar PostgreSQL`.
+Searching for `PostgreSQL` returns a child with a two-character overlap.
+Its expanded context contains the original text once. Fenced code comments
+leave the surrounding heading path intact.
+
+The migration case injects a failure after earlier pages were updated.
+It checks rollback, retries across 542 legacy rows and verifies the same
+1,001-character identifier through both search modes and after restart.
+The index validation case deliberately replaces required indexes only
+inside its temporary database. Startup reports the offending index name.
+After restoring the original index, the same document is searchable.

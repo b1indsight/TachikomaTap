@@ -19,7 +19,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     if request.spans.is_empty() {
         return config.split(request);
     }
-    for span in &mut request.spans {
+    for span in request.spans.drain(..) {
         let text = request
             .content
             .get(start..span.end)
@@ -30,10 +30,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
             "Expected newline between passages"
         );
 
-        let heading_path = span
-            .heading_path
-            .take()
-            .unwrap_or_else(|| request.title.clone());
+        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
         ensure!(!heading_path.trim().is_empty(), "Empty heading path");
         if span.overlap_prefix_len > 0 {
             let end = text
@@ -52,13 +49,20 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
         tokens.extend(words(text));
         passages.push(Passage {
             parent_order: 0,
+            parent_title: request.title.clone(),
+            joiner: if start > 0 && span.overlap_prefix_len == 0 {
+                "\n"
+            } else {
+                ""
+            }
+            .into(),
             start_byte: start,
             end_byte: span.end,
             content: text.into(),
             heading_path,
             overlap_prefix_len: span.overlap_prefix_len,
             tokens,
-            metadata: std::mem::take(&mut span.metadata),
+            metadata: span.metadata,
             vector: None,
         });
         start = span.end + 1;

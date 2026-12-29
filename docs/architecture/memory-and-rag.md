@@ -88,11 +88,18 @@ sequenceDiagram
 [Production startup and verification](../feature-walkthroughs/postgres-memory.md)
 use the existing `shakespeare_demo` schema. PgStore serializes migrations in a
 transaction. Version 1 extends the unversioned documents, passages and jobs,
-retains receipts and backfills legacy parents and mixed-language tokens.
+retains receipts and backfills legacy parents. It rebuilds all tokens,
+including long ASCII identifiers, in batches of 128 rows ordered by
+document ID and position. Any failed page rolls back the entire migration.
 Version 2 adds stored columns derived from the same passage row, a
 `vector(768)` HNSW inner-product index and a pg_textsearch BM25 index.
 This retains the original float arrays at the cost of duplicate vector storage.
 The schema pins one checkpoint and requires normalized embeddings.
+Startup verifies each native index against its table, access method,
+column, operator class and readiness. A mismatched index stops startup.
+The search module binds one set of eligibility predicates for all modes.
+Only the demo keeps an exact vector snapshot, keyed by namespace, filters
+and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
 Production sessions share a lock and read PostgreSQL directly.
 
@@ -115,13 +122,16 @@ or a tied cutoff triggers an exact filtered PostgreSQL inner-product query.
 Tied rows sort by source bytes and numeric position.
 
 For implicit text, RAG segments Markdown headings, retaining their hierarchy.
+Backtick and tilde fences protect code comments from heading detection.
 It recursively chooses paragraph, line (including list items), sentence,
 word or scalar boundaries. Parent regions are disjoint. Child overlap stays
-inside a parent. UTF-8 byte offsets refer to the input and overlap counts
+inside a parent and shrinks when needed to fit the next word.
+UTF-8 byte offsets refer to the input and overlap counts
 Unicode scalars. Explicit spans keep their caller-supplied byte ends,
 heading paths, metadata and validated overlaps. Existing rows without
 original offsets return null offsets. Each logical parent consists of
-ordered passage rows. The store reads selected (parent ID, revision) pairs
+ordered passage rows. RAG supplies each child's parent heading and join
+separator at ingestion. The store reads selected (parent ID, revision) pairs
 and strips overlap during assembly. Only explicit spans insert a newline
 between adjacent non-overlapping passages.
 

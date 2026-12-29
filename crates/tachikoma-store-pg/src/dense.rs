@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 use tachikoma_core::Filters;
-use tokio_postgres::{Client, types::Json};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 pub(super) struct Snapshot {
@@ -17,29 +17,12 @@ impl Snapshot {
         self.namespace == namespace && &self.filters == filters && self.model == model
     }
 
-    pub async fn load(
-        client: &Client,
+    pub fn from_rows(
+        values: Vec<Row>,
         namespace: &str,
         filters: &Filters,
         model: &str,
     ) -> Result<Self> {
-        let values = client
-            .query(
-                &format!(
-                    "SELECT document_id, position, model, embedding
-             FROM documents d JOIN passages USING(document_id)
-             WHERE {} ORDER BY source_id COLLATE \"C\", position",
-                    super::search::FILTER
-                ),
-                &[
-                    &namespace,
-                    &Json(&filters.metadata),
-                    &filters.tags,
-                    &filters.document_id,
-                    &filters.source_id,
-                ],
-            )
-            .await?;
         let mut rows = Vec::with_capacity(values.len());
         for row in values {
             ensure!(

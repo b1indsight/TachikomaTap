@@ -7,7 +7,7 @@ use tokio_postgres::{
     types::{Json, ToSql},
 };
 
-pub(super) const FILTER: &str = "namespace=$1 AND d.metadata @> $2 AND tags @> $3
+const FILTER: &str = "namespace=$1 AND d.metadata @> $2 AND tags @> $3
     AND ($4::uuid IS NULL OR document_id=$4) AND ($5::text IS NULL OR source_id=$5)";
 const COLUMNS: &str = "document_id, revision, source_id, position, parent_id, heading_path,
     parent_order, start_byte, end_byte, overlap_prefix_len,
@@ -105,9 +105,20 @@ impl State {
                         .as_ref()
                         .is_none_or(|s| !s.matches(namespace, filters, model))
                     {
-                        self.vectors = Some(
-                            dense::Snapshot::load(&self.client, namespace, filters, model).await?,
-                        );
+                        // The snapshot covers every eligible row, independent of top_k.
+                        let rows = self
+                            .client
+                            .query(
+                                &format!(
+                                    r#"SELECT document_id,position,model,embedding
+                               FROM documents d JOIN passages USING(document_id)
+                               WHERE {FILTER} ORDER BY source_id COLLATE "C", position"#
+                                ),
+                                &args[..5],
+                            )
+                            .await?;
+                        self.vectors =
+                            Some(dense::Snapshot::from_rows(rows, namespace, filters, model)?);
                     }
                     let (ids, positions, scores) =
                         self.vectors.as_ref().unwrap().top(query, limit as usize);

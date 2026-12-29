@@ -254,6 +254,10 @@ pub trait BlackboardStore: Send + Sync {
 pub struct Passage {
     /// Zero-based parent ordinal. Explicit spans share the document parent.
     pub parent_order: usize,
+    /// Heading to display when expanding this parent.
+    pub parent_title: String,
+    /// Separator before the non-overlapping text when joining this child.
+    pub joiner: String,
     /// Half-open byte range in the original UTF-8 input, including overlap.
     pub start_byte: usize,
     pub end_byte: usize,

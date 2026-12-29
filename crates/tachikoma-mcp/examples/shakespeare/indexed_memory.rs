@@ -5,6 +5,12 @@ use serde_json::json;
 use std::sync::Arc;
 use tachikoma_store_pg::PgStore;
 
+fn indexed_cluster() -> Result<Cluster> {
+    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
+    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    Ok(db)
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn upgrade_and_delete() -> Result<()> {
@@ -186,12 +192,13 @@ async fn plans_and_ties() -> Result<()> {
 #[ignore = "requires vector and pg_textsearch"]
 async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
     use tachikoma_core::{LongTermStore, Passage, Save, words};
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed_cluster()?;
     let store = PgStore::production(&db.database(), "test").await?;
     let request = || serde_json::from_value::<Save>(scene("stale", "old")).unwrap();
     let passage = || Passage {
         parent_order: 0,
+        parent_title: "Hamlet".into(),
+        joiner: String::new(),
         start_byte: 0,
         end_byte: 5,
         content: "stale".into(),
@@ -316,6 +323,235 @@ async fn recursive_parents_keep_heading_paths_and_offsets() -> Result<()> {
         parents = ids;
     }
     client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn overlap_keeps_searchable_words() -> Result<()> {
+    let db = indexed_cluster()?;
+    let server = Daemon::production(
+        &db.database(),
+        Arc::new(Fixture::default()),
+        tachikoma_mcp::Chunking::new(64, 12, 3)?,
+    )
+    .await?;
+    let client = Client::connect(&server.url).await?;
+    // A fixed three-character prefix leaves only nine characters for PostgreSQL.
+    for text in [
+        "foo bar PostgreSQL",
+        "🧭中文 PostgreSQL",
+        "foo bar /PostgreSQL",
+    ] {
+        client
+            .save_document(json!({"namespace":"shakespeare","source_id":"guide",
+            "title":"Guide","agent_id":"a","content":text}))
+            .await?;
+        let result = client
+            .call("memory_query", lexical("PostgreSQL", 5))
+            .await?;
+        let best = &result["blocks"][0];
+        ensure!(
+            best["content"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("PostgreSQL") && s.chars().count() <= 12),
+            "{result}"
+        );
+        ensure!(best["overlap_prefix_len"] == 2);
+        ensure!(result["formatted_context"].as_str().unwrap().contains(text));
+    }
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn fenced_comments_do_not_change_the_heading_path() -> Result<()> {
+    let db = Cluster::start()?;
+    let server = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&server.url).await?;
+    for fence in ["````", "~~~~"] {
+        // Shorter runs and the other delimiter inside a fence are literal.
+        let text =
+            format!("# Setup\n{fence}sh\n```\n~~~\n# install\n{fence}\nAfter\n## Real\nFinal");
+        client
+            .save_document(json!({"namespace":"shakespeare","source_id":"guide",
+            "title":"Guide","agent_id":"a","content":text}))
+            .await?;
+        let result = client
+            .call("memory_query", lexical("After Final", 5))
+            .await?;
+        let hits = result["blocks"].as_array().unwrap();
+        ensure!(hits.len() == 2);
+        ensure!(hits.iter().any(|h| h["heading_path"] == "Guide / Setup"
+            && h["content"].as_str().unwrap().contains("# install")));
+        ensure!(
+            hits.iter()
+                .any(|h| h["heading_path"] == "Guide / Setup / Real")
+        );
+    }
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn reject_wrong_native_index_definitions() -> Result<()> {
+    let db = indexed_cluster()?;
+    let database = db.database();
+    let start = || Daemon::production(&database, Arc::new(Fixture::default()), Default::default());
+    let server = start().await?;
+    let client = Client::connect(&server.url).await?;
+    let receipt = client.save_document(scene("first", "second")).await?;
+    client.close().await?;
+    server.stop().await?;
+    // A ready index with the right name may still implement another metric.
+    for (index, wrong) in [
+        ("passages_ip", "(position)"),
+        ("passages_ip", "USING hnsw(dense vector_cosine_ops)"),
+        (
+            "passages_bm25",
+            "USING bm25(content) WITH (text_config='simple')",
+        ),
+    ] {
+        db.sql(&format!(
+            "SET search_path TO shakespeare_demo,public;
+            ALTER INDEX {index} RENAME TO good_index;
+            CREATE INDEX {index} ON passages {wrong}"
+        ))?;
+        ensure!(
+            start()
+                .await
+                .err()
+                .is_some_and(|e| e.to_string().contains(index))
+        );
+        db.sql(&format!(
+            "SET search_path TO shakespeare_demo,public;
+            DROP INDEX {index}; ALTER INDEX good_index RENAME TO {index}"
+        ))?;
+    }
+    let server = start().await?;
+    let client = Client::connect(&server.url).await?;
+    ensure!(
+        client.call("memory_query", lexical("first", 2)).await?["blocks"][0]["doc_id"]
+            == receipt["document_id"]
+    );
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn paged_upgrade_rolls_back_then_retries() -> Result<()> {
+    let db = indexed_cluster()?;
+    db.sql(include_str!("../../../tachikoma-store-pg/src/schema.sql"))?;
+    // Repeated positions across documents and a final-page failure exercise
+    // both cursor columns and rollback of already rewritten batches.
+    db.sql("SET search_path TO shakespeare_demo;
+        INSERT INTO documents(namespace,source_id,title,agent_id,metadata,revision)
+        SELECT 'shakespeare',i::text,'Title','a','{}',gen_random_uuid() FROM generate_series(1,2) i;
+        INSERT INTO passages(document_id,position,heading_path,overlap_prefix_len,content,metadata,tokens,embedding,model)
+        SELECT document_id,i,title,0,body,'{}',ARRAY[body],ARRAY[1]::real[] || array_fill(0::real,ARRAY[767]),'test'
+        FROM documents CROSS JOIN (SELECT i, CASE WHEN i=271 THEN repeat('x',1001) ELSE '中文记忆' END AS body
+            FROM generate_series(1,271) i) input;
+        ALTER TABLE passages ADD CONSTRAINT reject_last CHECK(position<>271 OR cardinality(tokens)=1)")?;
+    let database = db.database();
+    ensure!(PgStore::connect(&database).await.is_err());
+    db.sql("SET search_path TO shakespeare_demo;
+        DO $$ BEGIN IF EXISTS(SELECT FROM passages WHERE cardinality(tokens)<>1)
+            OR to_regclass('memory_schema') IS NOT NULL THEN RAISE EXCEPTION 'partial upgrade'; END IF; END $$;
+        ALTER TABLE passages DROP CONSTRAINT reject_last")?;
+    for indexed in [false, true, true] {
+        let server = if indexed {
+            Daemon::production(&database, Arc::new(Fixture::default()), Default::default()).await?
+        } else {
+            Daemon::start(&database).await?
+        };
+        let client = Client::connect(&server.url).await?;
+        let result = client
+            .call("memory_query", lexical(&"x".repeat(1001), 5))
+            .await?;
+        ensure!(result["blocks"].as_array().unwrap().len() == 2);
+        db.sql(
+            "SET search_path TO shakespeare_demo;
+            DO $$ BEGIN IF (SELECT count(*) FROM passages WHERE
+                tokens=CASE WHEN position=271 THEN ARRAY['title',repeat('x',1000),'x']
+                       ELSE ARRAY['title','中','文','记','忆'] END)<>542
+                THEN RAISE EXCEPTION 'missing rows'; END IF; END $$",
+        )?;
+        client.close().await?;
+        server.stop().await?;
+    }
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn filtered_snapshot_and_native_routes_agree() -> Result<()> {
+    let db = indexed_cluster()?;
+    let models = Arc::new(Fixture::default());
+    let demo = Daemon::with_models(&db.database(), Some(models.clone())).await?;
+    let client = Client::connect(&demo.url).await?;
+    let mut ids = Vec::new();
+    for (namespace, source, tag) in [
+        ("shakespeare", "one", "red"),
+        ("shakespeare", "two", "blue"),
+        ("other", "one", "red"),
+    ] {
+        let job = client
+            .save_document(json!({"namespace":namespace,"source_id":source,
+            "title":"Title","agent_id":"reader","content":"sleep","tags":["common",tag],
+            "metadata":{"name":source}}))
+            .await?;
+        ids.push(job["document_id"].clone());
+    }
+    client.close().await?;
+    // Change just one predicate on successive queries, including after an
+    // empty result, so a stale demo snapshot cannot silently satisfy the test.
+    let run = async |url: &str| {
+        let client = Client::connect(url).await?;
+        for mode in ["vector", "lexical_bm25", "metadata_exact"] {
+            for (ns, filters, want) in [
+                ("shakespeare", json!({"tags":["common","red"]}), Some(0)),
+                ("other", json!({"tags":["common","red"]}), Some(2)),
+                ("shakespeare", json!({"tags":["blue"]}), Some(1)),
+                ("shakespeare", json!({"tags":["blue","red"]}), None),
+                ("shakespeare", json!({"metadata":{"name":"one"}}), Some(0)),
+                ("shakespeare", json!({"metadata":{"name":"two"}}), Some(1)),
+                ("shakespeare", json!({"document_id":ids[2]}), None),
+                ("shakespeare", json!({"document_id":ids[0]}), Some(0)),
+                ("shakespeare", json!({"document_id":ids[1]}), Some(1)),
+                ("shakespeare", json!({"source_id":"one"}), Some(0)),
+                ("shakespeare", json!({"source_id":"two"}), Some(1)),
+                (
+                    "shakespeare",
+                    json!({"source_id":"two","document_id":ids[0]}),
+                    None,
+                ),
+            ] {
+                let result = client
+                    .call(
+                        "memory_query",
+                        json!({"namespace":ns,"scope":"long_term",
+                    "mode":mode,"query":"sleep","filters":filters,"top_k":10}),
+                    )
+                    .await?;
+                let hits = result["blocks"].as_array().unwrap();
+                assert_eq!(hits.len(), usize::from(want.is_some()), "{mode} {filters}");
+                if let Some(i) = want {
+                    assert_eq!(hits[0]["doc_id"], ids[i]);
+                }
+            }
+        }
+        client.close().await
+    };
+    run(&demo.url).await?;
+    demo.stop().await?;
+    let server = Daemon::production(&db.database(), models, Default::default()).await?;
+    run(&server.url).await?;
     server.stop().await?;
     db.stop()
 }

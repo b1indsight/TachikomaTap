@@ -188,13 +188,7 @@ impl LongTermStore for PgStore {
             .await?;
         tx.execute(
             include_str!("replace.sql"),
-            &[
-                &parent,
-                &Json(passages),
-                &model,
-                &(!request.spans.is_empty()),
-                &request.title,
-            ],
+            &[&parent, &Json(passages), &model],
         )
         .await?;
         tx.execute(

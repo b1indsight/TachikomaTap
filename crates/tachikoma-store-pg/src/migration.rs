@@ -1,23 +1,40 @@
 //! Transactional upgrades of the original demo tables. Extension installation
 //! and server configuration belong to the database operator.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tachikoma_core::words;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Transaction, types::Json};
+use uuid::Uuid;
 
 pub(super) async fn initialize(client: &mut Client, model: Option<&str>) -> Result<()> {
     let tx = client.transaction().await?;
+    // Release relation locks before a caller can repair a rejected schema.
+    if let Err(error) = migrate(&tx, model).await {
+        tx.rollback()
+            .await
+            .context("Failed to roll back memory migration")?;
+        return Err(error);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     tx.batch_execute("SELECT pg_advisory_xact_lock(78643401)")
         .await?;
     // The exact demo caches vectors locally. It must remain a private writer.
     let lock = if model.is_some() {
-        "SELECT pg_try_advisory_lock_shared(78643402)"
+        "SELECT pg_advisory_lock_shared(78643402)"
     } else {
-        "SELECT pg_try_advisory_lock(78643402)"
+        "SELECT pg_advisory_lock(78643402)"
     };
-    ensure!(
-        tx.query_one(lock, &[]).await?.get::<_, bool>(0),
-        "Database already in use by an incompatible store"
-    );
+    // A just-stopped daemon can still be closing its backend. Give it
+    // time to release the session lock without hanging on a live writer.
+    tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?;
+    tx.batch_execute(lock)
+        .await
+        .context("Cannot acquire memory store session lock")?;
+    tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
+        .await?;
     tx.batch_execute(include_str!("schema.sql")).await?;
     tx.batch_execute(
         "CREATE TABLE IF NOT EXISTS memory_schema (
@@ -38,24 +55,7 @@ pub(super) async fn initialize(client: &mut Client, model: Option<&str>) -> Resu
     );
     if version == 0 {
         tx.batch_execute(include_str!("v1.sql")).await?;
-        // Old rows used Latin word boundaries even for Chinese.
-        for row in tx
-            .query(
-                "SELECT document_id, position, heading_path, content FROM passages
-                            WHERE octet_length(content) <> length(content)
-                               OR octet_length(heading_path) <> length(heading_path)",
-                &[],
-            )
-            .await?
-        {
-            let mut terms = words(row.get(2));
-            terms.extend(words(row.get(3)));
-            tx.execute(
-                "UPDATE passages SET tokens=$3 WHERE document_id=$1 AND position=$2",
-                &[&row.get::<_, uuid::Uuid>(0), &row.get::<_, i32>(1), &terms],
-            )
-            .await?;
-        }
+        retokenize(tx).await?;
     }
     if let Some(model) = model {
         tx.batch_execute("SET search_path TO shakespeare_demo, public")
@@ -87,18 +87,7 @@ pub(super) async fn initialize(client: &mut Client, model: Option<&str>) -> Resu
                 .await?;
             tx.batch_execute(include_str!("v2.sql")).await?;
         }
-        ensure!(
-            tx.query_one(
-                "SELECT count(*) FROM pg_index WHERE indrelid='passages'::regclass
-            AND indexrelid IN (to_regclass('passages_ip'),to_regclass('passages_bm25'))
-            AND indisvalid AND indisready",
-                &[]
-            )
-            .await?
-            .get::<_, i64>(0)
-                == 2,
-            "Production memory requires valid HNSW and BM25 indexes"
-        );
+        check_indexes(tx).await?;
         tx.batch_execute("SET hnsw.iterative_scan = strict_order; SET hnsw.ef_search = 100")
             .await?;
     } else {
@@ -112,6 +101,79 @@ pub(super) async fn initialize(client: &mut Client, model: Option<&str>) -> Resu
         &[],
     )
     .await?;
-    tx.commit().await?;
+    Ok(())
+}
+
+/// Walk the immutable primary key once. Rebuild every legacy row with the
+/// current tokenizer, including ASCII identifiers beyond the lexeme limit.
+async fn retokenize(tx: &Transaction<'_>) -> Result<()> {
+    let mut document = None::<Uuid>;
+    let mut position = 0i32;
+    loop {
+        let page = tx
+            .query(
+                "SELECT document_id, position, heading_path, content FROM passages
+             WHERE $1::uuid IS NULL OR (document_id, position) > ($1, $2)
+             ORDER BY document_id, position LIMIT 128",
+                &[&document, &position],
+            )
+            .await?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        document = Some(last.get(0));
+        position = last.get(1);
+        let mut ids = Vec::<Uuid>::with_capacity(page.len());
+        let mut positions = Vec::<i32>::with_capacity(page.len());
+        let mut tokens = Vec::with_capacity(page.len());
+        for row in page {
+            ids.push(row.get(0));
+            positions.push(row.get(1));
+            let mut terms = words(row.get(2));
+            terms.extend(words(row.get(3)));
+            tokens.push(Json(terms));
+        }
+        let updated = tx
+            .execute(
+                "UPDATE passages p SET tokens=ARRAY(SELECT jsonb_array_elements_text(batch.terms))
+             FROM unnest($1::uuid[], $2::int[], $3::jsonb[]) AS batch(id, pos, terms)
+             WHERE p.document_id=batch.id AND p.position=batch.pos",
+                &[&ids, &positions, &tokens],
+            )
+            .await?;
+        ensure!(
+            updated == ids.len() as u64,
+            "Incomplete passage token migration"
+        );
+    }
+}
+
+/// A same-named index may be partial, cover a different column or use
+/// another vector metric. Check the live catalog before accepting queries.
+async fn check_indexes(tx: &Transaction<'_>) -> Result<()> {
+    for (name, method, column, opclass) in [
+        ("passages_ip", "hnsw", "dense", "vector_ip_ops"),
+        ("passages_bm25", "bm25", "lexical_tokens", "text_bm25_ops"),
+    ] {
+        let found = tx
+            .query_opt(
+                "SELECT 1 FROM pg_index i
+             JOIN pg_class c ON c.oid=i.indexrelid
+             JOIN pg_am am ON am.oid=c.relam
+             JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+             JOIN pg_opclass op ON op.oid=i.indclass[0] AND op.opcmethod=am.oid
+             WHERE i.indrelid='shakespeare_demo.passages'::regclass AND c.relname=$1
+               AND am.amname=$2 AND a.attname=$3 AND op.opcname=$4
+               AND i.indisvalid AND i.indisready AND i.indislive
+               AND i.indnatts=1 AND i.indpred IS NULL AND i.indexprs IS NULL
+               AND (am.amname<>'bm25' OR 'text_config=simple'=ANY(c.reloptions))",
+                &[&name, &method, &column, &opclass],
+            )
+            .await?;
+        ensure!(
+            found.is_some(),
+            "Missing or invalid index {name}: expected {method}({column} {opclass})"
+        );
+    }
     Ok(())
 }
