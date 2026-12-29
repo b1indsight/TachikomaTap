@@ -56,7 +56,9 @@ impl FullConfig {
     }
 }
 
-/// Load once and share via Arc<dyn ModelRuntime> across ingestion and retrieval.
+/// Load once and share via `Arc<dyn ModelRuntime>` across ingestion and retrieval.
+/// Supply resolved media alongside each entry in a summary batch. The runtime
+/// drops attachment handles before queueing and retains entry IDs for attribution.
 pub struct FullModels {
     model_id: String,
     scheduler: Scheduler<Runtime>,
@@ -214,9 +216,14 @@ impl ModelRuntime for FullModels {
 
     async fn summarize_blackboard(
         &self,
-        batch: SummarizationBatch,
+        mut batch: SummarizationBatch,
     ) -> Result<DistilledMemory, ModelError> {
         Budget::default().summary(&batch)?;
+        // The model consumes resolved media. Release the handles and their
+        // backing allocation before the scheduler captures this private copy.
+        for (entry, _) in &mut batch.entries {
+            entry.attachments = Vec::new();
+        }
         self.scheduler
             .run(Priority::Background, move |runtime| {
                 let raw = runtime.summary(&batch)?;

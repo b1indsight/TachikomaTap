@@ -6,6 +6,7 @@ use tachikoma_models::{FullConfig, FullModels, Precision};
 
 fn batch(attachments: Vec<ModalityPart>) -> SummarizationBatch {
     let entry = Entry {
+        attachments: vec![],
         entry_id: "b5b16e5a-b04d-4d37-aab9-fbb73439d077".parse().unwrap(),
         topic: "design".into(),
         key: "color".into(),
