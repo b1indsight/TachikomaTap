@@ -182,11 +182,11 @@ impl ServerHandler for Tools {
 }
 
 /// Keep expiry tied to the listener, including when the owner drops its stop sender.
-async fn sweep_until_shutdown(board: Arc<Blackboard>, mut shutdown: oneshot::Receiver<()>) {
+async fn sweep_until_shutdown(mut shutdown: oneshot::Receiver<()>, mut sweep: impl FnMut()) {
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = tokio::time::sleep(Duration::from_secs(30)) => board.sweep_expired(),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => sweep(),
         }
     }
 }
@@ -231,7 +231,9 @@ impl Daemon {
         let (stop, shutdown) = oneshot::channel();
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
-                .with_graceful_shutdown(sweep_until_shutdown(board, shutdown))
+                .with_graceful_shutdown(sweep_until_shutdown(shutdown, move || {
+                    board.sweep_expired()
+                }))
                 .await
         });
         Ok(Self {
@@ -249,4 +251,28 @@ impl Daemon {
         self.worker.await?;
         Ok(())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_sweeps_repeat_until_listener_shutdown() {
+    use tokio::time::{Instant, timeout};
+
+    let (stop, shutdown) = oneshot::channel();
+    let (ticks, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let start = Instant::now();
+    let task = tokio::spawn(sweep_until_shutdown(shutdown, move || {
+        ticks.send(start.elapsed()).unwrap();
+    }));
+    for seconds in [30, 60] {
+        let tick = timeout(Duration::from_secs(31), observed.recv())
+            .await
+            .unwrap();
+        assert_eq!(tick, Some(Duration::from_secs(seconds)));
+    }
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.recv().await, None);
 }

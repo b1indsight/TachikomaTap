@@ -117,7 +117,14 @@ fn namespace_session_and_topic_isolate_mutations_and_search() {
     }
     assert!(board.search("other", "other", &words("a")).is_empty());
     let fresh = board.put(put("a")).unwrap();
-    assert_eq!((fresh.version, fresh.session_cursor), (1, 4));
+    assert_eq!((fresh.version, fresh.session_cursor), (4, 4));
+}
+
+fn expire_first_note(board: &Blackboard) {
+    // Move the stored deadline across the boundary without sleeping in real time.
+    let mut state = board.state.lock().unwrap();
+    let note = state.notes.values_mut().next().unwrap();
+    note.entry.expires_at = Utc::now();
 }
 
 #[test]
@@ -138,9 +145,7 @@ fn ttl_bound_lazy_expiry_and_idle_sweep_preserve_cursors() {
         );
     }
     let first = board.put(put("a")).unwrap();
-    // Move the stored deadline across the boundary without sleeping in real time.
-    let expire = || board.state.lock().unwrap().notes[0].entry.expires_at = Utc::now();
-    expire();
+    expire_first_note(&board);
     assert!(board.search("n", "s", &words("a")).is_empty());
     assert_eq!(
         board.delete(delete("a", Some(1))).unwrap_err(),
@@ -151,8 +156,8 @@ fn ttl_bound_lazy_expiry_and_idle_sweep_preserve_cursors() {
     );
     let new = board.put(put("a")).unwrap();
     assert_ne!(first.entry_id, new.entry_id);
-    assert_eq!((new.version, new.session_cursor), (1, 2));
-    expire();
+    assert_eq!((new.version, new.session_cursor), (2, 2));
+    expire_first_note(&board);
     board.sweep_expired();
     assert!(board.state.lock().unwrap().notes.is_empty());
     let page = board.sync(sync("n", "s"));
@@ -276,8 +281,14 @@ fn byte_pressure_replaces_once_and_rejects_oversized_notes_atomically() {
 #[test]
 fn exhausted_cursor_history_only_rejects_new_sessions() {
     let board = Blackboard::default();
-    board.put(put("a")).unwrap();
-    board.state.lock().unwrap().history_bytes = HISTORY_BYTES;
+    // A short key with a large backing allocation must fit the exact remaining budget.
+    let mut first = put("a");
+    first.namespace.reserve(4096);
+    first.session_id.reserve(4096);
+    let cost = first.namespace.len() + first.session_id.len() + size_of::<(Scope, Session)>();
+    board.state.lock().unwrap().history_bytes = HISTORY_BYTES - cost;
+    board.put(first).unwrap();
+    assert_eq!(board.state.lock().unwrap().history_bytes, HISTORY_BYTES);
     let other = Put {
         namespace: "x".into(),
         ..put("a")
@@ -288,4 +299,76 @@ fn exhausted_cursor_history_only_rejects_new_sessions() {
     );
     assert_eq!(board.sync(sync("x", "s")).next_cursor, 0);
     assert_eq!(board.put(put("b")).unwrap().session_cursor, 2);
+}
+
+#[test]
+fn stale_mutations_cannot_target_a_recreated_note() {
+    // A delayed request can outlive the original note even without an explicit delete.
+    for removal in ["delete", "expiry", "eviction"] {
+        let board = Blackboard::new(Limits {
+            per_session: Capacity {
+                entries: 1,
+                bytes: 100,
+            },
+            ..Limits::default()
+        });
+        let old = board.put(put("a")).unwrap();
+        match removal {
+            "delete" => assert!(
+                board
+                    .delete(delete("a", Some(old.version)))
+                    .unwrap()
+                    .deleted
+            ),
+            "expiry" => expire_first_note(&board),
+            "eviction" => {
+                board.put(put("other")).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let new = board
+            .put(Put {
+                content: "replacement".into(),
+                ..put("a")
+            })
+            .unwrap();
+        assert_ne!(new.entry_id, old.entry_id);
+        let conflict = BlackboardError::Conflict {
+            expected: old.version,
+            actual: new.version,
+        };
+        let stale_delete = board.delete(delete("a", Some(old.version)));
+        let stale_update = board.put(Put {
+            expected_version: old.version,
+            ..put("a")
+        });
+        assert_eq!(stale_delete.unwrap_err(), conflict, "{removal}");
+        assert_eq!(stale_update.unwrap_err(), conflict, "{removal}");
+        let page = board.sync(sync("n", "s"));
+        assert_eq!(page.next_cursor, new.session_cursor);
+        assert_eq!(page.entries.len(), 1);
+        let kept = &page.entries[0];
+        assert_eq!(kept.entry_id, new.entry_id);
+        assert_eq!(kept.version, new.version);
+        assert_eq!(kept.content, "replacement");
+    }
+}
+
+#[test]
+fn reading_another_session_does_not_sweep_unrelated_notes() {
+    let board = Blackboard::default();
+    board.put(put("a")).unwrap();
+    board
+        .put(Put {
+            session_id: "other".into(),
+            ..put("b")
+        })
+        .unwrap();
+    expire_first_note(&board);
+    assert!(board.sync(sync("other", "s")).entries.is_empty());
+    assert_eq!(board.sync(sync("n", "other")).entries.len(), 1);
+    assert_eq!(board.search("n", "other", &words("b")).len(), 1);
+    assert_eq!(board.state.lock().unwrap().notes.len(), 2);
+    assert!(board.sync(sync("n", "s")).entries.is_empty());
+    assert_eq!(board.state.lock().unwrap().notes.len(), 1);
 }

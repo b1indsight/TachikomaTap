@@ -31,7 +31,7 @@ async fn filtered_sync_and_conditional_delete() -> Result<()> {
     assert_eq!(first["session_cursor"], 1);
     let poll = |cursor: u64| {
         json!({
-            "namespace":"team","session_id":"s","topic":"db","tags":["decision","pg"],
+            "namespace":"team","session_id":"s","topic":"db","tags":["decision","pg","pg"],
             "since_cursor":cursor,"limit":1
         })
     };
@@ -53,6 +53,7 @@ async fn filtered_sync_and_conditional_delete() -> Result<()> {
     );
     assert_eq!(reader.call("blackboard_sync", poll(0)).await?, page);
     delete["expected_version"] = json!(1);
+    let stale_delete = delete.clone();
     let result = reader.call("blackboard_delete", delete.clone()).await?;
     assert_eq!(result, json!({"deleted":true,"session_cursor":2}));
     delete.as_object_mut().unwrap().remove("expected_version");
@@ -69,7 +70,7 @@ async fn filtered_sync_and_conditional_delete() -> Result<()> {
     for note in [
         put("a", "other", tags),
         put("b", "db", tags),
-        put("c", "db", &["decision"]),
+        put("c", "db", &["decision", "decision"]),
         put("d", "db", tags),
         put("e", "db", &["pg"]),
     ] {
@@ -91,13 +92,30 @@ async fn filtered_sync_and_conditional_delete() -> Result<()> {
     );
 
     let mut revision = put("b", "db", &["draft"]);
-    revision["expected_version"] = json!(1);
+    revision["expected_version"] = first["entries"][0]["version"].clone();
     let updated = writer.call("blackboard_put", revision).await?;
     assert_eq!(updated["entry_id"], first["entries"][0]["entry_id"]);
-    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["version"], 8);
     let page = reader.call("blackboard_sync", poll(0)).await?;
     assert_eq!(page["entries"][0]["key"], "d");
     assert_eq!(page["next_cursor"], 8);
+
+    // Retries from the first client may arrive after the key has changed hands.
+    let replacement = writer.call("blackboard_put", put("ip", "db", tags)).await?;
+    let mut stale_put = put("ip", "db", &["draft"]);
+    stale_put["expected_version"] = json!(1);
+    for (tool, request) in [
+        ("blackboard_delete", stale_delete),
+        ("blackboard_put", stale_put),
+    ] {
+        assert_eq!(
+            reader.rejection(tool, request).await?,
+            json!({"code":"CONFLICT_VERSION_MISMATCH","expected":1,"actual":9})
+        );
+    }
+    let page = reader.call("blackboard_sync", poll(8)).await?;
+    assert_eq!(page["entries"][0]["entry_id"], replacement["entry_id"]);
+    assert_eq!(page["next_cursor"], 9);
 
     reader.close().await?;
     writer.close().await?;

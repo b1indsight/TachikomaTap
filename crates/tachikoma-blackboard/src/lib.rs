@@ -2,8 +2,9 @@
 
 use chrono::{Duration, Utc};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Mutex, MutexGuard},
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::{RangeBounds, RangeInclusive},
+    sync::Mutex,
 };
 use tachikoma_core::{
     BlackboardError, BlackboardStore, Block, Delete, DeleteResult, Entry, Put, SyncPage,
@@ -46,8 +47,11 @@ impl Default for Limits {
 
 const HISTORY_BYTES: usize = 16 << 20;
 
+// Boxed keys retain exactly the bytes charged to cursor history.
+type Scope = (Box<str>, Box<str>);
+type Position = (usize, u64);
+
 struct Note {
-    session: usize,
     entry: Entry,
     bytes: usize,
     last_used: u64,
@@ -66,48 +70,68 @@ struct Session {
     cursor: u64,
 }
 
+impl Session {
+    fn range(self) -> RangeInclusive<Position> {
+        (self.id, 0)..=(self.id, self.cursor)
+    }
+}
+
 #[derive(Default)]
 struct State {
     // Cursor history must survive the last note. Bound it separately so cycling
     // through new session names cannot defeat the live payload budget.
-    sessions: HashMap<(String, String), Session>,
+    sessions: HashMap<Scope, Session>,
     history_bytes: usize,
-    // Appending replacements keeps every session in cursor order, independent of LRU.
-    notes: Vec<Note>,
+    // Session ranges stay in cursor order independently of reads and eviction.
+    notes: BTreeMap<Position, Note>,
     clock: u64,
 }
 
 impl State {
+    fn expire(&mut self, range: impl RangeBounds<Position>) {
+        let now = Utc::now();
+        self.notes
+            .extract_if(range, |_, note| note.entry.expires_at <= now)
+            .for_each(drop);
+    }
+
+    /// A poll only expires the requested session, even on a shared board.
+    fn live_session(&mut self, scope: &Scope) -> Option<Session> {
+        let session = *self.sessions.get(scope)?;
+        self.expire(session.range());
+        Some(session)
+    }
+
     /// Treat a missing (including expired) note as version zero for both mutations.
     fn check_version(
         &self,
-        scope: &(String, String),
+        scope: &Scope,
         topic: &str,
         key: &str,
         expected: Option<u64>,
-    ) -> Result<Option<usize>, BlackboardError> {
-        let index = self.sessions.get(scope).and_then(|session| {
-            self.notes.iter().position(|note| {
-                note.session == session.id && note.entry.topic == topic && note.entry.key == key
-            })
+    ) -> Result<Option<Position>, BlackboardError> {
+        let current = self.sessions.get(scope).and_then(|session| {
+            self.notes
+                .range(session.range())
+                .find(|(_, note)| note.entry.topic == topic && note.entry.key == key)
         });
-        let actual = index.map_or(0, |i| self.notes[i].entry.version);
+        let actual = current.map_or(0, |(_, note)| note.entry.version);
         if let Some(expected) = expected
             && expected != actual
         {
             return Err(BlackboardError::Conflict { expected, actual });
         }
-        Ok(index)
+        Ok(current.map(|(&position, _)| position))
     }
 
     /// Allocate a session only for a successful first put, then advance its cursor.
-    fn advance(&mut self, scope: (String, String)) -> Result<Session, BlackboardError> {
+    fn advance(&mut self, scope: Scope) -> Result<Session, BlackboardError> {
         let id = self.sessions.len();
         let session = match self.sessions.entry(scope) {
             std::collections::hash_map::Entry::Occupied(existing) => existing.into_mut(),
             std::collections::hash_map::Entry::Vacant(new) => {
                 let (namespace, session) = new.key();
-                let cost = namespace.len() + session.len() + size_of::<(String, String, Session)>();
+                let cost = namespace.len() + session.len() + size_of::<(Scope, Session)>();
                 if self.history_bytes + cost > HISTORY_BYTES {
                     return Err(BlackboardError::SessionCapacity);
                 }
@@ -120,25 +144,32 @@ impl State {
     }
 
     /// Evict in one batch, preserving cursor order. Only sort on pressure.
-    fn make_room(&mut self, capacity: Capacity, bytes: usize, session: Option<usize>) {
-        let in_scope = |note: &Note| session.is_none_or(|id| id == note.session);
-        let mut count = 0;
+    fn make_room(
+        &mut self,
+        capacity: Capacity,
+        bytes: usize,
+        range: impl RangeBounds<Position> + Clone,
+    ) {
+        let mut count = 1;
         let mut total = bytes;
-        for note in self.notes.iter().filter(|n| in_scope(n)) {
+        for (_, note) in self.notes.range(range.clone()) {
             count += 1;
             total += note.bytes;
         }
-        if count < capacity.entries && total <= capacity.bytes {
+        if count <= capacity.entries && total <= capacity.bytes {
             return;
         }
-        let mut oldest: Vec<_> = self.notes.iter().filter(|n| in_scope(n)).collect();
-        oldest.sort_unstable_by_key(|n| n.last_used);
-        for note in oldest {
+        let mut oldest: Vec<_> = self
+            .notes
+            .range(range)
+            .map(|(&position, note)| (note.last_used, position, note.bytes))
+            .collect();
+        oldest.sort_unstable();
+        for (_, position, size) in oldest {
+            self.notes.remove(&position);
             count -= 1;
-            total -= note.bytes;
-            if count < capacity.entries && total <= capacity.bytes {
-                let cutoff = note.last_used;
-                self.notes.retain(|n| !in_scope(n) || n.last_used > cutoff);
+            total -= size;
+            if count <= capacity.entries && total <= capacity.bytes {
                 break;
             }
         }
@@ -162,16 +193,9 @@ impl Blackboard {
         }
     }
 
-    fn live(&self) -> MutexGuard<'_, State> {
-        let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
-        state.notes.retain(|note| note.entry.expires_at > now);
-        state
-    }
-
     /// Reclaim expired notes even when no clients are accessing the board.
     pub fn sweep_expired(&self) {
-        drop(self.live());
+        self.state.lock().unwrap().expire(..);
     }
 }
 
@@ -205,8 +229,10 @@ impl BlackboardStore for Blackboard {
             return Err(BlackboardError::EntryTooLarge);
         }
 
-        let mut state = self.live();
-        let scope = (request.namespace, request.session_id);
+        let scope = (request.namespace.into(), request.session_id.into());
+        let mut state = self.state.lock().unwrap();
+        // Global eviction must reclaim expired notes before considering live victims.
+        state.expire(..);
         let previous = state.check_version(
             &scope,
             &request.topic,
@@ -215,33 +241,36 @@ impl BlackboardStore for Blackboard {
         )?;
         let session = state.advance(scope)?;
         let entry = Entry {
-            entry_id: previous.map_or_else(Uuid::new_v4, |i| state.notes.remove(i).entry.entry_id),
+            entry_id: previous.map_or_else(Uuid::new_v4, |i| {
+                state.notes.remove(&i).unwrap().entry.entry_id
+            }),
             topic: request.topic,
             key: request.key,
             agent_id: request.agent_id,
             content: request.content,
             tags: request.tags,
-            version: request.expected_version + 1,
+            // A delayed CAS must never match a replacement after delete, TTL or LRU.
+            version: session.cursor,
             session_cursor: session.cursor,
             expires_at: Utc::now() + Duration::seconds(request.ttl_seconds.into()),
         };
         // Reclaim locally first to avoid displacing another session unnecessarily.
-        state.make_room(per_session, bytes, Some(session.id));
-        state.make_room(global, bytes, None);
+        state.make_room(per_session, bytes, session.range());
+        state.make_room(global, bytes, ..);
         let mut note = Note {
-            session: session.id,
             entry: entry.clone(),
             bytes,
             last_used: 0,
         };
         note.touch(&mut state.clock);
-        state.notes.push(note);
+        state.notes.insert((session.id, session.cursor), note);
         Ok(entry)
     }
 
     fn delete(&self, request: Delete) -> Result<DeleteResult, BlackboardError> {
-        let mut state = self.live();
-        let scope = (request.namespace, request.session_id);
+        let scope = (request.namespace.into(), request.session_id.into());
+        let mut state = self.state.lock().unwrap();
+        let current = state.live_session(&scope);
         let index = state.check_version(
             &scope,
             &request.topic,
@@ -250,10 +279,10 @@ impl BlackboardStore for Blackboard {
         )?;
         let session_cursor = if let Some(index) = index {
             let cursor = state.advance(scope)?.cursor;
-            state.notes.remove(index);
+            state.notes.remove(&index);
             cursor
         } else {
-            state.sessions.get(&scope).map_or(0, |s| s.cursor)
+            current.map_or(0, |s| s.cursor)
         };
         Ok(DeleteResult {
             deleted: index.is_some(),
@@ -263,28 +292,36 @@ impl BlackboardStore for Blackboard {
 
     fn sync(&self, request: SyncRequest) -> SyncPage {
         let tags: HashSet<_> = request.tags.iter().collect();
-        let mut state = self.live();
+        let mut matched: HashSet<&String> = HashSet::new();
+        let scope = (request.namespace.into(), request.session_id.into());
+        let mut state = self.state.lock().unwrap();
         let mut page = SyncPage {
             entries: vec![],
             next_cursor: 0,
             has_more: false,
         };
-        let Some(&session) = state.sessions.get(&(request.namespace, request.session_id)) else {
+        let Some(session) = state.live_session(&scope) else {
             return page;
         };
         let limit = request.limit.map_or(100, |n| n.get());
         let State { notes, clock, .. } = &mut *state;
-        for note in notes {
+        for (_, note) in notes.range_mut(session.range()) {
             let entry = &note.entry;
-            if note.session != session.id
-                || entry.session_cursor <= request.since_cursor
+            if entry.session_cursor <= request.since_cursor
                 || request
                     .topic
                     .as_ref()
                     .is_some_and(|topic| *topic != entry.topic)
-                || !tags.is_empty() && !tags.is_subset(&entry.tags.iter().collect())
             {
                 continue;
+            }
+            if !tags.is_empty() {
+                // Hash request tags once before locking. Repeated stored tags count once.
+                matched.clear();
+                matched.extend(entry.tags.iter().filter_map(|tag| tags.get(tag)));
+                if matched.len() != tags.len() {
+                    continue;
+                }
             }
             if page.entries.len() == limit {
                 page.has_more = true;
@@ -299,15 +336,15 @@ impl BlackboardStore for Blackboard {
     }
 
     fn search(&self, namespace: &str, session: &str, terms: &[String]) -> Vec<Block> {
-        let mut state = self.live();
-        let Some(&session) = state.sessions.get(&(namespace.into(), session.into())) else {
+        let scope = (namespace.into(), session.into());
+        let mut state = self.state.lock().unwrap();
+        let Some(session) = state.live_session(&scope) else {
             return vec![];
         };
         let State { notes, clock, .. } = &mut *state;
         notes
-            .iter_mut()
-            .filter(|n| n.session == session.id)
-            .filter_map(|item| {
+            .range_mut(session.range())
+            .filter_map(|(_, item)| {
                 let tokens = words(&item.entry.content);
                 let matches = terms.iter().filter(|term| tokens.contains(term)).count();
                 (matches > 0).then(|| {

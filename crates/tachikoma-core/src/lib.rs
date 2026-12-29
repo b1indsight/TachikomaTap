@@ -74,6 +74,7 @@ pub struct Entry {
     pub agent_id: String,
     pub content: String,
     pub tags: Vec<String>,
+    /// Use this write cursor for CAS. A key may skip versions between updates.
     pub version: u64,
     pub session_cursor: u64,
     pub expires_at: DateTime<Utc>,

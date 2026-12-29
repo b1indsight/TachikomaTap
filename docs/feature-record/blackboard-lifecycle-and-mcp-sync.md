@@ -30,6 +30,9 @@ returns cursor 0. Other namespaces and sessions retain independent histories.
 - Race conditional updates and deletes against the same version. Exactly one
   succeeds and advances the cursor. A missing key has version zero and an
   unconditional repeat delete does nothing.
+- After deletion, expiry or LRU eviction, recreate the same key with
+  `expected_version: 0`. Retrying an old conditional delete or update must
+  report a conflict and preserve the replacement ID, content and cursor.
 - Reject zero or excessive TTL and notes too large to fit without disturbing
   live notes. Expired entries disappear on access and during idle sweeps.
   Fill session and global entry and byte budgets separately. Reads through
@@ -46,6 +49,8 @@ returns cursor 0. Other namespaces and sessions retain independent histories.
   owns atomic version checks, cursor advancement, TTL, capacity and recency.
   Sync returns current live entries matching the exact topic and all requested
   tags. Only successful puts and explicit removals advance the cursor.
+  Each put uses that cursor as its version so a session never reuses a version
+  during the daemon lifetime. Callers use the returned version for retries.
   Retain empty session cursors under a separate history budget. Reject new
   sessions at exhaustion while preserving existing sessions and their notes.
 - [MCP](../architecture/local-models-and-mcp.md) validates request fields,

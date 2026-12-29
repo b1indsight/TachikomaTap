@@ -19,7 +19,13 @@ use the shared in-process board without invoking the database or models.
    and limit. The first page returns 4 with `has_more: true`. Resume at 4
    to get 6 with `next_cursor: 7` and `has_more: false`. A poll from 6
    also advances to 7 with an empty page.
-5. Keep a separate cursor per filter. Start at zero to rebuild the live view
+5. Update the note at cursor 4 using its returned version. This advances
+   the session to 8. Recreate the deleted key with `expected_version: 0`.
+   Its version is now 9.
+   Retrying a put or delete with version 1 returns a conflict with actual
+   version 9. Sync from 8 still returns the new ID and unchanged content at 9.
+   Always copy the version from the specific entry you intend to change.
+6. Keep a separate cursor per filter. Start at zero to rebuild the live view
    after changing filters or reconciling deletions, expiry and eviction.
    A [daemon restart](../../crates/tachikoma-mcp/examples/shakespeare/main.rs)
    clears entries and resets all cursors to zero.
