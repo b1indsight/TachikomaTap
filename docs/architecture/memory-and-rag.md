@@ -131,6 +131,87 @@ sequenceDiagram
 
 ## 3. PostgreSQL + `pgvector` + BM25 Storage Schema (`tachikoma-store-pg`)
 
+### Implemented text storage
+
+[Production startup and verification](../feature-walkthroughs/postgres-memory.md)
+use the existing `shakespeare_demo` schema. PgStore serializes migrations in a
+transaction. Version 1 extends the unversioned documents, passages and jobs,
+retains receipts and backfills legacy parents.
+Version 2 adds stored columns derived from the same passage row, a
+`vector(768)` HNSW inner-product index and a pg_textsearch BM25 index.
+This retains the original float arrays at the cost of duplicate vector storage.
+Version 3 applies to both modes. A pinned checkpoint identifies a production
+database and requires normalized embeddings. Production startup checks the
+pinned checkpoint, extensions and existing passage models before versioned
+DDL or token updates. Version 3 preserves whitespace
+outside the indexed slices and rebuilds all earlier tokens, including long
+ASCII identifiers and context-sensitive Greek lowercase forms. Migration
+processes 128 rows at a time ordered by document ID and position. A failed
+page rolls back the entire upgrade.
+Startup verifies each native index against its table, access method,
+column, operator class and readiness. A mismatched index stops startup.
+The search module binds one set of eligibility predicates for all modes.
+Only the demo keeps an exact vector snapshot, keyed by namespace, filters
+and checkpoint and built from already filtered rows.
+The extension-free demo owns an exclusive session lock for its exact cache.
+Production sessions share a lock and read PostgreSQL directly.
+
+Each save reserves the document by namespace and source. The queue holds
+the payload in memory. Startup fails abandoned jobs by checking the owning
+PostgreSQL session. A worker can replace only an older generation of the
+reserved ID. It updates the document, swaps the passages and records success
+in one transaction. Deletion locks that same document, cancels outstanding
+jobs, removes passages and deletes the reservation. Completed receipts keep
+their original UUID. Recreating the source allocates a new UUID.
+
+The core tokenizer treats each CJK character as an independent term.
+Both tiers lowercase complete alphanumeric runs before splitting long terms
+at UTF-8 boundaries. Explicit and implicit ingestion and migration use the
+same heading-then-body token composition. The native path encodes each term
+as one ASCII word for the simple parser, including in C-locale databases.
+Both routes restrict candidate eligibility by namespace, JSON containment,
+all requested tags and optional source and document IDs before cutoff.
+Native BM25 statistics cover the whole index. Demo BM25 statistics cover
+the filtered corpus. HNSW retrieval is approximate. A short candidate pool
+or a tied cutoff triggers an exact filtered PostgreSQL inner-product query.
+Tied rows sort by source bytes and numeric position.
+
+For implicit text, RAG segments Markdown headings, retaining their hierarchy.
+Only headings indented by up to three spaces count. Backtick and tilde
+fences protect code comments from heading detection.
+It recursively chooses paragraph, line (including list items), sentence,
+word or scalar boundaries. Parent regions are disjoint. Child overlap stays
+inside a parent and shrinks when needed to fit the next word. Both the
+splitter and overlap calculation use the tokenizer's CJK boundaries.
+UTF-8 byte offsets refer to the input and overlap counts
+Unicode scalars. Explicit spans keep their caller-supplied byte ends,
+heading paths, metadata and validated overlaps. Existing rows without
+original offsets return null offsets. Each logical parent consists of
+ordered passage rows. RAG supplies each child's parent heading and join
+separator at ingestion. The store reads selected (parent ID, revision) pairs
+and strips overlap during assembly. Only explicit spans insert a newline
+between adjacent non-overlapping passages. Within each implicit parent,
+the next child retains skipped whitespace as a literal prefix and the last
+child retains trailing whitespace as a suffix. Wholly blank parents contribute
+no hits or context. This keeps each reconstructed body within the configured
+parent limit in Unicode scalars. Hit offsets still refer to the original
+input bytes, including any omitted windows in the count.
+
+Before building passages or invoking the encoder, RAG validates document
+titles and individual Markdown headings up to 1,024 UTF-8 bytes and full
+heading paths up to 4,096 bytes. It preflights implicit offsets with a
+shared path per section and checks explicit spans before copying titles.
+The 64 MiB preparation budget charges the source byte length once and,
+per child, 4,096 bytes for descriptors and a vector, the parent title
+length, and 32 times the combined heading and child byte lengths including
+overlap. This conservative estimate covers text and term expansion.
+It excludes request metadata, allocator overhead and model workspace.
+Over-budget jobs fail before replacement.
+
+### Target schema for the full multimodal service
+
+The following schema is a design sketch. The text implementation above
+uses `passages` for children and grouped parents and `jobs` for receipts.
 All durable relational metadata, Parent-Child chunks, dense embeddings, BM25 lexical tokens, and asynchronous job records live inside a single PostgreSQL database. Large binary media payloads live outside PostgreSQL in the content-addressed blob store and are referenced transactionally via `media_assets`.
 
 ```sql
@@ -283,9 +364,10 @@ hybrid or reranked queries and limits these requests to 50 results.
 RAG checks every candidate's internal save revision before merging lexical
 and vector evidence. Conflicting revisions of one document, or a selected
 revision that disappears before parent expansion, fail the query with
-`STORAGE_ERROR`. Retry against the current data. In the text demo the
-stable `parent_id` equals `doc_id` in long-term blocks and context. Live
-notes have no parent.
+`STORAGE_ERROR`. Retry against the current data. The first parent (including the single explicit-span
+parent) uses the document UUID. Later parent IDs derive from the document
+UUID and zero-based parent order. Re-saving the same layout preserves IDs.
+Live notes have no parent.
 
 Plain `lexical_bm25` without reranking pools both tiers by raw score.
 A note with full coverage can win the only slot over a BM25 hit below 1.
@@ -301,7 +383,7 @@ return the selected child hits best last. A combined block's `score` is
 `1 / (60 + merged rank)`, counting from one. Its passage trace retains
 the original `tier_score` and one-based `tier_rank` alongside any retrieval
 and reranking evidence. Single-tier queries retain their original scores.
-Parent expansion keeps the best citation per document in context.
+Parent expansion keeps the best citation per parent in context.
 
 ### Post-Rerank Aggregation and Cache-Friendly Formatting (blog §2.5)
 1. **Parent-Child deduplication:** Map selected child chunks to their `parent_id`, deduplicating multiple hits under the same parent while retaining the highest child score for that parent.

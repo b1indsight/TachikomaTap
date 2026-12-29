@@ -3,14 +3,14 @@
 WITH corpus AS (
     SELECT document_id, position, tokens, cardinality(tokens) AS length
     FROM documents d JOIN passages USING (document_id)
-    WHERE namespace = $1 AND d.metadata @> $2
+    WHERE {filter}
 ), stats AS (
     SELECT count(*) AS n, avg(length)::float8 AS avg_length FROM corpus
 ), frequencies AS (
     SELECT document_id, position, length, term,
            length - cardinality(array_remove(tokens, term)) AS tf,
            count(*) OVER (PARTITION BY term) AS df
-    FROM corpus CROSS JOIN unnest($3::text[]) AS terms(term)
+    FROM corpus CROSS JOIN unnest($7::text[]) AS terms(term)
     WHERE term = ANY(tokens)
 ), scores AS (
     -- Fix the addition order so equal speeches stay tied across query plans.
@@ -20,9 +20,9 @@ WITH corpus AS (
     FROM frequencies CROSS JOIN stats
     GROUP BY document_id, position
 )
-SELECT document_id, revision, source_id, position, heading_path, content, d.metadata || p.metadata AS provenance, score
+SELECT {columns}, score
 FROM scores JOIN passages p USING (document_id, position)
 JOIN documents d USING (document_id)
 -- Keep the pre-limit order identical to RAG's bytewise source and numeric position.
 ORDER BY score DESC, source_id COLLATE "C", position
-LIMIT $4
+LIMIT $6

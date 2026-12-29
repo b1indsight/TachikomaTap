@@ -1,16 +1,20 @@
 //! Bounded text ingestion and agent-directed retrieval.
 
+mod chunk;
+pub use chunk::Chunking;
 mod ingest;
 mod retrieve;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, words,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
+    Search, TextModels, words,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
 pub enum MemoryError {
+    InvalidInput(&'static str),
     InvalidRoute(&'static str),
     Saturated,
     Inference(anyhow::Error),
@@ -31,13 +35,23 @@ impl Memory {
         store: Arc<dyn LongTermStore>,
         models: Option<Arc<dyn TextModels>>,
     ) -> (Self, JoinHandle<()>) {
+        Self::with_chunking(board, store, models, Chunking::default())
+    }
+
+    /// Apply the same validated implicit chunk settings to all queued writes.
+    pub fn with_chunking(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Option<Arc<dyn TextModels>>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
         let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
         let writer = store.clone();
         let encoder = models.clone();
         let worker = tokio::spawn(async move {
             while let Some((id, request)) = jobs.recv().await {
                 if let Err(error) =
-                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request).await
+                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request, chunking).await
                 {
                     if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
                         eprintln!("Cannot mark {id} failed: {write_error:#}");
@@ -59,17 +73,47 @@ impl Memory {
 
     /// Reserve capacity before creating a durable job to avoid orphaning rejected requests.
     pub async fn save(&self, request: Save) -> Result<Job, MemoryError> {
+        if request.tags.iter().any(|tag| tag.trim().is_empty())
+            || request
+                .valid_from
+                .zip(request.valid_until)
+                .is_some_and(|(from, until)| from >= until)
+        {
+            return Err(MemoryError::InvalidInput(
+                "Invalid tags or validity interval",
+            ));
+        }
         let permit = self
             .queue
-            .try_reserve()
+            .clone()
+            .try_reserve_owned()
             .map_err(|_| MemoryError::Saturated)?;
-        let job = self
-            .store
-            .enqueue(&request)
-            .await
-            .map_err(MemoryError::Store)?;
-        permit.send((job.job_id, request));
-        Ok(job)
+        // Finish the durable reservation and handoff together even when the
+        // requesting HTTP client disconnects while PostgreSQL is responding.
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let job = store.enqueue(&request).await.map_err(MemoryError::Store)?;
+            permit.send((job.job_id, request));
+            Ok(job)
+        })
+        .await
+        .map_err(|e| MemoryError::Store(e.into()))?
+    }
+
+    /// Fail closed on missing, ambiguous or empty deletion selectors.
+    pub async fn delete(&self, request: MemoryDelete) -> Result<Deleted, MemoryError> {
+        if request.namespace.trim().is_empty()
+            || request.document_id.is_some() == request.source_id.is_some()
+            || request
+                .source_id
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(MemoryError::InvalidInput(
+                "Provide namespace and exactly one document_id or source_id",
+            ));
+        }
+        self.store.delete(request).await.map_err(MemoryError::Store)
     }
 
     pub async fn status(&self, id: Uuid) -> Result<Job, MemoryError> {
@@ -86,7 +130,7 @@ impl Memory {
         let mut response = Response::default();
         let mut notes = None;
         if query.mode == "metadata_exact" {
-            if !long || query.rerank || query.filters.metadata.is_empty() {
+            if !long || query.rerank || query.filters == Filters::default() {
                 return Err(InvalidRoute(
                     "Use long_term metadata filters without reranking",
                 ));
@@ -121,7 +165,7 @@ impl Memory {
                 retrieve::ranked(self.store.as_ref(), self.models.clone(), &query, &terms);
             match query.scope {
                 Scope::ShortTerm => {
-                    if !query.lexical_only() || !query.filters.metadata.is_empty() {
+                    if !query.lexical_only() || query.filters != Filters::default() {
                         return Err(InvalidRoute(
                             "Live-only queries require lexical_bm25 without reranking or metadata filters",
                         ));
@@ -166,8 +210,9 @@ async fn format_context(
         .iter()
         .rev()
         .filter(|b| {
-            b.parent_revision
-                .is_none_or(|revision| seen.insert(revision))
+            b.parent_id
+                .zip(b.parent_revision)
+                .is_none_or(|key| seen.insert(key))
         })
         .collect();
     let parents = if seen.is_empty() {
@@ -178,12 +223,11 @@ async fn format_context(
     };
     let mut context = String::new();
     for block in selected.into_iter().rev() {
-        let (tier, parent_attributes, body) = match block.parent_id() {
+        let (tier, parent_attributes, body) = match block.parent_id {
             None => ("short_term", String::new(), &block.content),
             Some(parent_id) => {
-                let parent = block
-                    .parent_revision
-                    .and_then(|id| parents.get(&id))
+                let parent = parents
+                    .get(&parent_id)
                     .ok_or_else(|| anyhow::anyhow!("Parent replaced during query"))?;
                 (
                     "long_term",

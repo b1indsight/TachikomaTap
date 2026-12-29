@@ -109,6 +109,10 @@ pub struct Span {
 pub struct Save {
     #[serde(default)]
     pub spans: Vec<Span>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
     pub namespace: String,
     pub source_id: String,
     pub title: String,
@@ -129,6 +133,10 @@ pub enum Scope {
 #[derive(Deserialize, JsonSchema, Default, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
+    pub document_id: Option<Uuid>,
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub metadata: Map<String, Value>,
 }
@@ -171,11 +179,14 @@ pub enum Tier {
 // Generate the stored fields separately so serialization can add the
 // computed parent ID without maintaining another copy of the field list.
 #[derive(Serialize)]
-#[serde(remote = "Self")]
 pub struct Block {
     /// Pin parent reads to the save that produced this hit. Live notes have no parent.
     #[serde(skip)]
     pub parent_revision: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub provenance: Option<Provenance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_path: Option<String>,
     pub passage_id: String,
@@ -188,29 +199,32 @@ pub struct Block {
     pub score: f64,
 }
 
-impl Block {
-    /// The document is currently the only durable parent. Live notes have none.
-    pub fn parent_id(&self) -> Option<Uuid> {
-        matches!(self.tier, Tier::LongTerm).then_some(self.doc_id)
-    }
+/// Document attributes kept separate from caller-controlled passage metadata.
+#[derive(Serialize)]
+pub struct Provenance {
+    pub parent_order: i32,
+    pub start_byte: Option<i64>,
+    pub end_byte: Option<i64>,
+    pub overlap_prefix_len: i32,
+    pub agent_id: String,
+    pub tags: Vec<String>,
+    pub valid_from: DateTime<Utc>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub recorded_at: DateTime<Utc>,
 }
 
-impl Serialize for Block {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Hit<'a> {
-            #[serde(flatten, with = "Block")]
-            block: &'a Block,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            parent_id: Option<Uuid>,
-        }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryDelete {
+    pub namespace: String,
+    pub source_id: Option<String>,
+    pub document_id: Option<Uuid>,
+}
 
-        Hit {
-            block: self,
-            parent_id: self.parent_id(),
-        }
-        .serialize(serializer)
-    }
+#[derive(Serialize)]
+pub struct Deleted {
+    pub deleted_documents: u64,
+    pub deleted_chunks: u64,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -241,6 +255,17 @@ pub trait BlackboardStore: Send + Sync {
 /// A prepared child. Its position in the parent defines its stable identity.
 #[derive(Serialize, Debug)]
 pub struct Passage {
+    /// Zero-based parent ordinal. Explicit spans share the document parent.
+    pub parent_order: usize,
+    /// Heading to display when expanding this parent.
+    pub parent_title: String,
+    /// Separator before the non-overlapping text when joining this child.
+    pub joiner: String,
+    /// Unindexed whitespace after the last child, retained for parent expansion.
+    pub suffix: String,
+    /// Half-open byte range in the original UTF-8 input, including overlap.
+    pub start_byte: usize,
+    pub end_byte: usize,
     pub content: String,
     pub heading_path: String,
     pub overlap_prefix_len: usize,
@@ -291,11 +316,13 @@ pub trait LongTermStore: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<()>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
-    /// Return the selected parents keyed by committed save ID, skipping stale revisions.
+    /// Cancel pending writes and delete exactly one scoped source or document.
+    async fn delete(&self, request: MemoryDelete) -> anyhow::Result<Deleted>;
+    /// Return selected parents by ID, skipping stale (parent ID, revision) pairs.
     async fn parents(
         &self,
         namespace: &str,
-        revisions: &[Uuid],
+        keys: &[(Uuid, Uuid)],
     ) -> anyhow::Result<HashMap<Uuid, Parent>>;
     async fn search(
         &self,
@@ -306,10 +333,52 @@ pub trait LongTermStore: Send + Sync {
     ) -> anyhow::Result<Vec<Block>>;
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{323af}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}')
+}
+
+/// Characters that can continue a multi-character search term. CJK scalars
+/// are independent terms and also provide safe cuts for the RAG splitter.
+pub fn continues_word(c: char) -> bool {
+    c.is_alphanumeric() && !is_cjk(c)
+}
+
 /// Use the same word boundaries at ingest time and on both query paths.
 pub fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    let mut terms = Vec::new();
+    let mut start = 0;
+    for (end, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        if continues_word(c) {
+            continue;
+        }
+        if start < end {
+            // Lowercase before slicing so context-sensitive mappings such as
+            // Greek final sigma see the complete word. Each byte becomes two
+            // hex digits in PostgreSQL, whose lexemes must fit in 2 KiB.
+            let lower = text[start..end].to_lowercase();
+            if lower.len() <= 1000 {
+                terms.push(lower);
+            } else {
+                let mut rest = lower.as_str();
+                while !rest.is_empty() {
+                    let (term, tail) = rest.split_at(rest.floor_char_boundary(1000));
+                    terms.push(term.to_owned());
+                    rest = tail;
+                }
+            }
+        }
+        if is_cjk(c) {
+            terms.push(c.to_string());
+        }
+        start = end + c.len_utf8();
+    }
+    terms
+}
+
+/// Index headings and bodies as distinct runs, retaining term frequencies.
+pub fn passage_tokens(heading: &str, content: &str) -> Vec<String> {
+    let mut tokens = words(heading);
+    tokens.extend(words(content));
+    tokens
 }
