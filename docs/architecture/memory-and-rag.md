@@ -224,6 +224,37 @@ sequenceDiagram
 | `hybrid` | `text` (or `mixed` with text) | Metadata filter + BM25 Top-50 + `pgvector` Top-50 -> RRF (`k=60`) Top-50 | Single-pass listwise over child text + `media_caption` surrogates -> Top-K (default 20) |
 | `hybrid` | Pure `image` / `audio` / `video` | Native cross-modal `pgvector` Top-50 (plus BM25 if `enable_query_captioning: true` generates a text query) | Skipped with `rerank_skipped_reason: "non_text_query_without_text_surrogate"` unless `enable_query_captioning: true` |
 
+### Dual-tier text results
+
+For `scope: "both"`, RAG looks up live matches in the requested namespace
+and nonblank session while searching the same namespace's durable passages.
+Metadata filters restrict both durable routes before scoring. Live notes
+use lexical coverage. The text service requires enabled models for vector,
+hybrid or reranked queries and limits these requests to 50 results.
+
+RAG checks every candidate's internal save revision before merging lexical
+and vector evidence. Conflicting revisions of one document, or a selected
+revision that disappears before parent expansion, fail the query with
+`STORAGE_ERROR`. Retry against the current data. In the text demo the
+stable `parent_id` equals `doc_id` in long-term blocks and context. Live
+notes have no parent.
+
+Plain `lexical_bm25` without reranking pools both tiers by raw score.
+A note with full coverage can win the only slot over a BM25 hit below 1.
+For tied durable scores, both PostgreSQL before `LIMIT` and RAG before
+the global cutoff compare source IDs bytewise, then positions numerically.
+Live notes use their entry ID as the key with position zero. Increasing
+`top_k` preserves the best-first prefix, including positions 2 and 10.
+
+For vector, hybrid or reranked requests with `scope: "both"`, sort each
+tier separately, then take durable rank 1, live rank 1, durable rank 2, live rank 2
+and so on, skipping exhausted lists. Stop at one global `top_k` and
+return the selected child hits best last. A combined block's `score` is
+`1 / (60 + merged rank)`, counting from one. Its passage trace retains
+the original `tier_score` and one-based `tier_rank` alongside any retrieval
+and reranking evidence. Single-tier queries retain their original scores.
+Parent expansion keeps the best citation per document in context.
+
 ### Post-Rerank Aggregation and Cache-Friendly Formatting (blog §2.5)
 1. **Parent-Child deduplication:** Map selected child chunks to their `parent_id`, deduplicating multiple hits under the same parent while retaining the highest child score for that parent.
 2. **Adjacent overlap stitching:** When neighboring chunks from the same document appear in the result set, strip overlapping prefix characters (`overlap_prefix_len`) and stitch them in `chunk_order`.

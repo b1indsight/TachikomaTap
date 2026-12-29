@@ -18,8 +18,10 @@ port. The full-system prerequisites below apply only to the planned flows.
    for `sleep perchance`, Macbeth for `murder sleep` and Romeo and Juliet
    for `rose sweet`. The highest-scoring block appears last in the context.
 3. A combined search shows the live note and two saved passages with tier
-   labels. A metadata filter selects only Macbeth. An unrelated word and a
-   different namespace return no hits. Hybrid routing is rejected.
+   labels. Searching both tiers for `sleep` with one slot returns the note
+   at its raw score of 1. A metadata filter selects only Macbeth with
+   `query_modality` and `rerank` omitted. An unrelated word and a different
+   namespace return no hits. Hybrid routing is rejected.
 4. After the daemon restarts, both clients reconnect. The blackboard starts
    at cursor 0 and all three searches still pass before any new writes.
    Saving Hamlet again yields one hit. Replacing it under the same source
@@ -111,6 +113,33 @@ of candidate selection and reranking. It checks heading-only matches,
 parent deduplication, Unicode overlap removal, escaping and preservation of
 the previous parent after a failed save. It also checks namespace isolation,
 metadata filters, idempotent saves and removal of stale vectors.
+
+For the plain BM25 cutoff, run `cargo test --example shakespeare lexical_ties`.
+The fixture saves twelve identical passages and queries both tiers with
+and without models. Read the hits best first by reversing the returned
+blocks. The first two positions are 1 and 2 for each tested limit, and
+position 10 follows position 9 whenever both are returned.
+
+### Dual-tier query with fixture models
+
+Run `cargo test --example shakespeare passage_tests` with PostgreSQL tools
+on PATH. The [fixture tests](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+exercise the [Scenario C text request](../feature-record/dual-tier-hybrid-search-inference-errors.md#acceptance-demo)
+without downloading models.
+
+1. The reader and editor share a note. Search both tiers with a Hamlet
+   filter. At two slots the note precedes the reranked dream speech.
+   At one slot the speech wins. Check the stable parent ID, the full scene
+   at the tail and the absence of Macbeth from the trace.
+2. Switch sessions to exclude the note or namespaces to exclude all hits.
+   Omitting the required session fails routing.
+3. Inject an encoder failure or malformed vector. Observe BM25 evidence and
+   explicit degradation in hybrid mode and `INFERENCE_ERROR` in vector mode.
+   Compare a failed rerank with reranking disabled. Both candidates retain
+   their scores, ordering and fusion evidence. Failure of both model stages
+   preserves the lexical hit and both reasons.
+4. Replace the scene between lexical and vector search. The reader gets a
+   storage error and can retry without consuming mixed-revision evidence.
 
 ## Shared Starting Conditions
 
