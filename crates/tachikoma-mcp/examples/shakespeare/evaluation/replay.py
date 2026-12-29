@@ -3,14 +3,13 @@
 import csv
 import hashlib
 import json
-import math
 import statistics
 import sys
 from pathlib import Path
 
 from benchmark import PER_PLAY, inventory, labels, rows
 from prepare import DATA, REPOS, corpus
-from score import CUTOFFS, ROUTES, quality, revisions, score_hits
+from score import CUTOFFS, ROUTES, finite_number, quality, revisions, score_hits
 
 
 def check_archive(historical, hashes):
@@ -32,16 +31,14 @@ def check_archive(historical, hashes):
             raise ValueError(f"Incomplete context summary for {route}")
         # IDs cannot reconstruct byte counts or latency. Require valid recorded
         # values here and verify their provenance separately with the trace.
-        measurements = [context["median_bytes"]]
+        if not finite_number(context["median_bytes"]) or context["median_bytes"] < 0:
+            raise ValueError(f"Missing or invalid context size for {route}")
         for group in [summary.get("overall", {}), *groups.values()]:
             if not {"n", *map(str, CUTOFFS)} <= group.keys():
                 raise ValueError(f"Incomplete quality summary for {route}")
-            measurements.extend([group.get("p50_ms"), group.get("p95_ms")])
-        if any(
-            type(v) not in (float, int) or not math.isfinite(v) or v < 0
-            for v in measurements
-        ):
-            raise ValueError(f"Missing or invalid measurement for {route}")
+            p50, p95 = group.get("p50_ms"), group.get("p95_ms")
+            if not (finite_number(p50) and finite_number(p95) and 0 <= p50 <= p95):
+                raise ValueError(f"Missing or invalid latency percentiles for {route}")
 
 
 def check_quality(results, historical):

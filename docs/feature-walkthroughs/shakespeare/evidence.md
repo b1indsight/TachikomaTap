@@ -22,11 +22,11 @@ scripts/evaluate-shakespeare.sh --replay > target/replay.json &&
 [Replay](../../../crates/tachikoma-mcp/examples/shakespeare/evaluation/replay.py)
 requires the original model and manifest revisions, question hash, coverage
 and all five routes with overall and four per-type summaries. Missing
-measurements or incomplete summaries stop replay. It checks per-play counts
-and ordered rankings. It reconstructs the 800 ranked lists from the XML.
-It checks every overall and per-type quality metric at 1, 3 and 5 with
-the historical sentence labels, plus parent counts and potential parent
-coverage at five. The output records the ranking and annotation digests
+measurements, a p95 below the median, or incomplete summaries stop replay.
+Replay verifies the per-play counts and ranking order, reconstructs
+all 800 lists from the XML and checks every overall and per-type quality
+metric at 1, 3 and 5 with the historical sentence labels. It also checks
+parent counts and potential parent coverage at five. The output records the ranking and annotation digests
 and the overall scores with the new labels. The comparison above also
 detects reorderings that leave averages unchanged.
 
@@ -122,8 +122,10 @@ percentile from a trace reuses the original measurements.
 
 The [scorer](../../../crates/tachikoma-mcp/examples/shakespeare/evaluation/score.py)
 checks speech text, headings, typed positions, line and speaker metadata.
-Each source must have a consistent long-term document ID throughout the
-trace. Parent blocks must reproduce the original sections without unrelated
+Each section maps to a unique long-term document ID throughout the trace.
+Speeches in the same section share that ID. Raw responses, copied hits and
+split rankings must carry finite numeric scores. Booleans are rejected.
+Parent blocks must reproduce the original sections without unrelated
 text around them. For split queries the scorer alternates left then right at
 each rank, keeps the first occurrence of each speech and checks that the
 first five distinct hits match the recorded merge in full. It matches original

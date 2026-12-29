@@ -18,6 +18,18 @@ ROUTES = ("lexical_bm25", "vector", "hybrid", "hybrid_rerank", "decomposed")
 CUTOFFS = (1, 3, 5)
 
 
+def finite_number(value):
+    """Accept only finite JSON numbers. Booleans compare equal to 0 and 1."""
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def check_scores(hits):
+    """Validate every recorded score, including siblings omitted from the XML."""
+    for hit in hits:
+        if not finite_number(hit.get("score")):
+            raise ValueError(f"Invalid score for {hit['passage_id']}")
+
+
 def check_hits(hits, speeches):
     """Validate the complete citation, including the speaker and dialogue coordinates."""
     if len(hits) > max(CUTOFFS):
@@ -38,11 +50,19 @@ def check_context(hits, context, parents, documents=None):
     """Match every returned parent to the full source and best child, best last."""
     if documents is None:
         documents = {}
+    check_scores(hits)
     best = {}
     for hit in hits:
         source = hit["source"]
-        doc_id = documents.setdefault(source, hit["doc_id"])
-        if hit.get("tier") != "long_term" or hit["doc_id"] != doc_id:
+        doc_id = hit["doc_id"]
+        if hit.get("tier") != "long_term" or not isinstance(doc_id, str) or not doc_id:
+            raise ValueError(f"Invalid parent citation for {source}")
+        # Each of the 771 scenes and special sections is registered at most once.
+        if source not in documents:
+            if doc_id in documents.values():
+                raise ValueError(f"Inconsistent parent citation for {source}")
+            documents[source] = doc_id
+        elif documents[source] != doc_id:
             raise ValueError(f"Inconsistent parent citation for {source}")
         best.setdefault(source, hit)
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
@@ -72,6 +92,7 @@ def context_bytes(row, parents, control, documents=None):
         documents = {}
     if row["route"] != "decomposed":
         return check_context(row["hits"], row.pop("context"), parents, documents)
+    check_scores(row["hits"])
     if "subqueries" not in row:
         # An intact prompt reuses the checked server response.
         if row["hits"] != control["hits"]:

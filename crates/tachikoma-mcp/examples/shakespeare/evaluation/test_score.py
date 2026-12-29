@@ -1,9 +1,13 @@
 """Hand-ranked reference cases for the offline scorer."""
 
+import json
 import math
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from score import check_context, check_hits, context_bytes, evaluate, score_hits
+from score import check_context, check_hits, context_bytes, evaluate, score, score_hits
 
 
 def speech(key):
@@ -57,6 +61,64 @@ class EvaluationTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check_context([hits[0], hits[1] | change], context, parents)
 
+        # A sibling's score has no corresponding XML attribute to check.
+        for invalid in (True, False, "1", None, math.inf, -math.inf, math.nan):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check_context([hits[0], dict(hits[1], score=invalid)], context, parents)
+        with self.assertRaises(ValueError):
+            check_context([dict(hits[0], score=True)], context, parents)
+
+    def test_document_identity_across_trace_rows(self):
+        # Each XML response agrees with its own hit. Only checking across
+        # questions exposes a reused document ID or a replaced scene.
+        speeches = {key: speech(key) for key in ("s:1", "t:1")}
+        parents = {"s": ("Play", "One"), "t": ("Play", "Two")}
+        gold = {
+            q: {"kind": "quotation", "evidence": [[witness("s:1")]], "extracts": {}}
+            for q in ("q1", "q2")
+        }
+
+        def row(question, key, doc):
+            hit = context_hit(key, 1.0) | speeches[key] | {"doc_id": doc}
+            source = hit["source"]
+            return json.dumps(
+                {
+                    "route": "lexical_bm25",
+                    "question": question,
+                    "hits": [hit],
+                    "latency_ms": 1,
+                    "context": (
+                        f'<memory_block tier="long_term" doc_id="{doc}" passage_id="{key}" '
+                        f'score="1" heading="Play" source="{source}">{parents[source][1]}</memory_block>'
+                    ),
+                }
+            )
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("score.verified_sections"),
+            patch("score.inventory", return_value=(speeches, parents, {})),
+            patch("score.labels", return_value=gold),
+        ):
+            root = Path(directory)
+            (root / "coverage.json").write_text("{}")
+            for key, doc in (("t:1", "d"), ("s:1", "other")):
+                (root / "retrieval.jsonl").write_text(
+                    row("q1", "s:1", "d") + "\n" + row("q2", key, doc)
+                )
+                with (
+                    self.subTest(key=key),
+                    self.assertRaisesRegex(ValueError, "Inconsistent parent citation"),
+                ):
+                    score(root)
+
+    def test_intact_copy_rejects_boolean_score(self):
+        # Python considers True equal to 1.0 when comparing two hit lists.
+        control = {"hits": [context_hit("a", 1.0)], "context_bytes": 10}
+        row = {"route": "decomposed", "hits": [context_hit("a", True)]}
+        with self.assertRaises(ValueError):
+            context_bytes(row, {}, control)
+
     def test_split_requires_exact_round_robin_top_five(self):
         # A higher score from the right call must not replace an earlier
         # duplicate, and both calls can return the same complete parent.
@@ -94,6 +156,7 @@ class EvaluationTest(unittest.TestCase):
             measure(expected), sum(len(call(h)["context"]) for h in (left, right))
         )
         for invalid in (
+            [*expected[:3], dict(left[2], score=True), right[2]],
             [right[0], left[0], *expected[2:]],
             [right[1], *expected[1:]],
             [*expected[:-1], left[0]],

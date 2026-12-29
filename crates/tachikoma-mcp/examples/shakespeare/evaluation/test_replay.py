@@ -7,17 +7,32 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from benchmark import rows
-from replay import replay
+from replay import check_archive, replay
+from score import revisions
 
 
 class ReplayTest(unittest.TestCase):
-    def test_missing_summary_fields_fail_before_fetching_xml(self):
-        # Iterating just the keys supplied by the archive skipped missing checks.
+    def setUp(self):
         report = (
             Path(__file__).resolve().parents[5]
             / "docs/feature-walkthroughs/shakespeare"
         )
-        original = (report / "summary.json").read_text()
+        self.original = (report / "summary.json").read_text()
+
+    def test_latency_percentiles_cannot_decrease(self):
+        hashes = revisions()
+        for kind in (None, "cross"):
+            archive = json.loads(self.original)
+            route = archive["summary"]["vector"]
+            group = route["by_type"][kind] if kind else route["overall"]
+            group["p95_ms"] = group["p50_ms"]
+            check_archive(archive, hashes)
+            group["p95_ms"] /= 2
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                check_archive(archive, hashes)
+
+    def test_missing_summary_fields_fail_before_fetching_xml(self):
+        # Iterating just the keys supplied by the archive skipped missing checks.
         with TemporaryDirectory() as directory, patch("replay.corpus") as corpus:
             root = Path(directory)
             for path in (
@@ -27,7 +42,7 @@ class ReplayTest(unittest.TestCase):
                 ("summary", "hybrid", "overall", "p95_ms"),
                 ("summary", "decomposed", "context_at_5", "median_bytes"),
             ):
-                summary = json.loads(original)
+                summary = json.loads(self.original)
                 target = summary
                 for field in path[:-1]:
                     target = target[field]
