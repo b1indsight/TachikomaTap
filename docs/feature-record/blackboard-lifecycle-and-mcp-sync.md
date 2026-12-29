@@ -10,7 +10,7 @@ media, models, consolidation and flush belong to separate changes.
 
 ### Acceptance demo
 
-Start an empty daemon. From two MCP clients, issue these calls in order.
+Start an empty daemon. Follow the [two-client walkthrough](../feature-walkthroughs/blackboard-sync.md) with these calls.
 
 ```jsonl
 {"name":"blackboard_put","arguments":{"namespace":"team","session_id":"s","topic":"db","key":"ip","agent_id":"a","content":"Use inner product","tags":["pg","decision"],"ttl_seconds":1800,"expected_version":0}}
@@ -46,6 +46,8 @@ returns cursor 0. Other namespaces and sessions retain independent histories.
   owns atomic version checks, cursor advancement, TTL, capacity and recency.
   Sync returns current live entries matching the exact topic and all requested
   tags. Only successful puts and explicit removals advance the cursor.
+  Retain empty session cursors under a separate history budget. Reject new
+  sessions at exhaustion while preserving existing sessions and their notes.
 - [MCP](../architecture/local-models-and-mcp.md) validates request fields,
   maps write errors and runs one periodic sweeper per daemon. The put receipt
   keeps `consolidation_scheduled: false` until consolidation is integrated.
