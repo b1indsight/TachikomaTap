@@ -1,6 +1,5 @@
 """Offline, CPU-only Transformers inference. Called on the resident Rust worker."""
 
-import io
 import json
 import math
 import sys
@@ -9,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import soxr
 import torch
-from PIL import Image, WebPImagePlugin
 from safetensors import safe_open
+from tachikoma_images import ImageBudget, InvalidInput
 from tachikoma_runtime import load_ranker, verify_ranker
 from transformers import (
     AutoConfig,
@@ -106,33 +105,6 @@ def load_gemma(cls, directory, dtype):
     return model.eval()
 
 
-def decode_image(mime, raw, remaining):
-    """Reject excessive WebP canvases before Pillow creates its native decoder."""
-    fmt = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}[mime]
-    if fmt == "WEBP":
-        # Use the pinned Pillow plugin's VP8, VP8L and VP8X header parser.
-        size = WebPImagePlugin._get_size(raw[:30])
-        if (
-            WebPImagePlugin._accept(raw[:30]) is not True
-            or not size
-            or min(size) < 1
-            or math.prod(size) > remaining
-            or (raw[12:16] == b"VP8X" and raw[20] & 2)
-        ):
-            raise ValueError("Invalid or excessive WebP canvas")
-    try:
-        with Image.open(io.BytesIO(raw), formats=[fmt]) as image:
-            if fmt == "WEBP" and image.size != size:
-                raise ValueError("Inconsistent WebP canvas")
-            if image.width * image.height > remaining or getattr(
-                image, "is_animated", False
-            ):
-                raise ValueError("Excessive pixels or animated image")
-            return image.convert("RGB")
-    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
-        raise ValueError("Invalid image data or MIME mismatch") from error
-
-
 def embedding_processor(tokenizer):
     """Construct the media stack for the verified tokenizer-only processor package."""
     return EmbeddingGemma2Processor(
@@ -148,7 +120,7 @@ def prepare(parts, proc, image_tokens, instruction=None):
     content, images, audio, videos, metadata = [], [], [], [], []
     if instruction:
         content.append({"type": "text", "text": instruction})
-    pixels = 0
+    image_budget = ImageBudget()
     for kind, *data in parts:
         if kind == "text":
             (text,) = data
@@ -156,23 +128,21 @@ def prepare(parts, proc, image_tokens, instruction=None):
                 token in text
                 for token in (proc.image_token, proc.audio_token, proc.video_token)
             ):
-                raise ValueError("Reserved media placeholder in text")
+                raise InvalidInput("Reserved media placeholder in text")
             if instruction and any(
                 token in text for token in proc.tokenizer.all_special_tokens
             ):
-                raise ValueError("Reserved conversation token in supplied text")
+                raise InvalidInput("Reserved conversation token in supplied text")
             content.append({"type": kind, "text": text})
             continue
         if kind == "image":
             mime, raw = data
-            image = decode_image(mime, raw, 16_000_000 - pixels)
-            pixels += image.width * image.height
-            images.append(image)
+            images.append(image_budget.decode(mime, raw))
         elif kind == "audio":
             rate, channels, raw = data
             samples = np.frombuffer(raw, dtype=np.float32).reshape(-1, channels)
             if not np.isfinite(samples).all() or np.abs(samples).max() > 1:
-                raise ValueError("Invalid PCM")
+                raise InvalidInput("Invalid PCM")
             mono = samples.mean(axis=1)
             if rate != 16000:
                 mono = soxr.resample(mono, rate, 16000)
@@ -194,7 +164,7 @@ def prepare(parts, proc, image_tokens, instruction=None):
                 {"fps": fps, "frames_indices": indices, "total_num_frames": total}
             )
         else:
-            raise ValueError("Unsupported modality")
+            raise InvalidInput("Unsupported modality")
         content.append({"type": kind})
     if instruction:
         prompt = proc.apply_chat_template(
@@ -220,7 +190,7 @@ def prepare(parts, proc, image_tokens, instruction=None):
     # Bound padded patch tensors before entering the processor. Check the
     # exact expanded sequence (including text and timestamps) before forward.
     if len(images) * image_tokens + sum(len(v) * 140 for v in videos) > CONTEXT:
-        raise ValueError("Visual context exceeded")
+        raise InvalidInput("Visual context exceeded")
     kwargs = {}
     if images:
         kwargs.update(images=[images], images_kwargs={"max_soft_tokens": image_tokens})
@@ -298,7 +268,7 @@ class OmniRuntime:
     def embed(self, parts):
         batch = prepare(parts, self.proc, self.image_tokens)
         if batch.input_ids.shape[1] > CONTEXT:
-            raise ValueError("Embedding context exceeded")
+            raise InvalidInput("Embedding context exceeded")
         hidden = self.encoder(**batch.to(self.dtype)).last_hidden_state.float()
         mask = batch.attention_mask.unsqueeze(-1)
         mean = (hidden * mask).sum(1) / mask.sum(1)
@@ -313,7 +283,7 @@ class OmniRuntime:
         )
         inputs = self.ranker._tokenizer(prompt, return_tensors="pt")
         if inputs.input_ids.shape[1] > self.rank_limit:
-            raise ValueError("Rerank context exceeded")
+            raise InvalidInput("Rerank context exceeded")
         return self.ranker(**inputs).scores.float().flatten().tolist()
 
     @torch.inference_mode()
@@ -325,7 +295,7 @@ class OmniRuntime:
         if length + self.generation_limit > min(
             CONTEXT, self.generator.config.text_config.max_position_embeddings
         ):
-            raise ValueError("Generation context exceeded")
+            raise InvalidInput("Generation context exceeded")
         output = self.generator.generate(
             **batch.to(self.dtype),
             max_new_tokens=self.generation_limit,

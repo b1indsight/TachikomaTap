@@ -4,13 +4,14 @@ use super::{FullConfig, Precision};
 use pyo3::{ffi::c_str, prelude::*, types::PyList};
 use tachikoma_core::models::{ModalityPart, ModelError, SummarizationBatch};
 
-pub(super) struct Runtime(Py<PyAny>);
+pub(super) struct Runtime {
+    model: Py<PyAny>,
+    invalid_input: Py<PyAny>,
+}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // Without the GIL PyO3 defers decref until a future attach, which may
-        // never happen after the daemon drops its last runtime handle.
-        Python::attach(|py| std::mem::replace(&mut self.0, py.None()).drop_ref(py));
+        crate::release_model(&mut self.model);
     }
 }
 
@@ -60,16 +61,23 @@ fn parts<'py>(py: Python<'py>, input: &[ModalityPart]) -> PyResult<Bound<'py, Py
 
 impl Runtime {
     pub fn load(config: FullConfig, resident: usize) -> Result<Self, ModelError> {
-        Python::attach(|py| -> PyResult<Self> {
+        crate::load_python(|py| {
             crate::runtime_module(py)?;
+            PyModule::from_code(
+                py,
+                c_str!(include_str!("../tachikoma_images.py")),
+                c_str!("tachikoma_images.py"),
+                c_str!("tachikoma_images"),
+            )?;
             let module = PyModule::from_code(
                 py,
                 c_str!(include_str!("../omni.py")),
                 c_str!("omni.py"),
                 c_str!("tachikoma_omni"),
             )?;
-            Ok(Self(
-                module
+            Ok(Self {
+                invalid_input: module.getattr("InvalidInput")?.unbind(),
+                model: module
                     .getattr("OmniRuntime")?
                     .call1((
                         config.embed,
@@ -82,9 +90,8 @@ impl Runtime {
                         config.rerank_tokens,
                     ))?
                     .unbind(),
-            ))
+            })
         })
-        .map_err(|e| ModelError::Load(e.to_string()))
     }
 
     fn call<T>(
@@ -92,8 +99,8 @@ impl Runtime {
         operation: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
     ) -> Result<T, ModelError> {
         Python::attach(|py| {
-            operation(self.0.bind(py)).map_err(|e| {
-                if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+            operation(self.model.bind(py)).map_err(|e| {
+                if e.is_instance(py, self.invalid_input.bind(py)) {
                     ModelError::Invalid(e.to_string())
                 } else {
                     ModelError::Inference(e.to_string())
@@ -147,12 +154,28 @@ mod tests {
 
     /// Record the actual PyO3 arguments without installing torch for Rust unit tests.
     async fn recording_models() -> FullModels {
-        let scheduler = Scheduler::start(3, || {
-            Python::attach(|py| {
-                let code = c_str!(
-                    r#"
+        let scheduler = Scheduler::start(
+            3,
+            &std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            || {
+                Python::attach(|py| {
+                    let code = c_str!(
+                        r#"
+class InvalidInput(ValueError):
+    pass
+
 class Recorder:
+    InvalidInput = InvalidInput
+
+    def __init__(self):
+        self.calls = []
+
     def embed(self, parts):
+        self.calls.append("embed-" + str(parts[0][1]))
+        if parts == [('text', 'title: none | text: unknown')]:
+            raise self.InvalidInput("bad document")
+        if parts[0][1].endswith("backend index"):
+            raise IndexError("invalid backend state")
         i = [
             [('text', 'task: search result | query: chart')],
             [('text', 'title: none | text: chart')],
@@ -163,6 +186,7 @@ class Recorder:
         return [0.] * i + [1.] + [0.] * (767-i)
 
     def rerank(self, query, candidates):
+        self.calls.append("rerank")
         assert query == 'chart' and candidates == ['graph', 'tag']
         return [0.1, 0.8]
 
@@ -176,19 +200,22 @@ class Recorder:
         assert parts == [image, ('text','hint')]
         return '{"caption_markdown":"graph","extracted_tags":["tag"]}'
 "#
-                );
-                let module =
-                    PyModule::from_code(py, code, c_str!("record.py"), c_str!("record")).unwrap();
-                Ok(Runtime(
-                    module
-                        .getattr("Recorder")
-                        .unwrap()
-                        .call0()
-                        .unwrap()
-                        .unbind(),
-                ))
-            })
-        })
+                    );
+                    let module =
+                        PyModule::from_code(py, code, c_str!("record.py"), c_str!("record"))
+                            .unwrap();
+                    Ok(Runtime {
+                        invalid_input: module.getattr("InvalidInput").unwrap().unbind(),
+                        model: module
+                            .getattr("Recorder")
+                            .unwrap()
+                            .call0()
+                            .unwrap()
+                            .unbind(),
+                    })
+                })
+            },
+        )
         .await
         .unwrap();
         FullModels {
@@ -258,10 +285,78 @@ class Recorder:
     }
 
     #[tokio::test]
+    async fn query_and_rerank_overtake_earlier_documents_through_the_public_api() {
+        use crate::scheduler::Priority;
+        use std::{
+            sync::mpsc,
+            task::{Context, Waker},
+        };
+        let models = recording_models().await;
+        for source in [DocumentSource::DirectSave, DocumentSource::Consolidation] {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            let mut blocked = Box::pin(models.scheduler.run(Priority::Background, move |_| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(())
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(blocked.as_mut().poll(&mut cx).is_pending());
+            ready.await.unwrap();
+            let mut docs = models.embed_documents(vec![document()], source);
+            let mut query = models.embed_query(document());
+            let mut rank = models.rerank("chart".into(), vec!["graph".into(), "tag".into()]);
+            assert!(docs.as_mut().poll(&mut cx).is_pending());
+            assert!(query.as_mut().poll(&mut cx).is_pending());
+            assert!(rank.as_mut().poll(&mut cx).is_pending());
+            release.send(()).unwrap();
+            blocked.await.unwrap();
+            docs.await.unwrap();
+            query.await.unwrap();
+            rank.await.unwrap();
+        }
+        let calls = models
+            .scheduler
+            .run(Priority::Interactive, |runtime| {
+                runtime.call(|model| model.getattr("calls")?.extract::<Vec<String>>())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "embed-task: search result | query: chart",
+                "rerank",
+                "embed-title: none | text: chart"
+            ]
+            .repeat(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_python_errors_are_inference_failures() {
+        let models = recording_models().await;
+        for text in ["backend index", "backend value"] {
+            let input = ModalityInput {
+                title: None,
+                parts: vec![ModalityPart::Text(text.into())],
+            };
+            assert!(matches!(
+                models.embed_query(input).await,
+                Err(ModelError::Inference(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn paused_batches_hold_their_inputs_and_replies_until_consumed_or_cancelled() {
         let models = recording_models().await;
-        let submit =
-            || models.embed_documents(vec![document(), document(), document()], Priority::Save);
+        let submit = || {
+            models.embed_documents(
+                vec![document(), document(), document()],
+                DocumentSource::DirectSave,
+            )
+        };
         let mut paused = Vec::new();
         // Pause with one accumulated vector, one unread reply and one input.
         for _ in 0..4 {
@@ -284,7 +379,7 @@ class Recorder:
             };
             assert!(matches!(
                 models
-                    .embed_documents(vec![document(), bad], Priority::Save)
+                    .embed_documents(vec![document(), bad], DocumentSource::DirectSave)
                     .await,
                 Err(ModelError::Invalid(_))
             ));
@@ -298,7 +393,9 @@ class Recorder:
         let mut oversized = Vec::with_capacity(32768);
         oversized.push(document());
         assert!(matches!(
-            models.embed_documents(oversized, Priority::Save).await,
+            models
+                .embed_documents(oversized, DocumentSource::DirectSave)
+                .await,
             Err(ModelError::Invalid(_))
         ));
         let mut docs = Vec::with_capacity(64);
@@ -307,7 +404,7 @@ class Recorder:
         docs.push(doc);
         assert_eq!(
             models
-                .embed_documents(docs, Priority::Save)
+                .embed_documents(docs, DocumentSource::DirectSave)
                 .await
                 .unwrap()
                 .len(),
@@ -342,7 +439,7 @@ class Recorder:
                     input(vec![text, image.clone()]),
                     input(vec![image.clone()]),
                 ],
-                Priority::Save,
+                DocumentSource::DirectSave,
             )
             .await
             .unwrap();
@@ -350,7 +447,7 @@ class Recorder:
             assert_eq!(v[i + 1], 1.);
         }
         let caption = models
-            .describe_media(image.clone(), Some("hint".into()), Priority::Interactive)
+            .describe_media(image.clone(), Some("hint".into()), CaptionPurpose::Query)
             .await
             .unwrap();
         assert_eq!(

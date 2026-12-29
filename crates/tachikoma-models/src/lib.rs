@@ -6,7 +6,12 @@ mod scheduler;
 use anyhow::Result;
 pub use full::{FullConfig, FullModels, Precision};
 use pyo3::{ffi::c_str, prelude::*};
-use tachikoma_core::{Embedder, Reranker, TextModels};
+use std::sync::{Arc, LazyLock};
+use tachikoma_core::{Embedder, Reranker, TextModels, models::ModelError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// One set of weights per process, including the synchronous evaluation path.
+static MODEL_SLOT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 const MODEL: &str = "embeddinggemma2-f9972ac2-v1";
 
@@ -19,17 +24,57 @@ fn runtime_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     )
 }
 
-pub struct LocalModels(Py<PyAny>);
+/// Drop Python references and collect any module cycles before releasing
+/// the process slot. An exception traceback can also retain partial weights.
+fn collect_cycles(py: Python<'_>) {
+    if let Err(error) = py.import("gc").and_then(|gc| gc.call_method0("collect")) {
+        error.write_unraisable(py, None);
+    }
+}
+
+fn load_python<T>(load: impl FnOnce(Python<'_>) -> PyResult<T>) -> Result<T, ModelError> {
+    Python::attach(|py| {
+        load(py).map_err(|error| {
+            let message = error.to_string();
+            drop(error);
+            collect_cycles(py);
+            ModelError::Load(message)
+        })
+    })
+}
+
+fn release_model(model: &mut Py<PyAny>) {
+    Python::attach(|py| {
+        std::mem::replace(model, py.None()).drop_ref(py);
+        collect_cycles(py);
+    });
+}
+
+pub struct LocalModels {
+    model: Py<PyAny>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for LocalModels {
+    fn drop(&mut self) {
+        release_model(&mut self.model);
+    }
+}
 
 impl LocalModels {
     /// Load only from a directory populated by the verified preparation step.
     pub fn load(root: &str) -> Result<Self> {
-        Python::attach(|py| {
-            let module = runtime_module(py)?;
-            Ok(Self(
-                module.getattr("Runtime")?.call1((root, MODEL))?.unbind(),
-            ))
-        })
+        let slot = MODEL_SLOT
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ModelError::Busy)?;
+        let model = load_python(|py| {
+            Ok(runtime_module(py)?
+                .getattr("Runtime")?
+                .call1((root, MODEL))?
+                .unbind())
+        })?;
+        Ok(Self { model, _slot: slot })
     }
 }
 
@@ -43,14 +88,14 @@ impl Embedder for LocalModels {
     fn documents(&self, passages: Vec<(&str, &str)>) -> Result<Vec<Vec<f32>>> {
         Python::attach(|py| {
             Ok(self
-                .0
+                .model
                 .call_method1(py, "documents", (passages,))?
                 .extract(py)?)
         })
     }
 
     fn query(&self, text: &str) -> Result<Vec<f32>> {
-        Python::attach(|py| Ok(self.0.call_method1(py, "query", (text,))?.extract(py)?))
+        Python::attach(|py| Ok(self.model.call_method1(py, "query", (text,))?.extract(py)?))
     }
 }
 
@@ -58,7 +103,7 @@ impl Reranker for LocalModels {
     fn rerank(&self, text: &str, candidates: Vec<&str>) -> Result<Vec<f64>> {
         Python::attach(|py| {
             Ok(self
-                .0
+                .model
                 .call_method1(py, "rerank", (text, candidates))?
                 .extract(py)?)
         })

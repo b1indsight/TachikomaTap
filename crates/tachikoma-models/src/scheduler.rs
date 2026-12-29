@@ -5,8 +5,16 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     thread,
 };
-use tachikoma_core::models::{ModelError, Priority};
+use tachikoma_core::models::ModelError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+/// Only runtime operations select a dispatch class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Priority {
+    Interactive,
+    Save,
+    Background,
+}
 
 type Job<M> = Box<dyn FnOnce(&M) + Send>;
 
@@ -54,8 +62,13 @@ impl<M: 'static> Scheduler<M> {
     /// Initialize and destroy the resident models on their owning thread.
     pub async fn start(
         capacity: usize,
+        residence: &Arc<Semaphore>,
         load: impl FnOnce() -> Result<M, ModelError> + Send + 'static,
     ) -> Result<Self, ModelError> {
+        let slot = residence
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ModelError::Busy)?;
         let shared = Arc::new(Shared {
             pending: Mutex::new(Pending {
                 queue: vec![],
@@ -69,9 +82,13 @@ impl<M: 'static> Scheduler<M> {
         thread::Builder::new()
             .name("local-inference".into())
             .spawn(move || {
+                // This guard must outlive both initialization and model destruction,
+                // even when the startup receiver disappears mid-load.
+                let residence = slot;
                 let models = match load() {
                     Ok(models) => models,
                     Err(error) => {
+                        drop(residence);
                         let _ = started.send(Err(error));
                         return;
                     }
@@ -182,10 +199,56 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn cancelled_load_keeps_residence_until_teardown_and_failure_releases_it() {
+        struct Model(Arc<tokio::sync::Notify>, mpsc::Receiver<()>);
+        impl Drop for Model {
+            fn drop(&mut self) {
+                self.0.notify_one();
+                self.1.recv().unwrap();
+            }
+        }
+        let slot = Arc::new(Semaphore::new(1));
+        let (loading, started) = oneshot::channel();
+        let (finish, wait) = mpsc::channel();
+        let cleanup = Arc::new(tokio::sync::Notify::new());
+        let dropping = cleanup.clone();
+        let (release, hold) = mpsc::channel();
+        let mut startup = Box::pin(Scheduler::start(1, &slot, move || {
+            loading.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(Model(dropping, hold))
+        }));
+        assert!(
+            startup
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        started.await.unwrap();
+        drop(startup);
+        let retry = || Scheduler::start(1, &slot, || Ok(()));
+        assert!(matches!(retry().await, Err(ModelError::Busy)));
+        finish.send(()).unwrap();
+        cleanup.notified().await;
+        assert!(matches!(retry().await, Err(ModelError::Busy)));
+        release.send(()).unwrap();
+        drop(slot.acquire().await.unwrap());
+        let failed =
+            Scheduler::<()>::start(1, &slot, || Err(ModelError::Load("partial".into()))).await;
+        assert!(matches!(failed, Err(ModelError::Load(_))));
+        let queue = retry().await.unwrap();
+        assert!(matches!(retry().await, Err(ModelError::Busy)));
+        drop(queue);
+        drop(slot.acquire().await.unwrap());
+    }
+
+    #[tokio::test]
     async fn enqueue_failure_returns_an_already_acquired_reservation() {
         // A zero-length test queue forces the enqueue failure independently
         // of worker timing, after admission has committed its payload slot.
-        let queue = Scheduler::start(0, || Ok(())).await.unwrap();
+        let queue = Scheduler::start(0, &Arc::new(Semaphore::new(1)), || Ok(()))
+            .await
+            .unwrap();
         assert!(matches!(
             queue.run(Save, |_| Ok(())).await,
             Err(ModelError::Busy)
@@ -195,7 +258,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatches_queries_first_and_releases_cancelled_and_failed_slots() {
-        let queue = Scheduler::start(4, || Ok(())).await.unwrap();
+        let queue = Scheduler::start(4, &Arc::new(Semaphore::new(1)), || Ok(()))
+            .await
+            .unwrap();
         let (started, ready) = oneshot::channel();
         let (release, wait) = mpsc::channel();
         // Hold a real blocking call while the single-threaded reactor admits more work.

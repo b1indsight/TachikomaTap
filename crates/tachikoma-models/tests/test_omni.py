@@ -1,6 +1,7 @@
 """Offline processor and generation boundary tests, without pretrained weights."""
 
 import io
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,9 +9,11 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import omni
+import tachikoma_runtime
 import torch
-from PIL import Image
+from PIL import Image, PngImagePlugin
 from safetensors.torch import save_file
+from tachikoma_images import ImageBudget, InvalidInput
 from transformers import BatchFeature, BertConfig, BertModel, GemmaTokenizer
 from transformers.video_utils import VideoMetadata
 
@@ -102,21 +105,127 @@ class BoundaryTests(unittest.TestCase):
         self.proc.apply_chat_template.assert_not_called()
 
     def test_webp_checks_the_remaining_canvas_budget_before_opening(self):
-        for kwargs in ({"lossless": True}, {"lossless": False}, {"exif": b"metadata"}):
+        exif = Image.Exif()
+        exif[274] = 1
+        for kwargs in ({"lossless": True}, {"lossless": False}, {"exif": exif}):
             file = io.BytesIO()
             Image.new("RGB", (16, 16)).save(file, format="WEBP", **kwargs)
             raw = file.getvalue()
-            self.assertEqual(omni.decode_image("image/webp", raw, 256).size, (16, 16))
-            with patch.object(omni.Image, "open") as opening:
+            self.assertEqual(ImageBudget(256).decode("image/webp", raw).size, (16, 16))
+            with patch.object(Image, "open") as opening:
                 with self.assertRaisesRegex(ValueError, "canvas"):
-                    omni.decode_image("image/webp", raw, 255)
+                    ImageBudget(255).decode("image/webp", raw)
                 opening.assert_not_called()
-            with self.assertRaises(ValueError):
-                omni.decode_image("image/png", raw, 256)
-            with self.assertRaises(ValueError):
-                omni.decode_image("image/webp", raw[:24], 256)
-        with self.assertRaises(ValueError):
-            omni.decode_image("image/jpeg", b"broken", 256)
+            with self.assertRaises(InvalidInput):
+                ImageBudget(256).decode("image/png", raw)
+            with self.assertRaises(InvalidInput):
+                ImageBudget(256).decode("image/webp", raw[:24])
+        with self.assertRaises(InvalidInput):
+            ImageBudget(256).decode("image/jpeg", b"broken")
+
+    def test_png_metadata_is_bounded_before_decode_and_across_images(self):
+        def png(*sizes):
+            info = PngImagePlugin.PngInfo()
+            for i, size in enumerate(sizes):
+                info.add_text(str(i), "a" * size, zip=True)
+            info.add_itxt("lang", "name", zip=True)
+            file = io.BytesIO()
+            Image.new("RGB", (2, 3)).save(file, format="PNG", pnginfo=info)
+            return file.getvalue()
+
+        small = png(300000, 300000)
+        budget = ImageBudget()
+        image = budget.decode("image/png", small)
+        self.assertEqual(image.info, {})
+        huge = png(600000, 600000)
+        with patch.object(Image, "open") as opening:
+            for limits, raw in [(ImageBudget(), huge), (budget, small)]:
+                with self.assertRaisesRegex(InvalidInput, "metadata budget"):
+                    limits.decode("image/png", raw)
+            opening.assert_not_called()
+
+    def test_malformed_png_tail_is_invalid_input(self):
+        output = io.BytesIO()
+        Image.new("RGB", (2, 3)).save(output, format="PNG")
+        raw = output.getvalue()
+        bad = io.BytesIO()
+        PngImagePlugin.putchunk(bad, b"pHYs", b"bad")
+        for damaged in (raw[:-2], raw[:-12] + bad.getvalue() + raw[-12:]):
+            with self.assertRaises(InvalidInput):
+                ImageBudget().decode("image/png", damaged)
+
+    def test_alpha_and_orientation_preserve_visible_pixels_under_budget(self):
+        glyph = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
+        glyph.putpixel((0, 0), (0, 0, 0, 255))
+        exif = Image.Exif()
+        exif[274] = 6
+        output = io.BytesIO()
+        glyph.save(output, format="PNG", exif=exif)
+        budget = ImageBudget(6)
+        oriented = budget.decode("image/png", output.getvalue())
+        self.assertEqual(oriented.size, (2, 3))
+        self.assertEqual(oriented.getpixel((1, 0)), (0, 0, 0))
+        self.assertEqual(oriented.getpixel((0, 0)), (255, 255, 255))
+        self.assertFalse(oriented.info)
+        with self.assertRaisesRegex(InvalidInput, "pixels"):
+            budget.decode("image/png", output.getvalue())
+
+    def test_template_faults_are_not_invalid_input(self):
+        self.proc.apply_chat_template.return_value = "missing media marker"
+        with self.assertRaisesRegex(ValueError, "disagree") as error:
+            self.model.generate([("audio", 16000, 1, bytes(64000))], False)
+        self.assertNotIsInstance(error.exception, InvalidInput)
+        self.model.generator.generate.assert_not_called()
+
+    def test_unverified_generation_hook_is_rejected_before_jina_load(self):
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(tachikoma_runtime.AutoModel, "from_pretrained") as load,
+        ):
+            root = Path(temp)
+            (root / "custom_generate").mkdir()
+            (root / "custom_generate" / "generate.py").touch()
+            with self.assertRaisesRegex(ValueError, "custom_generate"):
+                tachikoma_runtime.load_ranker(root, torch.float32, "cpu")
+            load.assert_not_called()
+
+    def test_ranker_keeps_input_order_and_checks_formatted_length_before_forward(self):
+        forward = Mock()
+        forward.return_value.scores = torch.tensor([[-0.5, 0.75]])
+
+        class Ranker:
+            def __init__(self):
+                self.special_tokens = {"doc_embed_token": "<doc>"}
+                self._tokenizer = Mock()
+
+            def __call__(self, **inputs):
+                return forward(**inputs)
+
+        self.model.ranker = Ranker()
+        self.model.rank_limit = 3
+        candidates = ["graph", "table"]
+        with patch.object(
+            sys.modules[__name__],
+            "format_docs_prompts_func",
+            create=True,
+            return_value="formatted",
+        ) as fmt:
+            self.model.ranker._tokenizer.return_value = BatchFeature(
+                {"input_ids": torch.tensor([[1, 2, 3]])}
+            )
+            self.assertEqual(self.model.rerank("table", candidates), [-0.5, 0.75])
+            fmt.assert_called_once_with(
+                "table", candidates, special_tokens=self.model.ranker.special_tokens
+            )
+            self.model.ranker._tokenizer.assert_called_once_with(
+                "formatted", return_tensors="pt"
+            )
+            self.model.ranker._tokenizer.return_value = BatchFeature(
+                {"input_ids": torch.tensor([[1, 2, 3, 4]])}
+            )
+            with self.assertRaisesRegex(InvalidInput, "Rerank context"):
+                self.model.rerank("table", candidates)
+        forward.assert_called_once()
 
     def test_missing_tensor_rejected_before_materializing_weights(self):
         with TemporaryDirectory() as temp:
@@ -138,11 +247,11 @@ class BoundaryTests(unittest.TestCase):
                 omni.weight_bytes(directory, torch.float32, BertModel)
 
     def test_preflight_stops_large_image_and_insufficient_residency(self):
-        with patch.object(omni.Image, "open") as opening:
+        with patch.object(Image, "open") as opening:
             image = opening.return_value.__enter__.return_value
             image.width = image.height = 5000
             with self.assertRaisesRegex(ValueError, "pixels"):
-                omni.prepare([("image", "image/png", b"raw")], self.proc, 280)
+                omni.prepare([("image", "image/jpeg", b"raw")], self.proc, 280)
             image.convert.assert_not_called()
         with patch.object(omni, "weight_bytes", return_value=100) as size:
             with self.assertRaisesRegex(ValueError, "budget"):

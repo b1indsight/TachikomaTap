@@ -57,8 +57,13 @@ cargo test --locked -p tachikoma-models --features pyo3 --test offline -- --igno
    [paused batch test](../../crates/tachikoma-models/src/full/python.rs)
    stops four callers after their second document finishes. With three queue
    slots and one worker, a fifth batch must return `Busy` until a caller
-   consumes its results or cancels. For processor arguments
-   and generation limits run
+   consumes its results or cancels. The public API test queues a document
+   before a query and rerank while the worker is busy. The query and rerank
+   run first for both document sources. The startup test cancels a load,
+   retries while loading and during teardown, then verifies recovery.
+5. For processor arguments, generation limits, PNG metadata limits, EXIF
+   rotation, alpha compositing, Jina hook rejection, score order and a
+   token limit checked before the forward pass, run
    `PYTHONPATH=crates/tachikoma-models/src "$PYO3_PYTHON" -m unittest discover -s crates/tachikoma-models/tests`.
 
 ## Handle failures
@@ -66,16 +71,21 @@ cargo test --locked -p tachikoma-models --features pyo3 --test offline -- --igno
 - Leave room for all outstanding requests, including replies waiting for a
   receiver. Startup fails on missing or mismatched tensors, incompatible
   packages or insufficient budget. A full queue or exhausted reservations
-  return `Busy` immediately. Retry outside the model layer.
+  return `Busy` immediately. The text and full loaders also return `Busy`
+  while a previous model set loads, runs or shuts down. Share the runtime
+  and back off before retrying cancelled startup.
 - Keep requests within 32 KiB of text, 16 MiB of media and 64 parts. Byte
   budgets count allocated buffer capacity. Logical counts use actual lengths.
   Outer vectors and nested collection allocations share a separate 512 KiB
-  limit. Each model call permits 16 million image pixels in total. Supply at most eight normalized PCM clips of 10 ms
+  limit. Each call permits 16 million image pixels and 1 MiB of PNG metadata,
+  counting ancillary chunks and decompressed bytes across all images.
+  Supply at most eight normalized PCM clips of 10 ms
   to 30 s each (60 s aggregate, 16–48 kHz, mono or stereo). Supply at most
   256 RGB frames per clip and 32 sampled frames per request. Split longer
   inputs before submission. Expanded prompts must also fit the context window.
 - Correct malformed image bytes, MIME mismatches and reserved chat tokens
-  before resubmission. These return `ModelError::Invalid`.
+  before resubmission. These return `ModelError::Invalid`. Inspect the
+  configured chat template and backend on `ModelError::Inference`.
 - Reject malformed output before committing any data. For document batches
   only a complete ordered result is returned. Keep the original job payload
   available for a bounded retry.

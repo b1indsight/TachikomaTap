@@ -3,7 +3,7 @@
 mod input;
 mod python;
 
-use crate::scheduler::Scheduler;
+use crate::scheduler::{Priority, Scheduler};
 use async_trait::async_trait;
 use input::{Budget, REQUEST_BYTES, framed};
 use python::Runtime;
@@ -67,7 +67,7 @@ impl FullModels {
     pub async fn load(config: FullConfig) -> Result<Self, ModelError> {
         let resident = config.resident_budget()?;
         let model_id = config.model_id.clone();
-        let scheduler = Scheduler::start(config.queue_capacity, move || {
+        let scheduler = Scheduler::start(config.queue_capacity, &crate::MODEL_SLOT, move || {
             Runtime::load(config, resident)
         })
         .await?;
@@ -148,7 +148,7 @@ impl ModelRuntime for FullModels {
     async fn embed_documents(
         &self,
         inputs: Vec<ModalityInput>,
-        priority: Priority,
+        source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
         if inputs.is_empty() || inputs.len() > 32 {
             return Err(ModelError::Invalid("expected 1–32 documents".into()));
@@ -159,7 +159,10 @@ impl ModelRuntime for FullModels {
             budget.document(input)?;
         }
         // Re-enter the queue between documents so queries can overtake bulk ingestion.
-        let mut admission = self.scheduler.admit(priority)?;
+        let mut admission = self.scheduler.admit(match source {
+            DocumentSource::DirectSave => Priority::Save,
+            DocumentSource::Consolidation => Priority::Background,
+        })?;
         let mut vectors = Vec::with_capacity(inputs.len());
         for input in inputs {
             vectors.push(
@@ -212,7 +215,7 @@ impl ModelRuntime for FullModels {
         &self,
         media: ModalityPart,
         context_hint: Option<String>,
-        priority: Priority,
+        purpose: CaptionPurpose,
     ) -> Result<MediaDescription, ModelError> {
         let mut budget = Budget::default();
         budget.media(&media)?;
@@ -221,6 +224,10 @@ impl ModelRuntime for FullModels {
             budget.text(&hint)?;
             parts.push(ModalityPart::Text(hint));
         }
+        let priority = match purpose {
+            CaptionPurpose::Query => Priority::Interactive,
+            CaptionPurpose::DirectSave => Priority::Save,
+        };
         self.scheduler
             .run(priority, move |runtime| {
                 parse_caption(&runtime.caption(parts)?)

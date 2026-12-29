@@ -18,6 +18,14 @@ if not hasattr(tqdm, "_lock"):
 
 def verify_ranker(rerank):
     """Both paths use the pinned Jina package with its bundled projector."""
+    # This ranking class inherits generation support. The reviewed manifest
+    # contains no custom generation code. Reject even a dangling symlink.
+    try:
+        (rerank / "custom_generate").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Unverified Jina custom_generate directory")
     for name, expected in (
         (
             "modeling.py",

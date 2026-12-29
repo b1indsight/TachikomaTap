@@ -12,7 +12,7 @@ pub enum ModelError {
     Invalid(String),
     #[error("model initialization failed: {0}")]
     Load(String),
-    #[error("inference queue full")]
+    #[error("inference resources busy")]
     Busy,
     #[error("inference worker unavailable")]
     Worker,
@@ -22,12 +22,18 @@ pub enum ModelError {
     Output(String),
 }
 
-/// Dispatch priority at the next free compute slot. Equal priorities preserve arrival order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Priority {
-    Interactive,
-    Save,
-    Background,
+/// Which workflow owns a batch of documents.
+#[derive(Clone, Copy, Debug)]
+pub enum DocumentSource {
+    DirectSave,
+    Consolidation,
+}
+
+/// Captions may serve a live search or a direct save.
+#[derive(Clone, Copy, Debug)]
+pub enum CaptionPurpose {
+    Query,
+    DirectSave,
 }
 
 #[derive(Clone, Debug)]
@@ -93,7 +99,7 @@ pub trait ModelRuntime: Send + Sync {
     async fn embed_documents(
         &self,
         inputs: Vec<ModalityInput>,
-        priority: Priority,
+        source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError>;
     /// Return scores in candidate order. Supply text or resolved captions only.
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError>;
@@ -101,11 +107,11 @@ pub trait ModelRuntime: Send + Sync {
         &self,
         batch: SummarizationBatch,
     ) -> Result<DistilledMemory, ModelError>;
-    /// Use interactive priority for query captioning and save priority during ingestion.
+    /// Specify the caller workflow. The runtime owns dispatch order.
     async fn describe_media(
         &self,
         media: ModalityPart,
         context_hint: Option<String>,
-        priority: Priority,
+        purpose: CaptionPurpose,
     ) -> Result<MediaDescription, ModelError>;
 }

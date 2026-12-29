@@ -49,9 +49,9 @@ the namespace and session ID. The runtime has no store, blackboard or job handle
 | Operation | Input and scheduling | Successful result |
 | --- | --- | --- |
 | `embed_query` | One `ModalityInput`, interactive | One normalized vector |
-| `embed_documents` | 1–32 inputs, save or background | Vectors in input order |
+| `embed_documents` | 1–32 inputs, `DocumentSource::DirectSave` for saves or `DocumentSource::Consolidation` for background work | Vectors in input order |
 | `rerank` | Query string and 1–125 candidate strings, interactive | Finite scores in input order |
-| `describe_media` | One media part and optional hint, interactive for query captioning or save for ingestion | Markdown caption and extracted tags |
+| `describe_media` | One media part and optional hint, `CaptionPurpose::Query` for interactive work or `CaptionPurpose::DirectSave` for ingestion | Markdown caption and extracted tags |
 | `summarize_blackboard` | 1–32 entries, background | Title, Markdown, tags and exact input UUIDs |
 
 Keep candidate IDs alongside the strings, apply top-k after scoring, and skip
@@ -66,7 +66,10 @@ Enable `pyo3` and call [`FullModels::load`](../../crates/tachikoma-models/src/fu
 once with trusted local Transformers directories. The [offline walkthrough](../feature-walkthroughs/local-omni-inference.md)
 covers dependencies, configuration and the runnable smoke test. The daemon
 and Shakespeare evaluation still use their existing paths. `LocalModels::load`
-keeps its synchronous `TextModels` interface and text cache identity.
+keeps its synchronous `TextModels` interface and text cache identity. Both
+loaders share one process-wide reservation. A concurrent load returns `Busy`
+until initialization fails or the previous worker finishes releasing its
+models, even if the startup caller cancels. Share the loaded handle.
 
 ### A. Full-modality EmbeddingGemma 2
 
@@ -85,7 +88,8 @@ or WebP bytes, interleaved float PCM, or RGB8 frames with dimensions and source
 fps. Rust selects up to one frame per second. Only selected frames, their
 source indices, the source frame count and timing cross into Python. The
 embedding processor expands timestamps in the prompt and uses up to 140
-tokens per frame. The worker converts images to RGB and resamples audio to
+tokens per frame. The worker applies EXIF orientation, composites transparent
+pixels onto white and retains only RGB pixels. It resamples audio to
 mono 16 kHz. It pads 10 ms clips to 161 samples so the first analysis window
 is valid. Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 
@@ -93,7 +97,8 @@ is valid. Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 
 The verified `jina-reranker-v3.5` package (CC-BY-NC-4.0) bundles its
 Qwen3 backbone and projector in the same safetensors file. Both runtime
-paths pin the local modeling code and config hashes. The full path uses
+paths pin the local modeling code and config hashes and reject a local
+`custom_generate` entry before loading any Jina implementation. The full path uses
 that revision's prompt and marker positions, checks the formatted token
 count and obtains cosine scores from one listwise forward pass. Split
 oversized batches at the caller or narrow the candidate set.
@@ -115,6 +120,7 @@ A [dedicated thread](../../crates/tachikoma-models/src/scheduler.rs) owns
 initialization, decoding, preprocessing and inference. One slot serializes
 all three models. The bounded queue dispatches interactive work first,
 then saves, then background consolidation. Ties preserve submission order.
+Only the runtime assigns priority, using the operation and its caller workflow.
 Documents re-enter the dispatch queue individually so a query can run
 between documents. Continuous queries can delay background work.
 
@@ -134,11 +140,16 @@ the host and inputs. Size the workspace accordingly.
 
 Rust checks item counts separately from allocated buffer sizes. MIME, duration
 and frame limits apply before admission. The worker checks WebP canvas headers
-against the remaining pixel budget before opening the decoder. It checks
-sample values, visual token budgets and exact prompt lengths before the
+against the remaining pixel budget before opening the decoder. PNG chunks
+including those after pixel data must pass length and CRC checks. Each call
+allows 1 MiB total for PNG ancillary chunks and their inflated metadata.
+The worker caps decompression and discards text and profiles before Pillow
+opens the image. It checks sample values, visual token budgets and exact
+prompt lengths before the
 corresponding expensive operations. `ModelError` distinguishes
 invalid input, overload (`Busy`), startup, worker, inference and output failures.
-Callers own backoff and retry decisions.
+Only explicit validation and decoder errors become `Invalid`. Unexpected
+Python exceptions during inference stay `Inference`. Callers own backoff and retry decisions.
 
 ---
 

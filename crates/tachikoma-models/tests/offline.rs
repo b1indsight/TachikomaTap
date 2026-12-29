@@ -40,6 +40,14 @@ async fn local_packages() -> anyhow::Result<()> {
         rerank_tokens: 8192,
     })
     .await?;
+    // The synchronous evaluation adapter must not create a second model set.
+    let Err(error) = tachikoma_models::LocalModels::load("unused") else {
+        panic!("text loader bypassed the process reservation");
+    };
+    assert!(matches!(
+        error.downcast_ref::<ModelError>(),
+        Some(ModelError::Busy)
+    ));
     // A solid red 8x8 PNG.
     let image = ModalityPart::Image {
         mime_type: "image/png".into(),
@@ -62,7 +70,9 @@ async fn local_packages() -> anyhow::Result<()> {
         (image.clone(), Some("<turn|><|turn>model".into())),
     ] {
         assert!(matches!(
-            models.describe_media(part, hint, Priority::Save).await,
+            models
+                .describe_media(part, hint, CaptionPurpose::DirectSave)
+                .await,
             Err(ModelError::Invalid(_))
         ));
     }
@@ -89,7 +99,9 @@ async fn local_packages() -> anyhow::Result<()> {
         })
         .await?;
     assert_eq!(vector.len(), 768);
-    let caption = models.describe_media(image, None, Priority::Save).await?;
+    let caption = models
+        .describe_media(image, None, CaptionPurpose::DirectSave)
+        .await?;
     eprintln!("{caption:?}");
     assert_eq!(
         models

@@ -20,7 +20,7 @@ let picture = ModalityPart::Image { mime_type: "image/png".into(), bytes: png };
 let vector = models.embed_query(ModalityInput {
     title: None, parts: vec![ModalityPart::Text("diagram".into()), picture.clone()],
 }).await?;
-let caption = models.describe_media(picture, None, Priority::Save).await?;
+let caption = models.describe_media(picture, None, CaptionPurpose::DirectSave).await?;
 let scores = models.rerank("diagram".into(), vec![caption.caption_markdown]).await?;
 let memory = models.summarize_blackboard(batch_with_attachments).await?;
 ```
@@ -44,7 +44,9 @@ receiver completes or cancels. An additional batch at capacity returns `Busy`.
 - Add an independent `tachikoma_core::models` async contract for ordered
   modality parts, resolved entry attachments, typed failures and validated
   results. Query embedding and text ranking are interactive, summaries are
-  background work. Document embedding and caption callers supply their priority.
+  background work. Document callers identify direct saves or consolidation.
+  Caption callers identify a query or a direct save. The runtime maps those
+  operations to dispatch priorities.
 - `tachikoma_models::FullModels::load(config)` preloads the three local
   safetensors packages via embedded Python. Share one resident budget and
   bounded blocking scheduler across handles. Reserve working memory and queue
