@@ -112,6 +112,25 @@ parent deduplication, Unicode overlap removal, escaping and preservation of
 the previous parent after a failed save. It also checks namespace isolation,
 metadata filters, idempotent saves and removal of stale vectors.
 
+### Dual-tier query with fixture models
+
+Run `cargo test --example shakespeare passage_tests` with PostgreSQL tools
+on PATH. The [fixture tests](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+exercise the [Scenario C text request](../feature-record/dual-tier-hybrid-search-inference-errors.md#acceptance-demo)
+without downloading models.
+
+1. The reader and editor share a note. Search both tiers with a Hamlet
+   filter. At two slots the note precedes the reranked dream speech.
+   At one slot the speech wins. Check the stable parent ID, the full scene
+   at the tail and the absence of Macbeth from the trace.
+2. Switch sessions to exclude the note or namespaces to exclude all hits.
+   Omitting the required session fails routing.
+3. Inject an encoder failure or malformed vector. Observe BM25 evidence and
+   explicit degradation in hybrid mode and `INFERENCE_ERROR` in vector mode.
+   Failure of both model stages preserves the lexical hit and both reasons.
+4. Replace the scene between lexical and vector search. The reader gets a
+   storage error and can retry without consuming mixed-revision evidence.
+
 ## Shared Starting Conditions
 
 - One `tachikoma-tap` Rust daemon is running with Streamable HTTP MCP enabled (`http://127.0.0.1:8787/mcp`).

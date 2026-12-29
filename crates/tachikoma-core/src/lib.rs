@@ -118,6 +118,9 @@ pub struct Block {
     /// Pin parent reads to the save that produced this hit. Live notes have no parent.
     #[serde(skip)]
     pub parent_revision: Option<Uuid>,
+    /// Stable across saves. Each durable document currently has one parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading_path: Option<String>,
     pub passage_id: String,

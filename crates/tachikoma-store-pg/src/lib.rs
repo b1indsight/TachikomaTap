@@ -53,6 +53,7 @@ fn block(row: Row) -> Block {
     let position = row.get::<_, i32>("position") as usize;
     Block {
         parent_revision: Some(row.get("revision")),
+        parent_id: Some(row.get("document_id")),
         heading_path: Some(row.get("heading_path")),
         tier: Tier::LongTerm,
         doc_id: row.get("document_id"),

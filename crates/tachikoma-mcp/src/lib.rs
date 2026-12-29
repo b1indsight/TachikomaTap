@@ -33,6 +33,10 @@ fn memory_error(error: MemoryError) -> CallToolResult {
         MemoryError::InvalidRoute(reason) => {
             json!({"code": "INVALID_QUERY_ROUTING", "message": reason})
         }
+        MemoryError::Inference(error) => {
+            eprintln!("Query embedding failed: {error:#}");
+            json!({"code": "INFERENCE_ERROR", "stage": "embedding"})
+        }
         MemoryError::Saturated => json!({"code": "JOB_QUEUE_SATURATED"}),
         MemoryError::Store(error) => {
             eprintln!("Storage error: {error:#}");
@@ -115,7 +119,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Use lexical_bm25 or metadata_exact. With local models, long_term supports vector, hybrid and reranking."
+        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. Live notes require session_id. Metadata filters apply to documents."
     )]
     async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
         if request.namespace.trim().is_empty() || request.top_k == 0 {
@@ -124,7 +128,9 @@ impl Tools {
         match self.memory.query(request).await {
             Ok(result) => CallToolResult::structured(json!({
                 "formatted_context": result.formatted_context, "blocks": result.blocks, "trace": result.trace,
-                "media_attachments": [], "degraded": result.degraded, "degradation_reason": result.degraded.then_some("reranker_unavailable")
+                "media_attachments": [], "degraded": !result.degradation_reasons.is_empty(),
+                "degradation_reason": result.degradation_reasons.first(),
+                "degradation_reasons": result.degradation_reasons
             })),
             Err(error) => memory_error(error),
         }
