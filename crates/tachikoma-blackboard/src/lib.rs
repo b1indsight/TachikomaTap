@@ -164,17 +164,22 @@ impl State {
         Ok(current.map(|(&position, _)| position))
     }
 
+    /// Check admission without reserving history while media is published.
+    fn new_session_cost(&self, scope: &Scope) -> Result<usize, BlackboardError> {
+        let cost = scope.0.len() + scope.1.len() + size_of::<(Scope, Session)>();
+        if self.history_bytes + cost > HISTORY_BYTES {
+            return Err(BlackboardError::SessionCapacity);
+        }
+        Ok(cost)
+    }
+
     /// Allocate a session only for a successful first put, then advance its cursor.
     fn advance(&mut self, scope: &Scope) -> Result<Session, BlackboardError> {
         if let Some(session) = self.sessions.get_mut(scope) {
             session.cursor += 1;
             return Ok(*session);
         }
-        let cost = scope.0.len() + scope.1.len() + size_of::<(Scope, Session)>();
-        if self.history_bytes + cost > HISTORY_BYTES {
-            return Err(BlackboardError::SessionCapacity);
-        }
-        self.history_bytes += cost;
+        self.history_bytes += self.new_session_cost(scope)?;
         let session = Session {
             id: self.sessions.len(),
             cursor: 1,
@@ -247,13 +252,16 @@ impl Blackboard {
             request.session_id.as_str().into(),
         );
         let mut state = self.state.lock().unwrap();
-        state.live_session(&scope);
+        let session = state.live_session(&scope);
         state.check_version(
             &scope,
             &request.topic,
             &request.key,
             Some(request.expected_version),
         )?;
+        if session.is_none() {
+            state.new_session_cost(&scope)?;
+        }
         Ok(())
     }
 

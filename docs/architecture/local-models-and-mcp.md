@@ -231,11 +231,11 @@ axis and 8,388,608 pixels per image or frame.
 
 | MIME | Accepted profile |
 | --- | --- |
-| `image/jpeg` | JPEG still with complete end marker |
-| `image/png` | Static PNG |
+| `image/jpeg` | One JPEG still ending at EOI |
+| `image/png` | One static PNG ending at IEND |
 | `image/webp` | Simple single VP8 or VP8L WebP, without extended canvas |
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
-| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames |
+| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames |
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its

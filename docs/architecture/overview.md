@@ -109,7 +109,7 @@ TachikomaTap runs as **one long-lived Rust server process** (`tachikoma-tap`) ex
 
 ## Module Map
 
-The Rust workspace is partitioned into six crates. Dependencies flow strictly downward toward `tachikoma-core`; lower crates never depend on higher orchestration or transport layers.
+The seven workspace crates share contracts in `tachikoma-core`. Lower layers have no dependency on orchestration or transport.
 
 | Module (crate) | Responsibility | Direct dependencies | Boundary inputs / outputs |
 | --- | --- | --- | --- |

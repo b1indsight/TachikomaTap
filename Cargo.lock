@@ -1650,6 +1650,7 @@ dependencies = [
  "async-trait",
  "base64",
  "image",
+ "png",
  "rustix",
  "sha2",
  "tachikoma-core",

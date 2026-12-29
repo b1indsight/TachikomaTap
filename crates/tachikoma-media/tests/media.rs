@@ -323,3 +323,87 @@ async fn import_reader_runs_off_reactor() {
     let stream = LocalStream(std::thread::current().id(), Cursor::new(video(2)));
     store.import("team", VIDEO, stream).await.unwrap();
 }
+
+#[tokio::test]
+async fn single_image_boundaries_ignore_marker_bytes_in_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut failures = Vec::new();
+    for (mime, format) in [
+        ("image/jpeg", ImageFormat::Jpeg),
+        ("image/png", ImageFormat::Png),
+    ] {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut buf, format)
+            .unwrap();
+        let mut data = buf.into_inner();
+        // JPEG comments and private ancillary PNG chunks may contain arbitrary
+        // binary metadata, including bytes identical to an end marker.
+        if format == ImageFormat::Jpeg {
+            data.splice(2..2, b"\xff\xfe\0\x06\xff\xd9\xff\xd8".iter().copied());
+        } else {
+            let end = data.len() - 12;
+            data.splice(
+                end..end,
+                b"\0\0\0\x0cteSt\0\0\0\0IEND\xaeB\x60\x82\xb7\x53\x1f\x49"
+                    .iter()
+                    .copied(),
+            );
+        }
+        store
+            .validate("n", vec![inline(mime, &data)])
+            .await
+            .unwrap();
+        if !matches!(
+            store
+                .validate("n", vec![inline(mime, &data.repeat(2))])
+                .await,
+            Err(Unsupported)
+        ) {
+            failures.push(mime);
+        }
+        if format == ImageFormat::Png {
+            // Corrupt the ancillary CRC just before IEND, beyond the frame.
+            let last_crc_byte = data.len() - 13;
+            data[last_crc_byte] ^= 1;
+            assert!(matches!(
+                store.validate("n", vec![inline(mime, &data)]).await,
+                Err(Unsupported)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "accepted concatenated {failures:?}");
+}
+
+#[tokio::test]
+async fn video_aspect_ratio_is_optional_and_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let clip = |aspect: &str| {
+        inline(
+            VIDEO,
+            format!("YUV4MPEG2 W2 H2 F25:1 Ip {aspect} C420jpeg\nFRAME\nabcdef").as_bytes(),
+        )
+    };
+    for valid in ["", "A0:0", "A16:9"] {
+        store.validate("n", vec![clip(valid)]).await.unwrap();
+    }
+    for invalid in [
+        "Awrong",
+        "A1:1 A2:1",
+        "A0:1",
+        "A1:0",
+        "A1:1:1",
+        "A+1:2",
+        "A4294967296:1",
+    ] {
+        assert!(
+            matches!(
+                store.validate("n", vec![clip(invalid)]).await,
+                Err(Unsupported)
+            ),
+            "{invalid}"
+        );
+    }
+}

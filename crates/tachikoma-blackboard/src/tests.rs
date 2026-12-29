@@ -288,17 +288,29 @@ fn exhausted_cursor_history_only_rejects_new_sessions() {
     first.session_id.reserve(4096);
     let cost = first.namespace.len() + first.session_id.len() + size_of::<(Scope, Session)>();
     board.state.lock().unwrap().history_bytes = HISTORY_BYTES - cost;
-    board.put(first).unwrap();
-    assert_eq!(board.state.lock().unwrap().history_bytes, HISTORY_BYTES);
     let other = Put {
         namespace: "x".into(),
         ..put("a")
     };
+    // Either contender fits alone. Preflight cannot reserve the last slot.
+    board.preflight(&other).unwrap();
+    board.preflight(&first).unwrap();
+    assert_eq!(
+        board.state.lock().unwrap().history_bytes,
+        HISTORY_BYTES - cost
+    );
+    assert_eq!(board.put(first).unwrap().session_cursor, 1);
+    assert_eq!(board.state.lock().unwrap().history_bytes, HISTORY_BYTES);
+    assert_eq!(
+        board.preflight(&other),
+        Err(BlackboardError::SessionCapacity)
+    );
     assert_eq!(
         board.put(other).unwrap_err(),
         BlackboardError::SessionCapacity
     );
     assert_eq!(board.sync(sync("x", "s")).next_cursor, 0);
+    board.preflight(&put("b")).unwrap();
     assert_eq!(board.put(put("b")).unwrap().session_cursor, 2);
 }
 

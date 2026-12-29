@@ -1,9 +1,6 @@
 //! Narrow container profiles keep validation independent of model decoders.
 
-use image::{
-    ImageDecoder,
-    codecs::{png::PngDecoder, webp::WebPDecoder},
-};
+use image::{ImageDecoder, codecs::webp::WebPDecoder};
 use std::io::Cursor;
 use tachikoma_core::media::MediaError::{self, Unsupported};
 use zune_jpeg::{
@@ -35,27 +32,35 @@ fn pixels(width: usize, height: usize) -> Result<usize> {
     Ok(width * height)
 }
 
-fn decode(decoder: impl ImageDecoder) -> Result<()> {
-    let (width, height) = decoder.dimensions();
-    pixels(width as usize, height as usize)?;
-    let mut buffer = vec![0; decoder.total_bytes() as usize];
-    decoder.read_image(&mut buffer).map_err(|_| Unsupported)
+/// Consume ancillary chunks after IDAT as well as the frame. Only the
+/// decoder can distinguish a real IEND from the same bytes in metadata.
+fn png(data: &[u8]) -> Result<()> {
+    let mut source = Cursor::new(data);
+    let mut options = png::DecodeOptions::default();
+    options.set_ignore_adler32(false);
+    options.set_skip_ancillary_crc_failures(false);
+    let mut decoder = png::Decoder::new_with_options(&mut source, options);
+    decoder.set_limits(png::Limits { bytes: 64 << 20 });
+    let mut reader = decoder.read_info().map_err(|_| Unsupported)?;
+    let info = reader.info();
+    if info.animation_control.is_some() {
+        return Err(Unsupported);
+    }
+    pixels(info.width as usize, info.height as usize)?;
+    let mut buffer = vec![0; reader.output_buffer_size().ok_or(Unsupported)?];
+    reader.next_frame(&mut buffer).map_err(|_| Unsupported)?;
+    reader.finish().map_err(|_| Unsupported)?;
+    if source.position() != data.len() as u64 {
+        return Err(Unsupported);
+    }
+    Ok(())
 }
 
 /// Check geometry before decoding a still image. Raw audio and video allow
 /// exact duration/frame accounting without codecs or trusting container hints.
 pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
     match mime {
-        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => {
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(64 << 20);
-            let png =
-                PngDecoder::with_limits(Cursor::new(data), limits).map_err(|_| Unsupported)?;
-            if png.is_apng().map_err(|_| Unsupported)? {
-                return Err(Unsupported);
-            }
-            decode(png)
-        }
+        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data),
         "image/jpeg" if data.ends_with(&[0xff, 0xd9]) => {
             let options = DecoderOptions::default()
                 .set_strict_mode(true)
@@ -66,6 +71,9 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             let (w, h) = jpeg.dimensions().ok_or(Unsupported)?;
             pixels(w, h)?;
             jpeg.decode().map_err(|_| Unsupported)?;
+            if jpeg.inner_reader().position().map_err(|_| Unsupported)? != data.len() as u64 {
+                return Err(Unsupported);
+            }
             Ok(())
         }
         "image/webp" => {
@@ -78,7 +86,11 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             {
                 return Err(Unsupported);
             }
-            decode(WebPDecoder::new(Cursor::new(data)).map_err(|_| Unsupported)?)
+            let decoder = WebPDecoder::new(Cursor::new(data)).map_err(|_| Unsupported)?;
+            let (width, height) = decoder.dimensions();
+            pixels(width as usize, height as usize)?;
+            let mut buffer = vec![0; decoder.total_bytes() as usize];
+            decoder.read_image(&mut buffer).map_err(|_| Unsupported)
         }
         "audio/wav" => wav(riff(data, b"WAVE")?),
         "video/x-yuv4mpeg" => video(data),
@@ -142,6 +154,17 @@ fn wav(mut data: &[u8]) -> Result<()> {
     Err(Unsupported)
 }
 
+fn ratio(field: &str) -> Result<(u32, u32)> {
+    let (num, den) = field.split_once(':').ok_or(Unsupported)?;
+    let decimal = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Unsupported);
+        }
+        s.parse().map_err(|_| Unsupported)
+    };
+    Ok((decimal(num)?, decimal(den)?))
+}
+
 /// Progressive 8-bit 4:2:0 frames. Require the actual frame boundaries,
 /// including the last byte, instead of inferring a count from frame rate.
 fn video(data: &[u8]) -> Result<()> {
@@ -168,21 +191,28 @@ fn video(data: &[u8]) -> Result<()> {
     if !(w | h).is_multiple_of(2) {
         return Err(Unsupported);
     }
-    let (num, den) = fields
+    let rate = fields
         .next()
         .and_then(|s| s.strip_prefix('F'))
-        .and_then(|s| s.split_once(':'))
         .ok_or(Unsupported)?;
-    let num = num.parse::<u32>().map_err(|_| Unsupported)?;
-    let den = den.parse::<u32>().map_err(|_| Unsupported)?;
+    let (num, den) = ratio(rate)?;
     if den == 0 || num < den || num.div_ceil(den) > 120 || fields.next() != Some("Ip") {
         return Err(Unsupported);
     }
     let mut color = false;
+    let mut aspect = false;
     for field in fields {
         match field {
             "C420jpeg" | "C420" | "C420mpeg2" if !color => color = true,
-            s if s.starts_with('A') || s.starts_with('X') => (),
+            s if s.starts_with('A') && !aspect => {
+                let (w, h) = ratio(&s[1..])?;
+                // A0:0 is the YUV4MPEG2 convention for unknown pixel aspect.
+                if (w == 0) != (h == 0) {
+                    return Err(Unsupported);
+                }
+                aspect = true;
+            }
+            s if s.starts_with('X') => (),
             _ => return Err(Unsupported),
         }
     }
