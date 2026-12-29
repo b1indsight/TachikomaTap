@@ -58,7 +58,8 @@ impl Client {
         let status = self
             .save_document(json!({
                 "namespace": "shakespeare", "source_id": passage.source, "agent_id": "reader",
-                "title": passage.play, "content": passage.text,
+                "title": format!("{} | Act {} Scene {}", passage.play, passage.act, passage.scene),
+                "content": passage.text,
                 "metadata": {"play": passage.play, "act": passage.act, "scene": passage.scene}
             }))
             .await?;

@@ -19,11 +19,18 @@ impl Embedder for Fixture {
         "test"
     }
 
-    fn documents(&self, _: &str, texts: Vec<&str>) -> Result<Vec<Vec<f32>>> {
-        ensure!(!texts.contains(&"failure"), "injected embedding failure");
-        Ok(texts
+    fn documents(&self, passages: Vec<(&str, &str)>) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            !passages.iter().any(|(_, text)| *text == "failure"),
+            "injected embedding failure"
+        );
+        Ok(passages
             .iter()
-            .map(|s| direction(usize::from(!s.contains("sleep"))))
+            .map(|(heading, s)| {
+                direction(usize::from(
+                    !s.contains("sleep") && !heading.contains("Ophelia"),
+                ))
+            })
             .collect())
     }
 
@@ -71,6 +78,13 @@ async fn scenario() -> Result<()> {
     query["rerank"] = json!(true);
     let result = client.call("memory_query", query.clone()).await?;
     ensure!(result["blocks"][0]["passage_id"] == "scene:2" && result["degraded"] == false);
+    let context = result["formatted_context"].as_str().unwrap();
+    ensure!(context.contains("To sleep\nperchance to dream</memory_block>"));
+    ensure!(context.contains(r#"passage_id="scene:2" score="1""#));
+    query["top_k"] = json!(2);
+    let both = client.call("memory_query", query.clone()).await?;
+    ensure!(both["blocks"].as_array().unwrap().len() == 2);
+    ensure!(both["formatted_context"] == context);
     query["query"] = json!("unavailable");
     let fallback = client.call("memory_query", query.clone()).await?;
     ensure!(
@@ -111,9 +125,41 @@ async fn scenario() -> Result<()> {
             && result["blocks"][0]["content"] == "slings"
             && result["blocks"][0]["score"] == 0.0
     );
+    ensure!(
+        !result["formatted_context"]
+            .as_str()
+            .unwrap()
+            .contains("dream")
+    );
+    check_heading_and_overlap(&client).await?;
     client.close().await?;
     daemon.stop().await?;
     db.stop()
+}
+
+async fn check_heading_and_overlap(client: &Client) -> Result<()> {
+    // A repeated multibyte prefix must be removed by character count only in context.
+    let mut save = scene("Rose & 月", "月light <falls>");
+    save["title"] = json!("Hamlet | Act I & II");
+    save["spans"][1]["heading_path"] = json!("Hamlet | Act I & II | Ophelia");
+    save["spans"][1]["overlap_prefix_len"] = json!(1);
+    client.save_document(save.clone()).await?;
+
+    save["spans"][1]["overlap_prefix_len"] = json!(2);
+    let error = client.save_document(save).await.unwrap_err();
+    ensure!(error.to_string().contains("Overlap must match"));
+    for mode in ["lexical_bm25", "vector"] {
+        let mut query = lexical("Ophelia", 1);
+        query["mode"] = json!(mode);
+        let response = client.call("memory_query", query).await?;
+        let hit = &response["blocks"][0];
+        ensure!(hit["passage_id"] == "scene:2" && hit["content"] == "月light <falls>");
+        ensure!(hit["heading_path"] == "Hamlet | Act I & II | Ophelia");
+        let context = response["formatted_context"].as_str().unwrap();
+        ensure!(context.contains(r#"heading="Hamlet | Act I &amp; II""#));
+        ensure!(context.contains("Rose &amp; 月light &lt;falls&gt;</memory_block>"));
+    }
+    Ok(())
 }
 
 #[tokio::test]

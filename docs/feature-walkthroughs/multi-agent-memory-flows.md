@@ -50,7 +50,9 @@ test passages.
    `hamlet:8:19` identifies the XML file, one-based section and speech.
    Each hit includes the section title, speaker list and play-relative
    dialogue lines. The original spelling and punctuation are retained.
-2. Compare filtered vector hits before and after restarting the daemon.
+   The play, act, scene and speaker form the child heading for both
+   retrieval paths. Neighboring speeches stay out of each embedding.
+2. Compare filtered vector hits and parent context across a daemon restart.
    Then run the [160 questions](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/questions.tsv)
    without play, speaker or scene filters. Each play contributes one quotation,
    two paraphrases and one two-speech prompt. Twelve further prompts cross
@@ -58,7 +60,8 @@ test passages.
 3. Warm each server route once and issue 160 sequential Streamable HTTP
    requests per route. Each requests five hits. The evaluator checks for
    missing model scores or degradation and reverses the best-last MCP blocks
-   once. Model startup, ingestion and offline scoring are outside query timing.
+   once. Query timing includes parent lookup and context delivery.
+   Model startup, ingestion and offline scoring are outside query timing.
 4. During hybrid reranking, compare the intact prompt with a client-side
    [split and merge](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/decompose.rs).
    For example, “Who murders sleep, and who wonders what dreams may follow
@@ -71,7 +74,19 @@ test passages.
    A failed or degraded subquery invalidates the run. Time both sequential
    requests plus split and merge. Unsplit questions reuse the baseline
    response and its measured time plus the split check.
-5. Inspect `summary.json` for aggregate and per-type metrics. `rankings.tsv`
+5. Check the two levels of output in `retrieval.jsonl`. Each recorded server
+   response carries the ranked child hits and a `context` string. The
+   [scorer](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/score.py)
+   checks full section text, title, order, winning passage ID, parent ID
+   and score. A repeated scene appears once, even when several of its
+   speeches are hits. Split requests return two independent contexts.
+6. Inspect `summary.json` for aggregate and per-type metrics. For each
+   method, `context_at_5` gives the mean number of distinct parents of
+   the five final hits, the mean share of facts supported anywhere in
+   those parents and the median UTF-8 size of the received contexts.
+   Split requests count bytes from both responses, including discarded
+   hits. Only parents of retained hits earn coverage credit.
+   Keep this separate from credit for the exact selected IDs. `rankings.tsv`
    contains the five best-first IDs per method in question order. The full
    `report.json` includes per-question hits, candidate traces, extractive
    answers, citations, gold evidence, latencies and metrics at 1, 3 and 5.
@@ -92,7 +107,9 @@ python3 "$evaluation/score.py" "${SHAKESPEARE_DATA:-target/shakespeare}"
 
 The [deterministic MCP test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
 injects model failures and reverses a top-one decision to verify the order
-of candidate selection and reranking. It also checks namespace isolation,
+of candidate selection and reranking. It checks heading-only matches,
+parent deduplication, Unicode overlap removal, escaping and preservation of
+the previous parent after a failed save. It also checks namespace isolation,
 metadata filters, idempotent saves and removal of stale vectors.
 
 ## Shared Starting Conditions

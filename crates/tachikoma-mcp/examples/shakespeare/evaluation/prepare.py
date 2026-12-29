@@ -58,6 +58,8 @@ def sections(path):
         if not speeches:
             continue
         section_no += 1
+        scene = " ".join(part for part in (act, section.findtext("TITLE")) if part)
+        heading = f"{title} | {scene}" if scene else title
         spans, texts = [], []
         end = 0
         for speech in speeches:
@@ -75,11 +77,14 @@ def sections(path):
             line_no += len(lines)
             texts.append(text)
             end += len(text.encode()) + 1
+            speakers = [x.text for x in speech.findall("SPEAKER")]
+            speaker = ", ".join(filter(None, speakers)) or "unknown"
             spans.append(
                 {
                     "end": end - 1,
+                    "heading_path": f"{heading} | Speaker: {speaker}",
                     "metadata": {
-                        "speakers": [x.text for x in speech.findall("SPEAKER")],
+                        "speakers": speakers,
                         "first_line": line_no - len(lines) + 1,
                         "last_line": line_no,
                     },
@@ -89,7 +94,7 @@ def sections(path):
             "namespace": "shakespeare-eval",
             "agent_id": "reader",
             "source_id": f"{path.stem}:{section_no}",
-            "title": title,
+            "title": heading,
             "metadata": {
                 "play": title,
                 "act": act,
@@ -111,7 +116,7 @@ def prepare():
         )
         documents.extend(sections(path))
     totals = (
-        len({doc["title"] for doc in documents}),
+        len({doc["metadata"]["play"] for doc in documents}),
         sum(len(doc["spans"]) for doc in documents),
         sum(len(doc["content"].split("\n")) for doc in documents),
         sum(

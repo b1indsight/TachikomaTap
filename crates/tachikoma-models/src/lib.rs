@@ -33,11 +33,11 @@ impl Embedder for LocalModels {
         MODEL
     }
 
-    fn documents(&self, title: &str, texts: Vec<&str>) -> Result<Vec<Vec<f32>>> {
+    fn documents(&self, passages: Vec<(&str, &str)>) -> Result<Vec<Vec<f32>>> {
         Python::attach(|py| {
             Ok(self
                 .0
-                .call_method1(py, "documents", (title, texts))?
+                .call_method1(py, "documents", (passages,))?
                 .extract(py)?)
         })
     }

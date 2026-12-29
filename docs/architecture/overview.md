@@ -9,13 +9,24 @@ implements a text subset of the target design below. Two independent MCP
 clients share one loopback HTTP listener. Each daemon owns one in-memory
 blackboard and a bounded ingestion worker. Restarting it creates a fresh
 blackboard and reconnects to the same temporary PostgreSQL cluster.
+Each demo run starts with a new schema. The example has no upgrade path
+for databases created by earlier versions.
 
 The six crates share contracts in `tachikoma-core`. The example owns the
 corpus, annotations and disposable cluster. `tachikoma-mcp` wires the
 blackboard, store and optional text models into `tachikoma-rag`. Clients
 can pass ordered `spans` to `memory_save`, each with an exclusive UTF-8 byte
 end and metadata. A newline separates successive spans. With no spans the
-whole text is one passage. RAG validates coverage before embedding.
+whole text is one passage. A span inherits the title unless it supplies
+its own `heading_path`. The corpus adapter builds the path from play, act,
+scene and speaker. RAG tokenizes path and passage together for BM25 and
+submits (path, text) pairs in order for document encoding. The encoder
+keys cached batches by the complete formatted inputs. Jina scores the
+raw passages. Names of plays and speakers are specific to the adapter.
+
+RAG validates span coverage and any `overlap_prefix_len` before embedding.
+An overlap counts Unicode characters and must match the previous span's
+suffix while leaving new text. A zero overlap preserves the separating newline.
 The store reserves a stable parent ID per namespace and source, then
 replaces all child rows and marks the job successful in one transaction.
 Each child carries the source ID plus its one-based position as its passage
@@ -27,6 +38,16 @@ PostgreSQL computes [BM25](../../crates/tachikoma-store-pg/src/bm25.sql)
 over filtered rows. Live notes score by the fraction of query words matched.
 For both tiers together the demo sorts these raw scores and puts the best
 hit last. The scores are uncalibrated across tiers.
+
+After the final cutoff, RAG keeps the individual hits in `blocks`.
+It selects the highest-scoring citation per long-term document and loads
+all selected parents in one namespace-scoped read. PostgreSQL reconstructs
+each parent from its ordered children, removing declared prefix overlaps.
+The committed job ID pins this read to the revision used for ranking.
+A concurrent replacement that invalidates the selected revision causes a
+storage error and the client can repeat the query. RAG escapes and formats
+the parent title, source, winning citation, score and full text once per
+parent. Live notes stay separate. Both lists put the highest score last.
 
 With the `models` feature, the evaluation daemon hosts `tachikoma-models`
 through PyO3. It loads EmbeddingGemma 2's text path and Jina Reranker v3.5.
@@ -40,7 +61,7 @@ rank fusion (constant 60). Optional reranking scores the best 50 before
 the final cutoff. Distinct speeches from the same scene can all qualify.
 The response includes candidate ranks, fusion and reranker scores. A
 reranking failure preserves the previous ordering and marks degradation.
-The benchmark rejects degraded runs. Its optional comparison of intact and
+The benchmark rejects degraded runs. Its comparison of intact and
 split questions lives in the [example client](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/decompose.rs).
 The client sends separate hybrid requests for two search targets, then merges
 the ranked lists by passage ID. The server receives ordinary requests and

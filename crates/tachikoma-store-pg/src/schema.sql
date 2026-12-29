@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS documents (
     document_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     namespace text NOT NULL,
     source_id text NOT NULL,
+    revision uuid,
     title text,
     agent_id text,
     metadata jsonb,
@@ -15,6 +16,8 @@ CREATE TABLE IF NOT EXISTS documents (
 CREATE TABLE IF NOT EXISTS passages (
     document_id uuid NOT NULL REFERENCES documents ON DELETE CASCADE,
     position integer NOT NULL,
+    heading_path text NOT NULL,
+    overlap_prefix_len integer NOT NULL CHECK (overlap_prefix_len >= 0),
     content text NOT NULL,
     metadata jsonb NOT NULL,
     tokens text[] NOT NULL,

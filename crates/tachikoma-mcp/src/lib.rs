@@ -13,7 +13,7 @@ use serde_json::json;
 use std::sync::Arc;
 use tachikoma_blackboard::Blackboard;
 use tachikoma_core::{BlackboardStore, JobRequest, Put, Query, Save, SyncRequest, TextModels};
-use tachikoma_rag::{Memory, MemoryError, format_context};
+use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
@@ -123,7 +123,7 @@ impl Tools {
         }
         match self.memory.query(request).await {
             Ok(result) => CallToolResult::structured(json!({
-                "formatted_context": format_context(&result.blocks), "blocks": result.blocks, "trace": result.trace,
+                "formatted_context": result.formatted_context, "blocks": result.blocks, "trace": result.trace,
                 "media_attachments": [], "degraded": result.degraded, "degradation_reason": result.degraded.then_some("reranker_unavailable")
             })),
             Err(error) => memory_error(error),

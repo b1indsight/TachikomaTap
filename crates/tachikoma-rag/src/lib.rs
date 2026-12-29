@@ -3,7 +3,7 @@
 mod ingest;
 mod retrieve;
 pub use retrieve::Response;
-use std::{fmt::Write, sync::Arc};
+use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
     BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, Tier, words,
 };
@@ -159,6 +159,9 @@ impl Memory {
         });
         blocks.truncate(query.top_k);
         blocks.reverse();
+        response.formatted_context = format_context(self.store.as_ref(), &query.namespace, blocks)
+            .await
+            .map_err(Store)?;
         Ok(response)
     }
 }
@@ -171,23 +174,54 @@ fn escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Preserve the response order and keep user text inside its source delimiters.
-pub fn format_context(blocks: &[Block]) -> String {
+/// Select each parent's best citation without collapsing the scored child list.
+async fn format_context(
+    store: &dyn LongTermStore,
+    namespace: &str,
+    blocks: &[Block],
+) -> anyhow::Result<String> {
+    // A replacement between the two search routes must invalidate the old
+    // revision even when the newer hit for the same document scored higher.
+    let mut seen = HashSet::new();
+    let selected: Vec<_> = blocks
+        .iter()
+        .rev()
+        .filter(|b| {
+            b.parent_revision
+                .is_none_or(|revision| seen.insert(revision))
+        })
+        .collect();
+    let parents = if seen.is_empty() {
+        Default::default()
+    } else {
+        let revisions: Vec<_> = seen.into_iter().collect();
+        store.parents(namespace, &revisions).await?
+    };
     let mut context = String::new();
-    for block in blocks {
-        let tier = match block.tier {
-            Tier::ShortTerm => "short_term",
-            Tier::LongTerm => "long_term",
+    for block in selected.into_iter().rev() {
+        let (tier, heading, body) = match block.tier {
+            Tier::ShortTerm => ("short_term", String::new(), &block.content),
+            Tier::LongTerm => {
+                let parent = block
+                    .parent_revision
+                    .and_then(|id| parents.get(&id))
+                    .ok_or_else(|| anyhow::anyhow!("Parent replaced during query"))?;
+                (
+                    "long_term",
+                    format!(r#" heading="{}""#, escape(&parent.title)),
+                    &parent.content,
+                )
+            }
         };
         writeln!(
             context,
-            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}" source="{}">{}</memory_block>"#,
+            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}"{heading} source="{}">{}</memory_block>"#,
             block.doc_id, escape(&block.passage_id),
             block.score,
             escape(&block.source),
-            escape(&block.content)
+            escape(body)
         )
         .unwrap();
     }
-    context
+    Ok(context)
 }

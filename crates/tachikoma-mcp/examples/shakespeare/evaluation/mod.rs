@@ -90,7 +90,7 @@ async fn probe(client: &Client) -> Result<Value> {
                 .as_str()
                 .is_some_and(|s| s.starts_with("hamlet:")))
     );
-    Ok(result["blocks"].clone())
+    Ok(json!([blocks, result["formatted_context"]]))
 }
 
 async fn search(client: &Client, q: &str, mode: &str, rerank: bool) -> Result<Value> {
@@ -143,8 +143,8 @@ async fn decomposed(client: &Client, q: &str, control: &Value, elapsed: Duration
         row["latency_ms"] = json!(tick.elapsed().as_secs_f64() * 1000.0);
         row["hits"] = json!(hits);
         row["subqueries"] = json!([
-            {"query":left,"hits":a["blocks"],"trace":a["trace"]},
-            {"query":right,"hits":b["blocks"],"trace":b["trace"]}
+            {"query":left,"hits":a["blocks"],"trace":a["trace"],"context":a["formatted_context"]},
+            {"query":right,"hits":b["blocks"],"trace":b["trace"],"context":b["formatted_context"]}
         ]);
     } else {
         row["latency_ms"] = json!((elapsed + tick.elapsed()).as_secs_f64() * 1000.0);
@@ -181,6 +181,7 @@ async fn measure(client: &Client, root: &Path) -> Result<()> {
                 "{}",
                 json!({"route":label,"question":q,
                 "latency_ms":elapsed.as_secs_f64()*1000.0,
+                "context":result["formatted_context"],
                 "hits":result["blocks"],"trace":result["trace"]})
             )?;
             if rerank {

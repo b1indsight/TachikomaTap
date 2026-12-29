@@ -7,6 +7,7 @@ import math
 import re
 import statistics
 import sys
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -20,10 +21,12 @@ CUTOFFS = (1, 3, 5)
 def inventory(root):
     """Return exact dialogue per stable speech ID. Check coverage independently of ranking."""
     texts = {}
+    parents = {}
     counts = Counter()
     with (root / "sections.jsonl").open(encoding="utf8") as source:
         for line in source:
             section = json.loads(line)
+            parents[section["source_id"]] = (section["title"], section["content"])
             raw = section["content"].encode()
             start = 0
             for position, span in enumerate(section["spans"], 1):
@@ -35,7 +38,48 @@ def inventory(root):
         (root / "coverage.json").read_text()
     ):
         raise ValueError("Corpus and database coverage disagree")
-    return texts, counts
+    return texts, parents, counts
+
+
+def check_context(hits, context, parents):
+    """Match every returned parent to the full source and best child, best last."""
+    best = {}
+    for hit in hits:
+        best.setdefault(hit["source"], hit)
+    blocks = ET.fromstring("<root>" + context + "</root>")
+    for block, hit in zip(blocks, reversed(best.values()), strict=True):
+        source = hit["source"]
+        if (
+            block.tag != "memory_block"
+            or block.attrib["tier"] != "long_term"
+            or block.attrib["source"] != source
+            or block.attrib["passage_id"] != hit["passage_id"]
+            or block.attrib["doc_id"] != hit["doc_id"]
+            or not math.isclose(float(block.attrib["score"]), hit["score"])
+            or (block.attrib["heading"], block.text) != parents[source]
+        ):
+            raise ValueError(f"Incorrect parent context for {source}")
+    return len(context.encode("utf8"))
+
+
+def context_bytes(row, parents, control):
+    """Validate each server response and count its full UTF-8 context size."""
+    if row["route"] != "decomposed":
+        return check_context(row["hits"], row.pop("context"), parents)
+    if "subqueries" not in row:
+        # An intact prompt reuses the checked server response.
+        if row["hits"] != control["hits"]:
+            raise ValueError("Changed hits without a split")
+        return control["context_bytes"]
+
+    received = []
+    size = 0
+    for call in row["subqueries"]:
+        size += check_context(call["hits"], call.pop("context"), parents)
+        received.extend(call["hits"])
+    if any(hit not in received for hit in row["hits"]):
+        raise ValueError("Merged hit missing from the server responses")
+    return size
 
 
 def labels(texts):
@@ -118,7 +162,7 @@ def aggregate(rows):
 
 
 def score(root):
-    texts, counts = inventory(root)
+    texts, parents, counts = inventory(root)
     gold = labels(texts)
     routes = defaultdict(dict)
     with (root / "retrieval.jsonl").open(encoding="utf8") as source:
@@ -128,9 +172,19 @@ def score(root):
             if question in routes[route] or route not in ROUTES:
                 raise ValueError("Unexpected or duplicated run")
             for hit in row["hits"]:
-                if texts[hit["passage_id"]] != hit["content"]:
+                key = hit["passage_id"]
+                if (
+                    texts[key] != hit["content"]
+                    or key.rsplit(":", 1)[0] != hit["source"]
+                ):
                     raise ValueError(f"Incorrect citation for {question}")
             row.update(gold[question], scores={}, answers={})
+            sources = {hit["source"] for hit in row["hits"]}
+            row["parent_count"] = len(sources)
+            row["parent_coverage"] = sum(
+                any(key.rsplit(":", 1)[0] in sources for key in group)
+                for group in row["facts"]
+            ) / len(row["facts"])
             for k in CUTOFFS:
                 row["scores"][k], row["answers"][k] = evaluate(
                     row["hits"], row["facts"], row["relevant_extracts"], k
@@ -144,6 +198,10 @@ def score(root):
     for route in ROUTES:
         if routes[route].keys() != gold.keys():
             raise ValueError(f"Incomplete run: {route}")
+        for question, row in routes[route].items():
+            row["context_bytes"] = context_bytes(
+                row, parents, routes["hybrid_rerank"].get(question)
+            )
         rows = list(routes[route].values())
         overall = aggregate(rows)
         summary[route] = {
@@ -152,6 +210,11 @@ def score(root):
                 kind: aggregate([r for r in rows if r["kind"] == kind])
                 for kind in sorted({r["kind"] for r in rows})
             },
+        }
+        summary[route]["context_at_5"] = {
+            "parent_count": statistics.mean(row["parent_count"] for row in rows),
+            "parent_coverage": statistics.mean(row["parent_coverage"] for row in rows),
+            "median_bytes": statistics.median(row["context_bytes"] for row in rows),
         }
         for k in CUTOFFS:
             print(

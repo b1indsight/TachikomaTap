@@ -20,7 +20,7 @@ WITH corpus AS (
     FROM frequencies CROSS JOIN stats
     GROUP BY document_id, position
 )
-SELECT document_id, source_id, position, content, d.metadata || p.metadata AS provenance, score
+SELECT document_id, revision, source_id, position, heading_path, content, d.metadata || p.metadata AS provenance, score
 FROM scores JOIN passages p USING (document_id, position)
 JOIN documents d USING (document_id)
 ORDER BY score DESC, source_id, position

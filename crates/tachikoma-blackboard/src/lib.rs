@@ -98,6 +98,8 @@ impl BlackboardStore for Blackboard {
                 let tokens = words(&note.content);
                 let matches = terms.iter().filter(|term| tokens.contains(term)).count();
                 (matches > 0).then(|| Block {
+                    parent_revision: None,
+                    heading_path: None,
                     tier: Tier::ShortTerm,
                     passage_id: note.entry_id.to_string(),
                     position: 1,

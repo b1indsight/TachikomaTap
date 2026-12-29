@@ -15,10 +15,12 @@ pub fn validate(vector: &[f32]) -> Result<()> {
 
 fn split(request: &mut Save) -> Result<Vec<Passage>> {
     let mut start = 0;
-    let mut passages = vec![];
+    let mut passages: Vec<Passage> = vec![];
     if request.spans.is_empty() {
         request.spans.push(tachikoma_core::Span {
             end: request.content.len(),
+            heading_path: None,
+            overlap_prefix_len: 0,
             metadata: Default::default(),
         });
     }
@@ -33,9 +35,28 @@ fn split(request: &mut Save) -> Result<Vec<Passage>> {
             "Expected newline between passages"
         );
         start = span.end + 1;
+        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
+        ensure!(!heading_path.trim().is_empty(), "Empty heading path");
+        if span.overlap_prefix_len > 0 {
+            let end = text
+                .char_indices()
+                .nth(span.overlap_prefix_len)
+                .map(|(offset, _)| offset)
+                .ok_or_else(|| anyhow::anyhow!("Overlap must leave new text"))?;
+            ensure!(
+                passages
+                    .last()
+                    .is_some_and(|p| p.content.ends_with(&text[..end])),
+                "Overlap must match the previous passage"
+            );
+        }
+        let mut tokens = words(&heading_path);
+        tokens.extend(words(text));
         passages.push(Passage {
             content: text.into(),
-            tokens: words(text),
+            heading_path,
+            overlap_prefix_len: span.overlap_prefix_len,
+            tokens,
             metadata: span.metadata,
             vector: None,
         });
@@ -58,11 +79,12 @@ pub async fn ingest(
     let mut passages = split(&mut request)?;
     let model = models.as_ref().map(|m| m.model_id());
     if let Some(models) = models {
-        let title = request.title.clone();
         passages = tokio::task::spawn_blocking(move || -> Result<_> {
             let vectors = models.documents(
-                &title,
-                passages.iter().map(|p| p.content.as_str()).collect(),
+                passages
+                    .iter()
+                    .map(|p| (p.heading_path.as_str(), p.content.as_str()))
+                    .collect(),
             )?;
             ensure!(
                 passages.len() == vectors.len(),

@@ -54,9 +54,9 @@ class Runtime:
         mean = (hidden * mask).sum(1) / mask.sum(1)
         return torch.nn.functional.normalize(mean, dim=-1).cpu().numpy()
 
-    def documents(self, title, passages):
+    def documents(self, passages):
         """Reuse only identical, ordered document batches across disposable clusters."""
-        texts = [f"title: {title} | text: {text}" for text in passages]
+        texts = [f"title: {path} | text: {text}" for path, text in passages]
         key = hashlib.sha256(json.dumps(texts).encode()).hexdigest()
         path = self.cache / f"{key}.npy"
         if path.exists():

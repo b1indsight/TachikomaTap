@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Deserialize, JsonSchema)]
@@ -53,6 +54,11 @@ pub struct SyncPage {
 pub struct Span {
     /// Exclusive UTF-8 byte offset. Consecutive spans are separated by a newline.
     pub end: usize,
+    /// Full path for indexing this child. Defaults to the document title.
+    pub heading_path: Option<String>,
+    /// Unicode characters repeated from the end of the preceding span.
+    #[serde(default)]
+    pub overlap_prefix_len: usize,
     pub metadata: Map<String, Value>,
 }
 
@@ -109,6 +115,11 @@ pub enum Tier {
 
 #[derive(Serialize)]
 pub struct Block {
+    /// Pin parent reads to the save that produced this hit. Live notes have no parent.
+    #[serde(skip)]
+    pub parent_revision: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_path: Option<String>,
     pub passage_id: String,
     pub position: usize,
     pub metadata: Value,
@@ -147,14 +158,23 @@ pub trait BlackboardStore: Send + Sync {
 #[derive(Serialize, Debug)]
 pub struct Passage {
     pub content: String,
+    pub heading_path: String,
+    pub overlap_prefix_len: usize,
     pub metadata: Map<String, Value>,
     pub tokens: Vec<String>,
     pub vector: Option<Vec<f32>>,
 }
 
+/// Complete, ordered text for one selected parent revision.
+pub struct Parent {
+    pub title: String,
+    pub content: String,
+}
+
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &'static str;
-    fn documents(&self, title: &str, texts: Vec<&str>) -> anyhow::Result<Vec<Vec<f32>>>;
+    /// Embed each (heading path, raw passage) pair in input order.
+    fn documents(&self, passages: Vec<(&str, &str)>) -> anyhow::Result<Vec<Vec<f32>>>;
     fn query(&self, text: &str) -> anyhow::Result<Vec<f32>>;
 }
 
@@ -187,6 +207,12 @@ pub trait LongTermStore: Send + Sync {
     ) -> anyhow::Result<()>;
     async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<()>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
+    /// Return the selected parents keyed by committed save ID, skipping stale revisions.
+    async fn parents(
+        &self,
+        namespace: &str,
+        revisions: &[Uuid],
+    ) -> anyhow::Result<HashMap<Uuid, Parent>>;
     async fn search(
         &self,
         namespace: &str,

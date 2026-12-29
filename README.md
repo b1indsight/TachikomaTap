@@ -17,6 +17,11 @@ memories survive a daemon restart. The example prints the retrieved text,
 exits nonzero on a failed check and removes its private PostgreSQL cluster.
 No existing database, search extension or model download is needed.
 
+For a multi-passage save, `memory_query` returns individual matches in
+`blocks` and the complete parent text once per source in `formatted_context`.
+The strongest match appears last. A passage can carry a `heading_path`
+for both BM25 and embedding, defaulting to the saved title.
+
 Run the same end-to-end check with `cargo test --example shakespeare`.
 See the [walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#shakespeare-text-demo)
 for expected results and the [architecture](docs/architecture/overview.md#runnable-text-demo)
@@ -41,7 +46,10 @@ code. Inference uses Apple MPS when available and CPU otherwise.
 
 The run compares BM25, vector search, reciprocal rank fusion, listwise
 reranking and client-side query decomposition on 160 questions over 31,014
-speeches. Allow time for the initial embedding pass, 640 baseline MCP calls
+speeches. Each speech is indexed with the play, act, scene and speaker.
+The benchmark checks the returned scenes against the original text and
+reports parent coverage separately from exact speech recall.
+Allow time for the initial embedding pass, 640 baseline MCP calls
 and two more calls per split question. The script keeps the corpus,
 models, document embedding cache, `summary.json`, `splits.tsv` and per-question
 `report.json` under `target/shakespeare`. Set `SHAKESPEARE_DATA` to a

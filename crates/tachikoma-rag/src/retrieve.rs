@@ -18,6 +18,8 @@ pub struct Trace {
 #[derive(Default)]
 pub struct Response {
     pub blocks: Vec<Block>,
+    /// Parent context is assembled only after ranking the individual child blocks.
+    pub formatted_context: String,
     pub trace: BTreeMap<String, Trace>,
     pub degraded: bool,
 }

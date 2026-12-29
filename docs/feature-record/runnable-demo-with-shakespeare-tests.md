@@ -101,7 +101,10 @@ when a line repeats elsewhere. A stable citation identifies the play, act,
 scene or special section, speech ordinal, speaker list and line range.
 The 750 scenes contain 30,993 speeches. Include the other 21 speeches
 directly under prologues, epilogues and inductions as well. Do not pad
-the corpus by duplicating text or counting overlapping windows.
+the corpus by duplicating text or counting overlapping windows. Use play,
+act and scene as the parent heading and append the speaker for each
+child. Both BM25 and the document encoder use this path. The reranker
+and citation checks still use the original speech.
 
 ### Passage retrieval and evaluation
 
@@ -161,7 +164,10 @@ cargo run --release --example shakespeare --features models -- --evaluate
    Replacing it must remove stale text and vector candidates together. A
    failed embedding must leave the previous complete scene visible. Verify
    filters apply to both retrieval paths and reranking sees candidates
-   beyond the final cutoff.
+   beyond the final cutoff. When two hits share a scene, expect both in
+   `blocks` and one complete scene in `formatted_context`. Even a single
+   selected child returns the full parent there. The highest scoring
+   child determines the parent's score and citation.
 
 ### Metric definitions
 
@@ -177,6 +183,7 @@ questions with no hits, give zero credit and record an empty answer.
 | MAP@K | Sum of precision at relevant ranks divided by min(K, gold count), averaged across questions |
 | nDCG@K | Binary gain discounted by log2(rank + 1), divided by ideal discounted gain |
 | Statement recall@K | Fraction of reference claims supported by at least one retrieved gold evidence span |
+| Parent coverage at five | Fraction of reference claims with a supporting speech in any verified parent of the five final hits, excluding parents of discarded hits |
 | Extractive answer relevance@K | Fraction of returned answer statements labelled relevant to the question |
 
 For answer evaluation, take the first complete sentence of each selected
@@ -209,6 +216,10 @@ database writes or play-specific server logic.
   both traces and fail the run if either model path degrades. This leaves
   the server contract and single-query baselines unchanged.
 - `tachikoma-core` defines `Embedder`, `Reranker` and passage store contracts.
+  Accept an optional full `heading_path` per span, defaulting to the parent
+  title. Accept `overlap_prefix_len` in Unicode characters, defaulting to
+  zero. Verify the prefix matches the preceding sibling's suffix. Keep
+  non-overlapping speeches separated by their original newline.
   Allow `memory_save` to carry ordered text span boundaries and provenance.
   Preserve single-passage saves when spans are absent. Extend long-term
   blocks with stable passage ID, parent ID, position and provenance.
@@ -229,6 +240,10 @@ database writes or play-specific server logic.
   reciprocal rank fusion (constant 60), then rerank up to 50 candidates
   before applying `top_k`. Report degradation on inference failure. The
   evaluator must fail visibly if a requested model stage did not run.
+  After Top K, fetch only the selected parent revisions in one batch.
+  Format each long-term parent once, in ascending best-child score order,
+  stitching consecutive children without repeating declared overlaps.
+  Live notes stay independent. Never mix a previous hit with a newer save.
 - `tachikoma-store-pg` commits the parent, passages, tokens, normalized
   768-dimensional vectors, model identity and job success atomically.
   Filter namespace and metadata before scoring. Compute BM25 over passages
@@ -256,3 +271,6 @@ checkpoint-backed measurement run.
 - Reusing the separately labelled paraphrases would supply information
   unavailable at query time. Text-only rules keep the experiment local
   and reproducible but miss implicit requests and ambiguous conjunctions.
+- Embedding entire neighboring speeches blurs the target of each citation.
+  Fetching the parent after ranking preserves child-level evaluation and
+  gives the caller surrounding dialogue without indexing it repeatedly.
