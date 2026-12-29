@@ -141,7 +141,9 @@ Version 2 adds stored columns derived from the same passage row, a
 `vector(768)` HNSW inner-product index and a pg_textsearch BM25 index.
 This retains the original float arrays at the cost of duplicate vector storage.
 Version 3 applies to both modes. A pinned checkpoint identifies a production
-database and requires normalized embeddings. Version 3 preserves whitespace
+database and requires normalized embeddings. Production startup checks the
+pinned checkpoint, extensions and existing passage models before versioned
+DDL or token updates. Version 3 preserves whitespace
 outside the indexed slices and rebuilds all earlier tokens, including long
 ASCII identifiers and context-sensitive Greek lowercase forms. Migration
 processes 128 rows at a time ordered by document ID and position. A failed
@@ -188,10 +190,12 @@ original offsets return null offsets. Each logical parent consists of
 ordered passage rows. RAG supplies each child's parent heading and join
 separator at ingestion. The store reads selected (parent ID, revision) pairs
 and strips overlap during assembly. Only explicit spans insert a newline
-between adjacent non-overlapping passages. Empty implicit slices carry
-no searchable content. The next child retains skipped whitespace as a
-literal prefix and the final child retains any trailing gap as a suffix.
-Search hits expose offsets into the original text for their indexed slices.
+between adjacent non-overlapping passages. Within each implicit parent,
+the next child retains skipped whitespace as a literal prefix and the last
+child retains trailing whitespace as a suffix. Wholly blank parents contribute
+no hits or context. This keeps each reconstructed body within the configured
+parent limit in Unicode scalars. Hit offsets still refer to the original
+input bytes, including any omitted windows in the count.
 
 Before building passages or invoking the encoder, RAG validates document
 titles and individual Markdown headings up to 1,024 UTF-8 bytes and full

@@ -53,11 +53,15 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         (0..=3).contains(&version),
         "Unsupported memory schema version {version}"
     );
-    let indexed = row.get::<_, Option<&str>>(1).is_some();
-    ensure!(
-        model.is_some() || !indexed,
-        "Use production mode for an indexed database"
-    );
+    let checkpoint = row.get::<_, Option<&str>>(1);
+    if let Some(model) = model {
+        check_compatibility(tx, checkpoint, model).await?;
+    } else {
+        ensure!(
+            checkpoint.is_none(),
+            "Use production mode for an indexed database"
+        );
+    }
     if version == 0 {
         tx.batch_execute(include_str!("v1.sql")).await?;
     }
@@ -70,29 +74,7 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     if let Some(model) = model {
         tx.batch_execute("SET search_path TO shakespeare_demo, public")
             .await?;
-        for name in ["vector", "pg_textsearch"] {
-            ensure!(
-                tx.query_opt("SELECT 1 FROM pg_extension WHERE extname=$1", &[&name])
-                    .await?
-                    .is_some(),
-                "Production memory requires the {name} extension"
-            );
-        }
-        ensure!(
-            !model.trim().is_empty()
-                && row
-                    .get::<_, Option<&str>>(1)
-                    .is_none_or(|saved| saved == model)
-                && tx
-                    .query_opt(
-                        "SELECT 1 FROM passages WHERE model IS DISTINCT FROM $1 LIMIT 1",
-                        &[&model]
-                    )
-                    .await?
-                    .is_none(),
-            "Embedding model mismatch or missing embeddings, re-embed the corpus before enabling production"
-        );
-        if !indexed {
+        if checkpoint.is_none() {
             tx.execute("UPDATE memory_schema SET checkpoint=$1", &[&model])
                 .await?;
             tx.batch_execute(include_str!("v2.sql")).await?;
@@ -109,6 +91,36 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         &[],
     )
     .await?;
+    Ok(())
+}
+
+/// Reject incompatible production opens before versioned DDL or token updates.
+async fn check_compatibility(
+    tx: &Transaction<'_>,
+    checkpoint: Option<&str>,
+    model: &str,
+) -> Result<()> {
+    ensure!(
+        !model.trim().is_empty() && checkpoint.is_none_or(|saved| saved == model),
+        "Embedding model mismatch with the memory checkpoint"
+    );
+    for name in ["vector", "pg_textsearch"] {
+        ensure!(
+            tx.query_opt("SELECT 1 FROM pg_extension WHERE extname=$1", &[&name])
+                .await?
+                .is_some(),
+            "Production memory requires the {name} extension"
+        );
+    }
+    ensure!(
+        tx.query_opt(
+            "SELECT 1 FROM passages WHERE model IS DISTINCT FROM $1 LIMIT 1",
+            &[&model]
+        )
+        .await?
+        .is_none(),
+        "Embedding model mismatch or missing embeddings, re-embed the corpus before enabling production"
+    );
     Ok(())
 }
 

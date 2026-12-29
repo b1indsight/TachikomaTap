@@ -44,8 +44,10 @@ impl Budget {
 
 /// Only offsets and one shared heading per section are needed during preflight.
 struct Child {
+    joiner_start: usize,
     start: usize,
     end: usize,
+    suffix_end: usize,
     overlap: usize,
     parent_order: usize,
     heading: Rc<str>,
@@ -89,6 +91,7 @@ impl Chunking {
         sections(request, |mut offset, mut rest, heading| {
             while !rest.is_empty() {
                 let (parent, tail) = rest.split_at(boundary(rest, self.parent, 0));
+                let first = children.len();
                 let mut cursor = 0;
                 let mut previous = 0;
                 while cursor < parent.len() {
@@ -103,8 +106,10 @@ impl Chunking {
                     if !parent[cursor..end].trim().is_empty() {
                         budget.charge(&heading, &heading, end - start)?;
                         children.push(Child {
+                            joiner_start: offset + previous.min(start),
                             start: offset + start,
                             end: offset + end,
+                            suffix_end: offset + end,
                             overlap,
                             parent_order,
                             heading: heading.clone(),
@@ -113,7 +118,10 @@ impl Chunking {
                     }
                     cursor = end;
                 }
-                if previous > 0 {
+                // Only attach gaps inside this parent. Entirely blank parents
+                // contribute neither searchable children nor context.
+                if let Some(last) = children[first..].last_mut() {
+                    last.suffix_end = offset + parent.len();
                     parent_order += 1;
                 }
                 offset += parent.len();
@@ -150,16 +158,14 @@ impl Chunking {
 /// Keep gaps outside searchable text. Overlapping slices already contain
 /// the repeated prefix, so they never need a separator.
 fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
-    let mut previous = 0;
     let mut passages = Vec::with_capacity(children.len());
     for child in children {
         let text = &content[child.start..child.end];
-        let joiner = &content[previous..child.start.max(previous)];
         passages.push(Passage {
             parent_order: child.parent_order,
             parent_title: child.heading.to_string(),
-            joiner: joiner.into(),
-            suffix: String::new(),
+            joiner: content[child.joiner_start..child.start].into(),
+            suffix: content[child.end..child.suffix_end].into(),
             start_byte: child.start,
             end_byte: child.end,
             content: text.into(),
@@ -169,10 +175,6 @@ fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
             metadata: Default::default(),
             vector: None,
         });
-        previous = child.end;
-    }
-    if let Some(last) = passages.last_mut() {
-        last.suffix = content[previous..].into();
     }
     passages
 }

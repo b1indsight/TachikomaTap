@@ -595,6 +595,29 @@ async fn final_sigma_matches_in_both_tiers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn default_parent_omits_whole_blank_windows() -> Result<()> {
+    let db = Cluster::start()?;
+    let server = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&server.url).await?;
+    let padding = 1 << 20;
+    client
+        .save_document(json!({"namespace":"shakespeare","source_id":"guide",
+        "title":"Guide","agent_id":"a","content":format!("{}needle", " ".repeat(padding))}))
+        .await?;
+    let result = client.call("memory_query", lexical("needle", 5)).await?;
+    let hit = &result["blocks"][0];
+    ensure!(hit["start_byte"] == padding && hit["end_byte"] == padding + 6);
+    let context = result["formatted_context"].as_str().unwrap();
+    ensure!(
+        context.matches("<memory_block ").count() == 1
+            && context.contains(">needle</memory_block>")
+    );
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
 #[ignore = "requires vector and pg_textsearch"]
 async fn whitespace_is_context_without_blank_hits() -> Result<()> {
     let db = indexed_cluster()?;
@@ -605,14 +628,24 @@ async fn whitespace_is_context_without_blank_hits() -> Result<()> {
     )
     .await?;
     let client = Client::connect(&server.url).await?;
-    // Leading indentation and runs that exceed a whole window belong in context.
-    for text in [
-        "    PostgreSQL".to_owned(),
-        format!(
-            "{}PostgreSQL{}中文{}",
-            " ".repeat(80),
-            "\t".repeat(16),
-            "\n".repeat(90)
+    // Keep indentation and trailing gaps inside the same parent only.
+    let padded = format!(
+        "{}PostgreSQL{}中文{}",
+        " ".repeat(16),
+        "\t".repeat(16),
+        "\n".repeat(20)
+    );
+    let first = format!("PostgreSQL{}", "\u{2003}".repeat(54));
+    let second = "    中文";
+    for (text, mut expected) in [
+        ("    PostgreSQL".to_owned(), vec!["    PostgreSQL"]),
+        (
+            format!("{}{padded}{}", " ".repeat(192), "\n".repeat(192)),
+            vec![padded.as_str()],
+        ),
+        (
+            format!("{first}{}{second}", "\u{2003}".repeat(192)),
+            vec![first.as_str(), second],
         ),
     ] {
         client
@@ -640,13 +673,15 @@ async fn whitespace_is_context_without_blank_hits() -> Result<()> {
                 .unwrap()
                 .contains("PostgreSQL")
         );
-        ensure!(
-            result["formatted_context"]
-                .as_str()
-                .unwrap()
-                .contains(&format!(">{text}</memory_block>")),
-            "{result}"
-        );
+        let context = result["formatted_context"].as_str().unwrap();
+        let mut bodies: Vec<_> = context
+            .split_terminator("</memory_block>\n")
+            .map(|block| block.split_once('>').unwrap().1)
+            .collect();
+        ensure!(bodies.iter().all(|body| body.chars().count() <= 64));
+        bodies.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(bodies, expected);
     }
     client.close().await?;
     server.stop().await?;
@@ -708,7 +743,7 @@ async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
             version int NOT NULL, checkpoint text UNIQUE);
         INSERT INTO memory_schema(version,checkpoint) VALUES(2,'test');
         INSERT INTO documents(namespace,source_id,title,agent_id,metadata,revision)
-        VALUES('shakespeare','prior','Title','reader','{{}}',gen_random_uuid());
+        SELECT 'shakespeare','prior-'||i,'Title','reader','{{}}',gen_random_uuid() FROM generate_series(1,257) AS i;
         INSERT INTO passages(document_id,position,heading_path,overlap_prefix_len,content,metadata,tokens,embedding,model)
         SELECT document_id,1,title,0,'ΟΣ','{{}}',ARRAY['title','οσ'],ARRAY[1]::real[] || array_fill(0::real,ARRAY[767]),'test'
         FROM documents;
@@ -717,12 +752,61 @@ async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
         UPDATE memory_schema SET version=2;",
         include_str!("../../../tachikoma-store-pg/src/v1.sql"),
         include_str!("../../../tachikoma-store-pg/src/v2.sql")))?;
+    // Sequence increments survive rollback, exposing even aborted updates.
+    db.sql(
+        "SET search_path TO shakespeare_demo, public;
+        CREATE SEQUENCE token_writes;
+        CREATE FUNCTION count_tokens() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM nextval('shakespeare_demo.token_writes');
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER count_tokens BEFORE UPDATE OF tokens ON passages
+            FOR EACH ROW EXECUTE FUNCTION count_tokens()",
+    )?;
+    ensure!(
+        PgStore::production(&db.database(), "wrong")
+            .await
+            .err()
+            .is_some_and(|e| e.to_string().contains("Embedding model mismatch"))
+    );
+    db.sql(
+        "DO $$ BEGIN
+        IF (SELECT is_called FROM shakespeare_demo.token_writes) THEN
+            RAISE EXCEPTION 'checkpoint mismatch rewrote tokens';
+        END IF;
+        END $$;
+        ALTER SEQUENCE shakespeare_demo.token_writes MAXVALUE 256",
+    )?;
+
+    // Fail on the first update of the third page, then retry the same database.
+    ensure!(PgStore::production(&db.database(), "test").await.is_err());
+    db.sql("SET search_path TO shakespeare_demo, public;
+        DO $$ BEGIN
+        IF (SELECT last_value FROM token_writes) <> 256
+            OR (SELECT version FROM memory_schema) <> 2
+            OR EXISTS (SELECT FROM pg_attribute WHERE attrelid='passages'::regclass AND attname='suffix')
+            OR EXISTS (SELECT FROM passages WHERE tokens <> ARRAY['title','οσ']) THEN
+            RAISE EXCEPTION 'incomplete version 2 rollback';
+        END IF;
+        END $$;
+        ALTER SEQUENCE token_writes NO MAXVALUE RESTART WITH 1")?;
     let server = Daemon::production(
         &db.database(),
         Arc::new(Fixture::default()),
         Default::default(),
     )
     .await?;
+    db.sql(
+        "SET search_path TO shakespeare_demo, public;
+        DO $$ BEGIN
+        IF (SELECT last_value FROM token_writes) <> 257
+            OR (SELECT version FROM memory_schema) <> 3
+            OR (SELECT count(*) FROM passages WHERE tokens = ARRAY['title','ος']) <> 257 THEN
+            RAISE EXCEPTION 'incomplete version 3 migration';
+        END IF;
+        END $$",
+    )?;
     let client = Client::connect(&server.url).await?;
     let result = client.call("memory_query", lexical("ος", 2)).await?;
     ensure!(
