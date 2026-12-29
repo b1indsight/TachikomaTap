@@ -1,0 +1,10 @@
+# Python 3.12. The text demo keeps its own minimal dependency set.
+torch==2.16.0
+torchvision==0.29.2
+transformers==5.27.1
+tokenizers==0.23.3
+numpy==2.5.5
+safetensors==0.8.0
+sentencepiece==0.2.3
+pillow==13.0.0
+soxr==1.2.0
