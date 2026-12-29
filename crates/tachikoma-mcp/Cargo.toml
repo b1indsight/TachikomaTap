@@ -1,0 +1,28 @@
+[package]
+name = "tachikoma-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+models = ["dep:tachikoma-models"]
+
+[dependencies]
+tachikoma-models = { path = "../tachikoma-models", optional = true, features = ["pyo3"] }
+tachikoma-core.workspace = true
+anyhow.workspace = true
+axum = "0.8"
+rmcp = { version = "3.17", features = ["transport-streamable-http-server"] }
+serde_json.workspace = true
+tachikoma-blackboard = { path = "../tachikoma-blackboard" }
+tachikoma-rag = { path = "../tachikoma-rag" }
+tachikoma-store-pg = { path = "../tachikoma-store-pg" }
+tokio.workspace = true
+
+[dev-dependencies]
+rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
+tempfile = "3"
+
+[[example]]
+name = "shakespeare"
+test = true

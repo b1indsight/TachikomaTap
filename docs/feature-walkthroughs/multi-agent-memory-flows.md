@@ -2,7 +2,115 @@
 
 This walkthrough guides reviewers through TachikomaTap's five core user-facing flows from trigger to observable outcome, including concurrency conflicts, backpressure, retries, and graceful degradation.
 
-> **Status note:** This repository currently contains architecture and workflow documentation only. Behavior test paths listed in the traceability table at the end identify the planned tests to be linked when the corresponding implementation PRs land.
+## Shakespeare text demo
+
+Follow the [setup instructions](../../README.md#run-the-shakespeare-demo)
+and run `cargo run --example shakespeare`. This executable subset of flows
+1, 2 and 4 starts its own PostgreSQL cluster and chooses a free loopback
+port. The full-system prerequisites below apply only to the planned flows.
+
+1. The reader publishes a note. The editor sees it once via incremental
+   sync. A stale write fails with `CONFLICT_VERSION_MISMATCH`, leaving the
+   original note at cursor 1. Another session sees nothing.
+2. The reader queues [three excerpts](../../crates/tachikoma-mcp/examples/shakespeare/corpus.rs)
+   through `memory_save` and polls `memory_job_status` before querying.
+   The editor searches with `rerank: false`. The best matches are Hamlet
+   for `sleep perchance`, Macbeth for `murder sleep` and Romeo and Juliet
+   for `rose sweet`. The highest-scoring block appears last in the context.
+3. A combined search shows the live note and two saved passages with tier
+   labels. A metadata filter selects only Macbeth. An unrelated word and a
+   different namespace return no hits. Hybrid routing is rejected.
+4. After the daemon restarts, both clients reconnect. The blackboard starts
+   at cursor 0 and all three searches still pass before any new writes.
+   Saving Hamlet again yields one hit. Replacing it under the same source
+   removes the previous match for `perchance` and makes `arrows` searchable.
+
+The [behavior test](../../crates/tachikoma-mcp/examples/shakespeare/main.rs)
+runs this same scenario with `cargo test --example shakespeare`. A failed
+check, failed ingestion or timeout exits with an error. The temporary
+cluster lasts only for this run.
+
+## Full-play retrieval evaluation
+
+See the [measured results](shakespeare/README.md) for quality at three
+cutoffs, question-type breakdowns, query latencies and individual rankings.
+
+Run [the benchmark script](../../scripts/evaluate-shakespeare.sh) using
+the [README prerequisites](../../README.md#evaluate-all-37-plays).
+The preparation step checks the [XML manifest](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/plays.sha256)
+and [model hashes](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/models.sha256).
+The source is the [Moby text in Jon Bosak's XML edition](https://www.ibiblio.org/xml/examples/shakespeare/).
+The evaluation uses all 37 plays, with no additional copies of the smoke
+test passages.
+
+1. Convert 750 scenes and 21 other sections into ordered speech spans.
+   A reader sends each section to `memory_save`. Check the IDs and embedding
+   counts reported by `memory_job_status`. All 31,014 speeches must be present.
+   Repeated lines retain their individual locations. A citation such as
+   `hamlet:8:19` identifies the XML file, one-based section and speech.
+   Each hit includes the section title, speaker list and play-relative
+   dialogue lines. The original spelling and punctuation are retained.
+   The play, act, scene and speaker form the child heading for both
+   retrieval paths. Neighboring speeches stay out of each embedding.
+2. Compare filtered vector hits and parent context across a daemon restart.
+   Then run the [160 questions](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/questions.tsv)
+   without play, speaker or scene filters. Each play contributes one quotation,
+   two paraphrases and one two-speech prompt. Twelve further prompts cross
+   play boundaries. The server never receives the labels.
+3. Warm each server route once and issue 160 sequential Streamable HTTP
+   requests per route. Each requests five hits. The evaluator checks for
+   missing model scores or degradation and reverses the best-last MCP blocks
+   once. Query timing includes parent lookup and context delivery.
+   Model startup, ingestion and offline scoring are outside query timing.
+4. During hybrid reranking, compare the intact prompt with a client-side
+   [split and merge](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/decompose.rs).
+   For example, “Who murders sleep, and who wonders what dreams may follow
+   death?” yields two independent searches. The English rules recognize
+   repeated question words after “and”, coordinated targets after “find”,
+   “identify” or “locate”, and “compare … with …”. Double-quoted text
+   remains intact. Neither labels nor other questions guide the split.
+   Keep the first five distinct IDs when alternating the two lists by rank,
+   starting with the left list. Each subquery has its own reranker scores.
+   A failed or degraded subquery invalidates the run. Time both sequential
+   requests plus split and merge. Unsplit questions reuse the baseline
+   response and its measured time plus the split check.
+5. Check the two levels of output in `retrieval.jsonl`. Each recorded server
+   response carries the ranked child hits and a `context` string. The
+   [scorer](../../crates/tachikoma-mcp/examples/shakespeare/evaluation/score.py)
+   checks full section text, title, order, winning passage ID, parent ID
+   and score. A repeated scene appears once, even when several of its
+   speeches are hits. Split requests return two independent contexts.
+6. Inspect `summary.json` for aggregate and per-type metrics. For each
+   method, `context_at_5` gives the mean number of distinct parents of
+   the five final hits, the mean share of facts supported anywhere in
+   those parents and the median UTF-8 size of the received contexts.
+   Split requests count bytes from both responses, including discarded
+   hits. Only parents of retained hits earn coverage credit.
+   Keep this separate from credit for the exact selected IDs. `rankings.tsv`
+   contains the five best-first IDs per method in question order. The full
+   `report.json` includes per-question hits, candidate traces, extractive
+   answers, citations, gold evidence, latencies and metrics at 1, 3 and 5.
+   For split questions, inspect `subqueries` for the two original lists
+   and traces, or [splits.tsv](shakespeare/splits.tsv) for the subquery
+   text and paired statement recall at five.
+   The PostgreSQL cluster is discarded after the run. Identical document
+   batches can reuse cached vectors. Queries are embedded live.
+
+To rescore an existing run after checking the frozen labels, use Python 3.12.
+
+```sh
+evaluation=crates/tachikoma-mcp/examples/shakespeare/evaluation
+python3 -m unittest discover -s "$evaluation"
+cargo test --example shakespeare --features models evaluation::decompose
+python3 "$evaluation/score.py" "${SHAKESPEARE_DATA:-target/shakespeare}"
+```
+
+The [deterministic MCP test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+injects model failures and reverses a top-one decision to verify the order
+of candidate selection and reranking. It checks heading-only matches,
+parent deduplication, Unicode overlap removal, escaping and preservation of
+the previous parent after a failed save. It also checks namespace isolation,
+metadata filters, idempotent saves and removal of stale vectors.
 
 ## Shared Starting Conditions
 

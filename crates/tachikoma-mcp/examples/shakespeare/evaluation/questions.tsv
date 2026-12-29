@@ -1,0 +1,161 @@
+type	facts	relevant_extracts	question
+quotation	a_and_c:19:13	a_and_c:19:13	Which speech contains "A good rebuke, Which might have well becomed the"?
+paraphrase	a_and_c:7:27	a_and_c:7:27	Who wishes married couples could march into battle together?
+paraphrase	a_and_c:39:8	a_and_c:39:8	Who tells Antony that his beloved shared his whole destiny?
+multiple	a_and_c:7:27;a_and_c:39:8	a_and_c:7:27,a_and_c:39:8	Find the wish for warrior wives and the assurance that Antony and his beloved shared one fate.
+quotation	all_well:14:25	all_well:14:25	Which speech contains "I know not what the success will be, my"?
+paraphrase	all_well:4:48	all_well:4:48	Who considers duty its own reward and promises to stop pressing her services?
+paraphrase	all_well:19:4	all_well:19:4	Who agrees to obey on condition that chastity and death accompany the demands?
+multiple	all_well:4:48;all_well:19:4	all_well:4:48,all_well:19:4	Which two women offer service on their own terms, one paid by duty and one invoking death and honesty?
+quotation	as_you:12:140	as_you:12:140	Which speech contains "I would cure you, if you would but call"?
+paraphrase	as_you:3:20	as_you:3:20	Who orders a woman to leave the court as quickly as she safely can?
+paraphrase	as_you:18:27	as_you:18:27	Who asks whether Orlando abandoned a man to become a starving lioness's meal?
+multiple	as_you:3:20;as_you:18:27	as_you:3:20,as_you:18:27	Locate the banishment from court and the question about leaving someone to a hungry lioness.
+quotation	com_err:8:33	com_err:8:33	Which speech contains "Go, Dromio; there's the money, bear it straight; And"?
+paraphrase	com_err:4:49	com_err:4:49	Who jokes about wasting time to prove there is never enough of it?
+paraphrase	com_err:11:21	com_err:11:21	Which wife suspects an affair repeatedly drew her husband away?
+multiple	com_err:4:49;com_err:11:21	com_err:4:49,com_err:11:21	Who debates whether there is time for everything, and who blames absences from home on love?
+quotation	coriolan:15:9	coriolan:15:9	Which speech contains "Come, come, you have been too rough, something too"?
+paraphrase	coriolan:9:12	coriolan:9:12	Which commander plans to report victory to Rome before sleeping?
+paraphrase	coriolan:22:22	coriolan:22:22	Which tribune imagines the sorrow if the candidate had become consul?
+multiple	coriolan:9:12;coriolan:22:22	coriolan:9:12,coriolan:22:22	Find the plan to write to Rome from the tent and the lament about a possible consulship.
+quotation	cymbelin:17:5	cymbelin:17:5	Which speech contains "There is cold meat i' the cave; we'll browse"?
+paraphrase	cymbelin:6:19	cymbelin:6:19	Who recalls a man often feeling melancholy for no clear reason?
+paraphrase	cymbelin:26:23	cymbelin:26:23	Which jailer jokes that readiness for execution means being thoroughly cooked?
+multiple	cymbelin:6:19;cymbelin:26:23	cymbelin:6:19,cymbelin:26:23	Find Imogen's account of unexplained sadness and the prison joke about cooking and hanging.
+quotation	dream:6:65	dream:6:65	Which speech contains "I would I had your bond, for I perceive"?
+paraphrase	dream:3:13	dream:3:13	Which fairy ruler asks why his queen opposes him and tells her to fix it?
+paraphrase	dream:9:5	dream:9:5	Who wishes blessings on a royal couple's walks, meals and bed?
+multiple	dream:3:13;dream:9:5	dream:3:13,dream:9:5	Which fairy asks Titania to mend the quarrel, and who blesses the royal walks and table?
+quotation	hamlet:10:9	hamlet:10:9	Which speech contains "My words fly up, my thoughts remain below: Words"?
+paraphrase	hamlet:6:9	hamlet:6:9	Who allows accusations of drinking, swordplay and visiting prostitutes?
+paraphrase	hamlet:19:53	hamlet:19:53	Which gravedigger dates his employment to a victory over Fortinbras?
+multiple	hamlet:6:9;hamlet:19:53	hamlet:6:9,hamlet:19:53	Identify both the list of vices Polonius permits and the battle used to date a gravedigger's career.
+quotation	hen_iv_1:8:15	hen_iv_1:8:15	Which speech contains "Why, so can I, or so can any man;"?
+paraphrase	hen_iv_1:4:30	hen_iv_1:4:30	Which highwayman seals a promise to divide the loot with a handshake?
+paraphrase	hen_iv_1:12:12	hen_iv_1:12:12	Who jokes that a thief stealing cream has already turned into butter?
+multiple	hen_iv_1:4:30;hen_iv_1:12:12	hen_iv_1:4:30,hen_iv_1:12:12	Which promise divides a robbery's proceeds, and what joke compares a thief to a dairy product?
+quotation	hen_iv_2:10:93	hen_iv_2:10:93	Which speech contains "Never, never; she would always say she could not"?
+paraphrase	hen_iv_2:5:51	hen_iv_2:5:51	Who declines Sir John's hospitality because he must attend his lord?
+paraphrase	hen_iv_2:15:39	hen_iv_2:15:39	Which king wants to know the name of the room where he fainted?
+multiple	hen_iv_2:5:51;hen_iv_2:15:39	hen_iv_2:5:51,hen_iv_2:15:39	Locate Gower's thanks to Sir John and the inquiry about the place of a royal collapse.
+quotation	hen_v:18:44	hen_v:18:44	Which speech contains "A good old commander and a most kind gentleman:"?
+paraphrase	hen_v:8:6	hen_v:8:6	Who requests an audience on behalf of English envoys sent by Harry?
+paraphrase	hen_v:25:9	hen_v:25:9	Who orders Gower aside before punishing treachery with a Welsh oath?
+multiple	hen_v:8:6;hen_v:25:9	hen_v:8:6,hen_v:25:9	Find the embassy seeking admission and the captain ordered out of the way before treason is punished.
+quotation	hen_vi_1:14:3	hen_vi_1:14:3	Which speech contains "Search out thy wit for secret policies, And we"?
+paraphrase	hen_vi_1:7:18	hen_vi_1:7:18	Who says alarms at the bedroom doors made it time to get up?
+paraphrase	hen_vi_1:24:2	hen_vi_1:24:2	Who urges the French monarch to advance on Paris instead of idling?
+multiple	hen_vi_1:7:18;hen_vi_1:24:2	hen_vi_1:7:18,hen_vi_1:24:2	Find the warning at the chamber doors and the call for Charles to march to Paris.
+quotation	hen_vi_2:10:62	hen_vi_2:10:62	Which speech contains "Cease, gentle queen, these execrations, And let thy Suffolk"?
+paraphrase	hen_vi_2:5:20	hen_vi_2:5:20	Where and when does the cardinal dare his opponent to meet him near the trees?
+paraphrase	hen_vi_2:18:1	hen_vi_2:18:1	Which rebel orders separate groups to destroy the Savoy and the lawyers' buildings?
+multiple	hen_vi_2:5:20;hen_vi_2:18:1	hen_vi_2:5:20,hen_vi_2:18:1	What meeting place east of a grove does the cardinal propose, and which buildings does Cade target?
+quotation	hen_vi_3:13:21	hen_vi_3:13:21	Which speech contains "Because thy father Henry did usurp; And thou no"?
+paraphrase	hen_vi_3:4:3	hen_vi_3:4:3	Who promises only the mercy his father received from a merciless arm?
+paraphrase	hen_vi_3:20:23	hen_vi_3:20:23	Which monarch advises hiding a claim until his side is stronger?
+multiple	hen_vi_3:4:3;hen_vi_3:20:23	hen_vi_3:4:3,hen_vi_3:20:23	Which speaker invokes his father's treatment as a model for mercy, and which king advises concealing his claim?
+quotation	hen_viii:11:45	hen_viii:11:45	Which speech contains "I would 'twere something that would fret the string,"?
+paraphrase	hen_viii:5:40	hen_viii:5:40	Who summons the chamberlain to identify an attractive woman?
+paraphrase	hen_viii:14:5	hen_viii:14:5	Which card game was being played with Suffolk when Gardiner left?
+multiple	hen_viii:5:40;hen_viii:14:5	hen_viii:5:40,hen_viii:14:5	Find the king's question about a lady and Gardiner's account of Suffolk's card game.
+quotation	j_caesar:9:90	j_caesar:9:90	Which speech contains "And thither will I straight to visit him: He"?
+paraphrase	j_caesar:4:20	j_caesar:4:20	Who apologizes for disturbing Brutus early in the morning?
+paraphrase	j_caesar:13:118	j_caesar:13:118	Who tells several men to lie down while he reconsiders his decision?
+multiple	j_caesar:4:20;j_caesar:13:118	j_caesar:4:20,j_caesar:13:118	Find the morning greeting that interrupts Brutus and his later instruction to lie down while he thinks.
+quotation	john:7:6	john:7:6	Which speech contains "As little prince, having so great a title To"?
+paraphrase	john:2:53	john:2:53	Whose authority does the citizen recognize as the basis for holding the town?
+paraphrase	john:10:2	john:10:2	Who offers royal authority back on condition it is held from the papacy?
+multiple	john:2:53;john:10:2	john:2:53,john:10:2	Compare the citizen's allegiance to England with the cardinal's restoration of power under the pope.
+quotation	lear:15:21	lear:15:21	Which speech contains "And here's another, whose warp'd looks proclaim What store"?
+paraphrase	lear:4:87	lear:4:87	Which daughter accuses her father of hitting her staff and letting his followers humiliate their superiors?
+paraphrase	lear:23:1	lear:23:1	Who wonders how a lifetime of effort could repay Kent's kindness?
+multiple	lear:4:87;lear:23:1	lear:4:87,lear:23:1	Find one daughter's complaint about unruly retainers and another daughter's gratitude to Kent.
+quotation	lll:8:14	lll:8:14	Which speech contains "They have been at a great feast of languages,"?
+paraphrase	lll:3:28	lll:3:28	Who warns that making her stay will cause her host to break his oath?
+paraphrase	lll:9:197	lll:9:197	Who asks how the parties bringing the suit could themselves be in default?
+multiple	lll:3:28;lll:9:197	lll:3:28,lll:9:197	Find the princess's warning of perjury and Rosaline's puzzle about forfeiture by the plaintiffs.
+quotation	m_for_m:10:37	m_for_m:10:37	Which speech contains "A little more lenity to lechery would do no"?
+paraphrase	m_for_m:5:49	m_for_m:5:49	Which speaker says the discussion could fill even the longest Russian winter night?
+paraphrase	m_for_m:15:3	m_for_m:15:3	Who praises Varrius for his speed before suggesting a walk?
+multiple	m_for_m:5:49;m_for_m:15:3	m_for_m:5:49,m_for_m:15:3	Locate the comparison to a night in Russia and the thanks offered for Varrius's haste.
+quotation	m_wives:10:60	m_wives:10:60	Which speech contains "By gar, 'tis no the fashion of France; it"?
+paraphrase	m_wives:4:45	m_wives:4:45	Which doctor expects to have Anne Page as his bride?
+paraphrase	m_wives:14:63	m_wives:14:63	Who counsels Ford to pray instead of trusting his jealous fantasies?
+multiple	m_wives:4:45;m_wives:14:63	m_wives:4:45,m_wives:14:63	Find the doctor's marital hopes for Anne and the advice given to jealous Ford.
+quotation	macbeth:18:5,macbeth:18:7,macbeth:18:9	macbeth:18:5,macbeth:18:7,macbeth:18:9	Which speech contains "Double, double toil and trouble"?
+paraphrase	macbeth:8:12	macbeth:8:12	Who promises that supporting his plans at the right moment will bring honor?
+paraphrase	macbeth:20:59	macbeth:20:59	Who describes vengeance as a remedy for overwhelming sorrow?
+multiple	macbeth:8:12;macbeth:20:59	macbeth:8:12,macbeth:20:59	Find Macbeth's offer of honour for cooperation and Malcolm's proposal to heal grief with revenge.
+quotation	merchant:16:3	merchant:16:3	Which speech contains "Madam, with all my heart; I shall obey you"?
+paraphrase	merchant:5:20	merchant:5:20	Who asks someone to stand because he cannot believe the man is his son Launcelot?
+paraphrase	merchant:18:113	merchant:18:113	Who threatens to withdraw a pardon unless its conditions are fulfilled?
+multiple	merchant:5:20;merchant:18:113	merchant:5:20,merchant:18:113	Find the father's doubts about Launcelot's identity and the duke's threat to revoke clemency.
+quotation	much_ado:10:20	much_ado:10:20	Which speech contains "Clap's into 'Light o' love;' that goes without a"?
+paraphrase	much_ado:4:65	much_ado:4:65	Who says she will abandon her guides at the next corner if they lead to trouble?
+paraphrase	much_ado:14:41	much_ado:14:41	Who jokes that two toothless elders nearly bit off two noses?
+multiple	much_ado:4:65;much_ado:14:41	much_ado:4:65,much_ado:14:41	Find the threat to leave at the next turning and the joke about old men without teeth.
+quotation	othello:11:33	othello:11:33	Which speech contains "There's many a beast then in a populous city,"?
+paraphrase	othello:4:76	othello:4:76	Who refuses to believe an allegation because the woman is so virtuous?
+paraphrase	othello:14:40	othello:14:40	Who calls out for violent thieves in a strangely quiet town at night?
+multiple	othello:4:76;othello:14:40	othello:4:76,othello:14:40	Find Roderigo defending a woman's character and Iago shouting in the silent town.
+quotation	pericles:19:10	pericles:19:10	Which speech contains "Ay, she quickly pooped him; she made him roast-meat"?
+paraphrase	pericles:7:54	pericles:7:54	Who resolves to rise to honour that day or suffer another misfortune?
+paraphrase	pericles:23:77	pericles:23:77	Who tentatively promises to find a woman a position if possible?
+multiple	pericles:7:54;pericles:23:77	pericles:7:54,pericles:23:77	Find the prince's determination to rise and Boult's cautious offer of a placement.
+quotation	r_and_j:14:41	r_and_j:14:41	Which speech contains "This day's black fate on more days doth depend;"?
+paraphrase	r_and_j:5:15	r_and_j:5:15	Who compares wasting time to burning lamps in sunlight?
+paraphrase	r_and_j:20:2	r_and_j:20:2	How will the servant screen prospective cooks by observing their fingers?
+multiple	r_and_j:5:15;r_and_j:20:2	r_and_j:5:15,r_and_j:20:2	Find the comparison of delay to daylight lamps and the servant's test of a cook's skill.
+quotation	rich_ii:11:30	rich_ii:11:30	Which speech contains "So far be mine, my most redoubted lord, As"?
+paraphrase	rich_ii:5:1	rich_ii:5:1	Who hopes to spend his last breath advising an impulsive young ruler?
+paraphrase	rich_ii:15:17	rich_ii:15:17	Which duke insists on examining a written document regardless of who else sees it?
+multiple	rich_ii:5:1;rich_ii:15:17	rich_ii:5:1,rich_ii:15:17	Find the dying man's wish to advise the king and York's insistence on inspecting a document.
+quotation	rich_iii:12:12	rich_iii:12:12	Which speech contains "Than my Lord Hastings no man might be bolder;"?
+paraphrase	rich_iii:3:99	rich_iii:3:99	Who announces that the sovereign summons a lady, a grace and several noblemen?
+paraphrase	rich_iii:19:66	rich_iii:19:66	Which king describes the highest symbol of worldly glory in terms of imperial honour?
+multiple	rich_iii:3:99;rich_iii:19:66	rich_iii:3:99,rich_iii:19:66	Find Catesby's summons to the court and Richard's description of the height of honour.
+quotation	t_night:12:9	t_night:12:9	Which speech contains "I will prove it legitimate, sir, upon the oaths"?
+paraphrase	t_night:5:78	t_night:5:78	Who swears that the identity she performs differs from who she really is?
+paraphrase	t_night:16:9	t_night:16:9	Which supposed clergyman announces a visit to a supposedly insane Malvolio?
+multiple	t_night:5:78;t_night:16:9	t_night:5:78,t_night:16:9	Find the denial of a performed identity and the introduction of the curate visiting Malvolio.
+quotation	taming:8:45	taming:8:45	Which speech contains "Welcome, you;--how now, you;-- what, you;--fellow, you;--and thus much"?
+paraphrase	taming:4:45	taming:4:45	Who sees no obstacle in the report that his prospective bride is a quarrelsome nag?
+paraphrase	taming:12:25	taming:12:25	Who invites someone to verify the truth after a joke provoked jealousy?
+multiple	taming:4:45;taming:12:25	taming:4:45,taming:12:25	Find Petruchio dismissing a scold's reputation and explaining the jealousy caused by earlier amusement.
+quotation	tempest:4:41	tempest:4:41	Which speech contains "A most ridiculous monster, to make a wonder of"?
+paraphrase	tempest:2:101	tempest:2:101	Who compares opening one's eyes to raising fringed drapes?
+paraphrase	tempest:8:26	tempest:8:26	Who says he summoned spirits from confinement to perform his imaginings?
+multiple	tempest:2:101;tempest:8:26	tempest:2:101,tempest:8:26	Locate Prospero's metaphor for eyelids and his explanation of the performers' magical origins.
+quotation	timon:9:8	timon:9:8	Which speech contains "You cannot make gross sins look clear: To revenge"?
+paraphrase	timon:2:8	timon:2:8	Who refuses hospitality and says he came to be thrown outside?
+paraphrase	timon:13:97	timon:13:97	Who asks Timon what in the world most resembles his sycophants?
+multiple	timon:2:8;timon:13:97	timon:2:8,timon:13:97	Find the guest who prefers expulsion and the question comparing flatterers with other things.
+quotation	titus:8:14	titus:8:14	Which speech contains "For love of her that's gone, Perhaps she cull'd"?
+paraphrase	titus:2:6	titus:2:6	Who promises to demonstrate courage despite having little skill?
+paraphrase	titus:12:10	titus:12:10	Who offers to spare and feed a child if satisfied with the father's testimony?
+multiple	titus:2:6;titus:12:10	titus:2:6,titus:12:10	Find Chiron's challenge about daring and Lucius's conditional promise to care for a child.
+quotation	troilus:11:12	troilus:11:12	Which speech contains "This is the most despiteful gentle greeting, The noblest"?
+paraphrase	troilus:5:8	troilus:5:8	Who curses a stupid lord with a Greek pestilence and a canine insult?
+paraphrase	troilus:17:11	troilus:17:11	Who makes a musical pun about a woman's clef and reputation?
+multiple	troilus:5:8;troilus:17:11	troilus:5:8,troilus:17:11	Find the insult about a beef-witted lord and the joke about singing a woman by her clef.
+quotation	two_gent:11:53	two_gent:11:53	Which speech contains "My ears are stopt and cannot hear good news,"?
+paraphrase	two_gent:4:24	two_gent:4:24	Who asks how staring at a woman could reveal her identity to someone unfamiliar with her?
+paraphrase	two_gent:14:52	two_gent:14:52	Who declares that her love lies buried in a man's grave?
+multiple	two_gent:4:24;two_gent:14:52	two_gent:4:24,two_gent:14:52	Find Valentine's puzzle about recognition by gazing and Silvia's burial metaphor for love.
+quotation	win_tale:12:50	win_tale:12:50	Which speech contains "I was promised them against the feast; but they"?
+paraphrase	win_tale:3:29	win_tale:3:29	Who orders a boy removed and forbidden to approach a woman?
+paraphrase	win_tale:12:234	win_tale:12:234	Who hopes his miserable predicament will not cost him his skin?
+multiple	win_tale:3:29;win_tale:12:234	win_tale:3:29,win_tale:12:234	Find the king's order to take the child away and the clown's fear of being flayed.
+cross	macbeth:9:20;hamlet:8:19	macbeth:9:20	Who murders sleep, and who wonders what dreams may follow death?
+cross	merchant:18:50;macbeth:20:59	merchant:18:50,macbeth:20:59	Where is mercy compared with gentle rain and revenge with medicine for grief?
+cross	as_you:10:31;macbeth:25:5	as_you:10:31	Which two speeches portray human life as a stage and a poor player strutting on it?
+cross	othello:9:71;m_wives:14:63	othello:9:71,m_wives:14:63	Who calls jealousy a green-eyed monster, and who prescribes prayer for Ford's jealousy?
+cross	j_caesar:9:30;hen_v:20:10	j_caesar:9:30	Who asks Romans for their ears and who addresses a happy few as a band of brothers?
+cross	hamlet:4:27;rich_iii:1:1	hamlet:4:27,rich_iii:1:1	Find Denmark's rottenness and the winter of discontent transformed by the sun of York.
+cross	t_night:1:1;dream:1:24	t_night:1:1	Who wants to overdose on music as love's food, and who says true love never runs smoothly?
+cross	macbeth:8:16;tempest:8:33		Which speaker sees a dagger he cannot clutch and which says the actors were spirits melted into air?
+cross	j_caesar:2:38;hamlet:10:9	hamlet:10:9	Who tells Brutus the fault lies in ourselves rather than the stars, and who says thoughtless words cannot reach heaven?
+cross	rich_iii:24:2,rich_iii:24:4;hen_iv_2:15:39	rich_iii:24:2,hen_iv_2:15:39	Which king cries out for a horse in exchange for his kingdom and which asks where he swooned?
+cross	r_and_j:9:6;two_gent:14:52	r_and_j:9:6,two_gent:14:52	Which lover calls a name her enemy and which says her love is buried in a grave?
+cross	timon:9:8;macbeth:20:59	timon:9:8,macbeth:20:59	Compare the senator who denies that revenge is valour with the prince who proposes revenge as a cure.

@@ -1,0 +1,10 @@
+[package]
+name = "tachikoma-blackboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tachikoma-core.workspace = true
+chrono.workspace = true
+uuid.workspace = true
