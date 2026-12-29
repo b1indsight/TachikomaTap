@@ -39,8 +39,8 @@ fn best_first(blocks: &mut [Block]) {
 }
 
 impl Response {
-    /// Apply one global cutoff before parent expansion. Coverage and model
-    /// logits have no shared scale, so take one hit per tier per round.
+    /// Apply one global cutoff before parent expansion. Model queries
+    /// supply notes separately because coverage and logits have no shared scale.
     pub(super) fn select(&mut self, notes: Option<Vec<Block>>, limit: usize) {
         best_first(&mut self.blocks);
         if let Some(mut notes) = notes {
@@ -119,8 +119,7 @@ pub(super) async fn ranked(
     terms: &[String],
 ) -> Result<Response, MemoryError> {
     use MemoryError::{Inference, InvalidRoute, Store};
-    let lexical_only = query.mode == "lexical_bm25" && !query.rerank;
-    if lexical_only && (models.is_none() || query.top_k > POOL) {
+    if query.lexical_only() && (models.is_none() || query.top_k > POOL) {
         let blocks = store
             .search(
                 &query.namespace,

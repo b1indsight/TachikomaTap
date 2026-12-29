@@ -188,7 +188,7 @@ All three models load directly into the `tachikoma-tap` server process at startu
 | `blackboard_delete` | Delete a short-term entry | `namespace`, `session_id`, `topic`, `key`, `expected_version?` | `deleted`, `session_cursor` |
 | `blackboard_flush` | Manually trigger auto-summarization for a session | `namespace`, `session_id`, `topics[]?` | `job_id`, `entries_captured` |
 | `memory_save` | Directly ingest a text or multimodal document | `namespace`, `source_id`, `title`, `agent_id`, `content`, `attachments[]?`, `tags[]?`, `metadata?`, `valid_from?` | `job_id`, `document_id`, `status` |
-| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality`, `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank`, `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
+| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
 | `memory_delete` | Remove a long-term document and its chunks | `namespace`, `document_id?`, `source_id?` | `deleted_documents`, `deleted_chunks` |
 | `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `error?` |
 

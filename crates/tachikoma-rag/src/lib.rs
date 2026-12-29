@@ -5,7 +5,7 @@ mod retrieve;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, Tier, words,
+    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, words,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
@@ -121,10 +121,7 @@ impl Memory {
                 retrieve::ranked(self.store.as_ref(), self.models.clone(), &query, &terms);
             match query.scope {
                 Scope::ShortTerm => {
-                    if query.mode != "lexical_bm25"
-                        || query.rerank
-                        || !query.filters.metadata.is_empty()
-                    {
+                    if !query.lexical_only() || !query.filters.metadata.is_empty() {
                         return Err(InvalidRoute(
                             "Live-only queries require lexical_bm25 without reranking or metadata filters",
                         ));
@@ -137,7 +134,11 @@ impl Memory {
                     let live = async { Ok(self.board.search(&query.namespace, id, &terms)) };
                     let (ranked, live) = tokio::try_join!(biased; durable, live)?;
                     response = ranked;
-                    notes = Some(live);
+                    if query.lexical_only() {
+                        response.blocks.extend(live);
+                    } else {
+                        notes = Some(live);
+                    }
                 }
             }
         }
@@ -181,9 +182,9 @@ async fn format_context(
     };
     let mut context = String::new();
     for block in selected.into_iter().rev() {
-        let (tier, parent_attributes, body) = match block.tier {
-            Tier::ShortTerm => ("short_term", String::new(), &block.content),
-            Tier::LongTerm => {
+        let (tier, parent_attributes, body) = match block.parent_id() {
+            None => ("short_term", String::new(), &block.content),
+            Some(parent_id) => {
                 let parent = block
                     .parent_revision
                     .and_then(|id| parents.get(&id))
@@ -191,10 +192,7 @@ async fn format_context(
                 (
                     "long_term",
                     format!(
-                        r#" parent_id="{}" heading="{}""#,
-                        block
-                            .parent_id
-                            .ok_or_else(|| anyhow::anyhow!("Missing parent ID"))?,
+                        r#" parent_id="{parent_id}" heading="{}""#,
                         escape(&parent.title)
                     ),
                     &parent.content,

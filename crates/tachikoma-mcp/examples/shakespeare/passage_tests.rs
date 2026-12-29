@@ -101,11 +101,21 @@ async fn scenario() -> Result<()> {
     let both = client.call("memory_query", query.clone()).await?;
     ensure!(both["blocks"].as_array().unwrap().len() == 2);
     ensure!(both["formatted_context"] == context);
-    query["query"] = json!("unavailable");
+    // Include two children with different fusion scores. A degraded
+    // listwise pass must leave the complete pre-rerank ordering intact.
+    query["query"] = json!("sleep unavailable");
+    query["rerank"] = json!(false);
+    let fused = client.call("memory_query", query.clone()).await?;
+    ensure!(
+        fused["blocks"].as_array().unwrap().len() == 2
+            && fused["trace"]["scene:1"]["fusion_score"].is_number()
+    );
+    query["rerank"] = json!(true);
     let fallback = client.call("memory_query", query.clone()).await?;
     ensure!(
         fallback["degradation_reason"] == "reranker_unavailable" && fallback["degraded"] == true
     );
+    ensure!(fallback["blocks"] == fused["blocks"] && fallback["trace"] == fused["trace"]);
 
     let error = client
         .save_document(scene("changed", "failure"))
@@ -274,7 +284,7 @@ async fn dual_tier_hybrid_query() -> Result<()> {
 
     let mut query = json!({
         "namespace":"shakespeare","session_id":"reading","scope":"both",
-        "mode":"hybrid","query_modality":"text","query":"sleep",
+        "mode":"hybrid","query":"sleep",
         "filters":{"metadata":{"play":"Hamlet"}},"top_k":2,"rerank":true
     });
     let result = reader.call("memory_query", query.clone()).await?;
@@ -282,6 +292,7 @@ async fn dual_tier_hybrid_query() -> Result<()> {
     ensure!(blocks.len() == 2 && result["degraded"] == false);
     let (note, best) = (&blocks[0], &blocks[1]);
     ensure!(note["content"] == super::NOTE && note["tier"] == "short_term");
+    ensure!(note.get("parent_id").is_none());
     ensure!(best["tier"] == "long_term" && best["passage_id"] == "scene:2");
     ensure!(best["parent_id"] == receipt["document_id"] && best["doc_id"] == best["parent_id"]);
     let trace = &result["trace"];

@@ -99,7 +99,6 @@ impl BlackboardStore for Blackboard {
                 let matches = terms.iter().filter(|term| tokens.contains(term)).count();
                 (matches > 0).then(|| Block {
                     parent_revision: None,
-                    parent_id: None,
                     heading_path: None,
                     tier: Tier::ShortTerm,
                     passage_id: note.entry_id.to_string(),

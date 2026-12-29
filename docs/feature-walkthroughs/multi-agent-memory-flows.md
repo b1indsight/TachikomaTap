@@ -18,8 +18,10 @@ port. The full-system prerequisites below apply only to the planned flows.
    for `sleep perchance`, Macbeth for `murder sleep` and Romeo and Juliet
    for `rose sweet`. The highest-scoring block appears last in the context.
 3. A combined search shows the live note and two saved passages with tier
-   labels. A metadata filter selects only Macbeth. An unrelated word and a
-   different namespace return no hits. Hybrid routing is rejected.
+   labels. Searching both tiers for `sleep` with one slot returns the note
+   at its raw score of 1. A metadata filter selects only Macbeth with
+   `query_modality` and `rerank` omitted. An unrelated word and a different
+   namespace return no hits. Hybrid routing is rejected.
 4. After the daemon restarts, both clients reconnect. The blackboard starts
    at cursor 0 and all three searches still pass before any new writes.
    Saving Hamlet again yields one hit. Replacing it under the same source
@@ -127,7 +129,9 @@ without downloading models.
    Omitting the required session fails routing.
 3. Inject an encoder failure or malformed vector. Observe BM25 evidence and
    explicit degradation in hybrid mode and `INFERENCE_ERROR` in vector mode.
-   Failure of both model stages preserves the lexical hit and both reasons.
+   Compare a failed rerank with reranking disabled. Both candidates retain
+   their scores, ordering and fusion evidence. Failure of both model stages
+   preserves the lexical hit and both reasons.
 4. Replace the scene between lexical and vector search. The reader gets a
    storage error and can retry without consuming mixed-revision evidence.
 

@@ -235,8 +235,12 @@ revision that disappears before parent expansion, fail the query with
 stable `parent_id` equals `doc_id` in long-term blocks and context. Live
 notes have no parent.
 
-Each tier sorts by decreasing score, breaking ties by passage ID. For
-`both`, take durable rank 1, live rank 1, durable rank 2, live rank 2
+Plain `lexical_bm25` without reranking pools both tiers by raw score.
+A note with full coverage can win the only slot over a BM25 hit below 1.
+Break score ties by passage ID.
+
+For vector, hybrid or reranked requests with `scope: "both"`, sort each
+tier separately, then take durable rank 1, live rank 1, durable rank 2, live rank 2
 and so on, skipping exhausted lists. Stop at one global `top_k` and
 return the selected child hits best last. A combined block's `score` is
 `1 / (60 + merged rank)`, counting from one. Its passage trace retains
