@@ -5,8 +5,13 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tachikoma_core::{Embedder, Reranker, TextModels};
+use tokio::sync::Notify;
 
-struct Fixture;
+#[derive(Default)]
+struct Fixture {
+    encoding: Notify,
+    resume: Notify,
+}
 
 fn direction(index: usize) -> Vec<f32> {
     let mut vector = vec![0.0; 768];
@@ -34,14 +39,25 @@ impl Embedder for Fixture {
             .collect())
     }
 
-    fn query(&self, _: &str) -> Result<Vec<f32>> {
+    fn query(&self, text: &str) -> Result<Vec<f32>> {
+        ensure!(!text.contains("offline"), "injected query failure");
+        if text.contains("malformed") {
+            return Ok(vec![f32::NAN; 768]);
+        }
+        if text == "sleep replace" {
+            self.encoding.notify_one();
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.resume.notified())
+                    .await
+            })?;
+        }
         Ok(direction(0))
     }
 }
 
 impl Reranker for Fixture {
     fn rerank(&self, query: &str, candidates: Vec<&str>) -> Result<Vec<f64>> {
-        ensure!(query != "unavailable", "injected reranker failure");
+        ensure!(!query.contains("unavailable"), "injected reranker failure");
         Ok(candidates
             .iter()
             .map(|s| if s.contains("dream") { 1.0 } else { 0.0 })
@@ -60,7 +76,7 @@ fn scene(a: &str, b: &str) -> Value {
 
 async fn scenario() -> Result<()> {
     let db = Cluster::start()?;
-    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture))).await?;
+    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
     let client = Client::connect(&daemon.url).await?;
     let original = scene("To sleep", "perchance to dream");
     let receipt = client.save_document(original.clone()).await?;
@@ -85,11 +101,21 @@ async fn scenario() -> Result<()> {
     let both = client.call("memory_query", query.clone()).await?;
     ensure!(both["blocks"].as_array().unwrap().len() == 2);
     ensure!(both["formatted_context"] == context);
-    query["query"] = json!("unavailable");
+    // Include two children with different fusion scores. A degraded
+    // listwise pass must leave the complete pre-rerank ordering intact.
+    query["query"] = json!("sleep unavailable");
+    query["rerank"] = json!(false);
+    let fused = client.call("memory_query", query.clone()).await?;
+    ensure!(
+        fused["blocks"].as_array().unwrap().len() == 2
+            && fused["trace"]["scene:1"]["fusion_score"].is_number()
+    );
+    query["rerank"] = json!(true);
     let fallback = client.call("memory_query", query.clone()).await?;
     ensure!(
         fallback["degradation_reason"] == "reranker_unavailable" && fallback["degraded"] == true
     );
+    ensure!(fallback["blocks"] == fused["blocks"] && fallback["trace"] == fused["trace"]);
 
     let error = client
         .save_document(scene("changed", "failure"))
@@ -120,6 +146,7 @@ async fn scenario() -> Result<()> {
     client.save_document(changed).await?;
     ensure!(client.call("memory_query", lexical("sleep", 5)).await?["blocks"] == json!([]));
     let result = client.call("memory_query", vector).await?;
+    ensure!(result["blocks"][0]["parent_id"] == receipt["document_id"]);
     ensure!(
         result["blocks"].as_array().unwrap().len() == 1
             && result["blocks"][0]["content"] == "slings"
@@ -165,4 +192,187 @@ async fn check_heading_and_overlap(client: &Client) -> Result<()> {
 #[tokio::test]
 async fn atomic_replacement_and_reranking_before_cutoff() -> Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(30), scenario()).await?
+}
+
+#[tokio::test]
+async fn query_inference_failures() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
+    let client = Client::connect(&daemon.url).await?;
+    client
+        .save_document(scene("To sleep", "perchance to dream"))
+        .await?;
+
+    // A model error or invalid output used to masquerade as a database failure.
+    for text in ["sleep offline", "sleep malformed"] {
+        let mut query = lexical(text, 1);
+        query["mode"] = json!("vector");
+        let error = client.rejection("memory_query", query.clone()).await?;
+        ensure!(error["code"] == "INFERENCE_ERROR", "{error}");
+        query["mode"] = json!("hybrid");
+        let result = client.call("memory_query", query).await?;
+        let trace = &result["trace"]["scene:1"];
+        ensure!(
+            result["degraded"] == true && result["degradation_reason"] == "embedding_unavailable"
+        );
+        ensure!(
+            trace["lexical_rank"] == 1
+                && trace["vector_rank"].is_null()
+                && trace["fusion_score"].is_null()
+                && result["blocks"][0]["score"] == trace["lexical_score"]
+        );
+    }
+
+    let mut query = lexical("sleep offline unavailable", 1);
+    query["mode"] = json!("hybrid");
+    query["rerank"] = json!(true);
+    let result = client.call("memory_query", query).await?;
+    ensure!(
+        result["degradation_reasons"] == json!(["embedding_unavailable", "reranker_unavailable"])
+    );
+    ensure!(result["blocks"][0]["passage_id"] == "scene:1");
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn hybrid_rejects_mixed_revisions() -> Result<()> {
+    let db = Cluster::start()?;
+    let fixture = Arc::new(Fixture::default());
+    let daemon = Daemon::with_models(&db.database(), Some(fixture.clone())).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let writer = Client::connect(&daemon.url).await?;
+    writer.save_document(scene("To sleep", "old")).await?;
+    // Pause between searches. The new second child wins, so checking only
+    // the selected parent's revision would leak mixed evidence in trace.
+    let mut query = lexical("sleep replace", 1);
+    query["mode"] = json!("hybrid");
+    query["rerank"] = json!(true);
+    let replace = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.encoding.notified(),
+        )
+        .await?;
+        writer.save_document(scene("new", "dream")).await?;
+        fixture.resume.notify_one();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (error, ()) = tokio::try_join!(client.rejection("memory_query", query), replace)?;
+    ensure!(error["code"] == "STORAGE_ERROR");
+    writer.close().await?;
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn dual_tier_hybrid_query() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let reader = Client::connect(&daemon.url).await?;
+    super::share_note(&client, &reader).await?;
+    let receipt = client
+        .save_document(scene("To sleep", "perchance to dream"))
+        .await?;
+    let mut distractor = scene("sleep", "dream");
+    distractor["source_id"] = json!("other");
+    distractor["metadata"]["play"] = json!("Macbeth");
+    client.save_document(distractor).await?;
+
+    let mut query = json!({
+        "namespace":"shakespeare","session_id":"reading","scope":"both",
+        "mode":"hybrid","query":"sleep",
+        "filters":{"metadata":{"play":"Hamlet"}},"top_k":2,"rerank":true
+    });
+    let result = reader.call("memory_query", query.clone()).await?;
+    let blocks = result["blocks"].as_array().unwrap();
+    ensure!(blocks.len() == 2 && result["degraded"] == false);
+    let (note, best) = (&blocks[0], &blocks[1]);
+    ensure!(note["content"] == super::NOTE && note["tier"] == "short_term");
+    ensure!(note.get("parent_id").is_none());
+    ensure!(best["tier"] == "long_term" && best["passage_id"] == "scene:2");
+    ensure!(best["parent_id"] == receipt["document_id"] && best["doc_id"] == best["parent_id"]);
+    let trace = &result["trace"];
+    ensure!(trace.as_object().unwrap().len() == 3);
+    ensure!(trace["scene:1"]["lexical_rank"] == 1 && trace["scene:1"]["vector_rank"] == 1);
+    ensure!(trace["scene:2"]["rerank_score"] == 1.0 && trace["scene:2"]["tier_rank"] == 1);
+    ensure!(trace[note["passage_id"].as_str().unwrap()]["tier_score"] == 1.0);
+    ensure!(best["score"] == json!(1.0 / 61.0) && note["score"] == json!(1.0 / 62.0));
+    let context = result["formatted_context"].as_str().unwrap();
+    ensure!(context.contains(&format!("parent_id={}", best["doc_id"])));
+    ensure!(
+        context.starts_with(r#"<memory_block tier="short_term""#)
+            && context
+                .trim_end()
+                .ends_with("To sleep\nperchance to dream</memory_block>")
+    );
+
+    query["top_k"] = json!(1);
+    ensure!(reader.call("memory_query", query.clone()).await?["blocks"] == json!([best]));
+    query["top_k"] = json!(3);
+    query["query"] = json!("sleep offline");
+    let fallback = reader.call("memory_query", query.clone()).await?;
+    ensure!(
+        fallback["degradation_reason"] == "embedding_unavailable"
+            && fallback["blocks"][0]["tier"] == "short_term"
+            && fallback["blocks"][1]["passage_id"] == "scene:1"
+            && fallback["trace"]["scene:1"]["rerank_score"] == 0.0
+    );
+    query["query"] = json!("sleep");
+    query["session_id"] = json!("other");
+    let isolated = reader.call("memory_query", query.clone()).await?;
+    let hits = isolated["blocks"].as_array().unwrap();
+    ensure!(hits.len() == 2 && hits.iter().all(|hit| hit["source"] == "scene"));
+    query["session_id"] = json!("reading");
+    query["namespace"] = json!("other");
+    let empty = reader.call("memory_query", query.clone()).await?;
+    ensure!(empty["blocks"] == json!([]) && empty["trace"] == json!({}));
+    query["session_id"] = Value::Null;
+    ensure!(reader.rejection("memory_query", query).await?["code"] == "INVALID_QUERY_ROUTING");
+    reader.close().await?;
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn lexical_ties_keep_numeric_positions_across_limits_and_model_profiles() -> Result<()> {
+    let db = Cluster::start()?;
+    // The model profile used to widen the BM25 pool and re-sort tied
+    // children by string ID, letting scene:10 displace scene:2.
+    let passage = "sleep";
+    let spans: Vec<_> = (1..=12)
+        .map(|i| json!({"end": i * (passage.len() + 1) - 1, "metadata":{}}))
+        .collect();
+    let document = json!({
+        "namespace":"shakespeare", "agent_id":"reader", "source_id":"scene",
+        "title":"Hamlet", "content":([passage; 12].join("\n")), "spans":spans
+    });
+
+    let fixture: Arc<dyn TextModels> = Arc::new(Fixture::default());
+    for models in [Some(fixture), None] {
+        let daemon = Daemon::with_models(&db.database(), models).await?;
+        let client = Client::connect(&daemon.url).await?;
+        client.save_document(document.clone()).await?;
+        for limit in [2, 10, 12, 51] {
+            let mut query = lexical(passage, limit);
+            query["scope"] = json!("both");
+            query["session_id"] = json!("reading");
+            let response = client.call("memory_query", query).await?;
+            let positions: Vec<_> = response["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .map(|hit| hit["position"].as_u64().unwrap())
+                .collect();
+            assert_eq!(positions, (1..=limit.min(12) as u64).collect::<Vec<_>>());
+        }
+        client.close().await?;
+        daemon.stop().await?;
+    }
+    db.stop()
 }

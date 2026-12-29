@@ -137,12 +137,25 @@ pub struct Query {
     pub session_id: Option<String>,
     pub scope: Scope,
     pub mode: String,
+    #[serde(default = "text_modality")]
     pub query_modality: String,
     pub query: Option<String>,
     #[serde(default)]
     pub filters: Filters,
     pub top_k: usize,
+    #[serde(default)]
     pub rerank: bool,
+}
+
+impl Query {
+    /// Plain BM25 keeps the demo's raw-score ordering across both tiers.
+    pub fn lexical_only(&self) -> bool {
+        self.mode == "lexical_bm25" && !self.rerank
+    }
+}
+
+fn text_modality() -> String {
+    "text".into()
 }
 
 #[derive(Serialize)]
@@ -152,7 +165,10 @@ pub enum Tier {
     LongTerm,
 }
 
+// Generate the stored fields separately so serialization can add the
+// computed parent ID without maintaining another copy of the field list.
 #[derive(Serialize)]
+#[serde(remote = "Self")]
 pub struct Block {
     /// Pin parent reads to the save that produced this hit. Live notes have no parent.
     #[serde(skip)]
@@ -167,6 +183,31 @@ pub struct Block {
     pub source: String,
     pub content: String,
     pub score: f64,
+}
+
+impl Block {
+    /// The document is currently the only durable parent. Live notes have none.
+    pub fn parent_id(&self) -> Option<Uuid> {
+        matches!(self.tier, Tier::LongTerm).then_some(self.doc_id)
+    }
+}
+
+impl Serialize for Block {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Hit<'a> {
+            #[serde(flatten, with = "Block")]
+            block: &'a Block,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parent_id: Option<Uuid>,
+        }
+
+        Hit {
+            block: self,
+            parent_id: self.parent_id(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
