@@ -7,7 +7,7 @@ speech Recall@5 slipped from 72.92% to 72.29% with the new index.
 
 The tables below retain the original measurements and judgments.
 [Verify the evidence and replay the rankings](evidence.md) for independent
-sentence judgments, their effect on two questions and the rerun procedure.
+sentence judgments, their effect on three questions and the rerun procedure.
 
 ## Indexing the heading path
 

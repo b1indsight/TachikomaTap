@@ -3,13 +3,45 @@
 import csv
 import hashlib
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
 
-from benchmark import inventory, labels, rows
-from prepare import DATA, corpus
+from benchmark import PER_PLAY, inventory, labels, rows
+from prepare import DATA, REPOS, corpus
 from score import CUTOFFS, ROUTES, quality, revisions, score_hits
+
+
+def check_archive(historical, hashes):
+    """Require the full historical inventory before loading XML or checking scores."""
+    pins = {
+        key: hashes[key] for key in ("questions.tsv", "plays.sha256", "models.sha256")
+    }
+    if historical.get("revisions") != pins or historical.get("models") != REPOS:
+        raise ValueError("Missing or changed published inputs")
+    summaries = historical.get("summary", {})
+    if not historical.get("coverage") or summaries.keys() != set(ROUTES):
+        raise ValueError("Missing coverage or incorrect route inventory")
+    for route, summary in summaries.items():
+        groups = summary.get("by_type", {})
+        if groups.keys() != {*PER_PLAY, "cross"}:
+            raise ValueError(f"Incorrect question types for {route}")
+        context = summary.get("context_at_5", {})
+        if not {"parent_count", "parent_coverage", "median_bytes"} <= context.keys():
+            raise ValueError(f"Incomplete context summary for {route}")
+        # IDs cannot reconstruct byte counts or latency. Require valid recorded
+        # values here and verify their provenance separately with the trace.
+        measurements = [context["median_bytes"]]
+        for group in [summary.get("overall", {}), *groups.values()]:
+            if not {"n", *map(str, CUTOFFS)} <= group.keys():
+                raise ValueError(f"Incomplete quality summary for {route}")
+            measurements.extend([group.get("p50_ms"), group.get("p95_ms")])
+        if any(
+            type(v) not in (float, int) or not math.isfinite(v) or v < 0
+            for v in measurements
+        ):
+            raise ValueError(f"Missing or invalid measurement for {route}")
 
 
 def check_quality(results, historical):
@@ -27,8 +59,7 @@ def replay(directory):
     """Reconstruct answers from XML and return only ranking-derived results."""
     historical = json.loads((directory / "summary.json").read_text())
     hashes = revisions()
-    if not historical["revisions"].items() <= hashes.items():
-        raise ValueError("Published source or question order changed")
+    check_archive(historical, hashes)
     speeches, _, counts = inventory(corpus(DATA))
     if dict(counts) != historical["coverage"]:
         raise ValueError("Published corpus counts changed")

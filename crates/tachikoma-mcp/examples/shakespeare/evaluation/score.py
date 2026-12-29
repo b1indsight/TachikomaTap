@@ -8,6 +8,7 @@ import statistics
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from itertools import zip_longest
 from pathlib import Path
 
 from benchmark import first_sentence, inventory, labels, supports, verified_sections
@@ -23,22 +24,36 @@ def check_hits(hits, speeches):
         raise ValueError("Too many hits")
     for hit in hits:
         key = hit["passage_id"]
-        if key not in speeches or any(
-            hit.get(field) != value for field, value in speeches[key].items()
-        ):
+        if key not in speeches:
+            raise ValueError(f"Unknown citation: {key}")
+        expected = speeches[key]
+        actual = {field: hit.get(field) for field in expected}
+        # Python equality treats 1, 1.0 and True as interchangeable, even
+        # inside nested metadata. Compare the types stored in the JSON trace.
+        if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise ValueError(f"Incorrect citation: {key}")
 
 
-def check_context(hits, context, parents):
+def check_context(hits, context, parents, documents=None):
     """Match every returned parent to the full source and best child, best last."""
+    if documents is None:
+        documents = {}
     best = {}
     for hit in hits:
-        best.setdefault(hit["source"], hit)
-    blocks = ET.fromstring("<root>" + context + "</root>")
+        source = hit["source"]
+        doc_id = documents.setdefault(source, hit["doc_id"])
+        if hit.get("tier") != "long_term" or hit["doc_id"] != doc_id:
+            raise ValueError(f"Inconsistent parent citation for {source}")
+        best.setdefault(source, hit)
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+    blocks = ET.fromstring("<root>" + context + "</root>", parser=parser)
+    if blocks.text:
+        raise ValueError("Unexpected text before parent context")
     for block, hit in zip(blocks, reversed(best.values()), strict=True):
         source = hit["source"]
         if (
-            len(block)
+            block.tail not in (None, "\n")
+            or len(block)
             or block.tag != "memory_block"
             or block.attrib["tier"] != "long_term"
             or block.attrib["source"] != source
@@ -51,23 +66,32 @@ def check_context(hits, context, parents):
     return len(context.encode("utf8"))
 
 
-def context_bytes(row, parents, control):
+def context_bytes(row, parents, control, documents=None):
     """Validate each server response and count its full UTF-8 context size."""
+    if documents is None:
+        documents = {}
     if row["route"] != "decomposed":
-        return check_context(row["hits"], row.pop("context"), parents)
+        return check_context(row["hits"], row.pop("context"), parents, documents)
     if "subqueries" not in row:
         # An intact prompt reuses the checked server response.
         if row["hits"] != control["hits"]:
             raise ValueError("Changed hits without a split")
         return control["context_bytes"]
 
-    received = []
-    size = 0
-    for call in row["subqueries"]:
-        size += check_context(call["hits"], call.pop("context"), parents)
-        received.extend(call["hits"])
-    if any(hit not in received for hit in row["hits"]):
-        raise ValueError("Merged hit missing from the server responses")
+    left, right = row["subqueries"]
+    size = sum(
+        check_context(call["hits"], call.pop("context"), parents, documents)
+        for call in (left, right)
+    )
+    # Independently replay decompose.rs::merge, including which occurrence
+    # supplied the score when the same passage appears in both responses.
+    merged = {}
+    for pair in zip_longest(left["hits"], right["hits"]):
+        for hit in pair:
+            if hit is not None:
+                merged.setdefault(hit["passage_id"], hit)
+    if row["hits"] != list(merged.values())[: max(CUTOFFS)]:
+        raise ValueError("Incorrect split ranking")
     return size
 
 
@@ -191,6 +215,8 @@ def score(root):
                 check_hits(call["hits"], speeches)
             routes[route][question] = row
 
+    # The benchmark never replaces a scene during a measured run.
+    documents = {}
     summary = {}
     print(
         "route K Hit Precision Recall MRR MAP nDCG StatementRecall ExtractRelevance p50_ms p95_ms"
@@ -200,7 +226,7 @@ def score(root):
             raise ValueError(f"Incomplete run: {route}")
         for question, row in routes[route].items():
             row["context_bytes"] = context_bytes(
-                row, parents, routes["hybrid_rerank"].get(question)
+                row, parents, routes["hybrid_rerank"].get(question), documents
             )
             row.update(gold[question])
             row.update(score_hits(row["hits"], gold[question], speeches))

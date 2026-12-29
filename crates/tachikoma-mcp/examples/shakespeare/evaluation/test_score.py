@@ -3,7 +3,7 @@
 import math
 import unittest
 
-from score import check_context, context_bytes, evaluate, score_hits
+from score import check_context, check_hits, context_bytes, evaluate, score_hits
 
 
 def speech(key):
@@ -23,13 +23,20 @@ def judgment(key):
     return {"text": f"{key}.", "relevant": True}
 
 
+def context_hit(key, score):
+    return {
+        "tier": "long_term",
+        "source": "s",
+        "doc_id": "d",
+        "passage_id": key,
+        "score": score,
+    }
+
+
 class EvaluationTest(unittest.TestCase):
     def test_context_requires_full_parent_once_with_best_citation(self):
         # Two scored children from one scene should yield one complete parent.
-        hits = [
-            {"source": "s", "doc_id": "d", "passage_id": key, "score": score}
-            for key, score in [("s:2", 1.0), ("s:1", 0.5)]
-        ]
+        hits = [context_hit("s:2", 1.0), context_hit("s:1", 0.5)]
         parents = {"s": ("Play", "first\nsecond")}
         context = (
             '<memory_block tier="long_term" doc_id="d" passage_id="s:2" '
@@ -38,19 +45,85 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(check_context(hits, context, parents), len(context.encode()))
         for invalid in (
             context * 2,
+            "extra" + context,
+            context + "extra",
             context.replace("first\n", ""),
             context.replace("s:2", "s:1"),
         ):
             with self.assertRaises(ValueError):
                 check_context(hits, invalid, parents)
 
-        # A shared parent travels in both responses even if the merge keeps one hit.
-        row = {
-            "route": "decomposed",
-            "hits": hits[:1],
-            "subqueries": [{"hits": hits, "context": context} for _ in range(2)],
-        }
-        self.assertEqual(context_bytes(row, parents, None), 2 * len(context.encode()))
+        for change in ({"tier": "short_term"}, {"doc_id": "other"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_context([hits[0], hits[1] | change], context, parents)
+
+    def test_split_requires_exact_round_robin_top_five(self):
+        # A higher score from the right call must not replace an earlier
+        # duplicate, and both calls can return the same complete parent.
+        parent = {"s": ("Play", "Text")}
+
+        def call(hits):
+            top = hits[0]
+            context = (
+                f'<memory_block tier="long_term" doc_id="{top["doc_id"]}" passage_id="{top["passage_id"]}" '
+                f'score="{top["score"]}" heading="Play" source="s">Text</memory_block>\n'
+            )
+            return {"hits": hits, "context": context}
+
+        left = [context_hit("a", 3), context_hit("b", 2), context_hit("c", 1)]
+        right = [
+            context_hit("d", 6),
+            context_hit("a", 5),
+            context_hit("e", 4),
+            context_hit("f", 3),
+        ]
+        expected = [left[0], right[0], left[1], left[2], right[2]]
+
+        def measure(merged):
+            return context_bytes(
+                {
+                    "route": "decomposed",
+                    "hits": merged,
+                    "subqueries": [call(left), call(right)],
+                },
+                parent,
+                None,
+            )
+
+        self.assertEqual(
+            measure(expected), sum(len(call(h)["context"]) for h in (left, right))
+        )
+        for invalid in (
+            [right[0], left[0], *expected[2:]],
+            [right[1], *expected[1:]],
+            [*expected[:-1], left[0]],
+            expected[:-1],
+            [*expected, right[-1]],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                measure(invalid)
+
+        # A matching document ID in the second XML block cannot legitimize
+        # a changed ID for the same scene across the two calls.
+        for item in right:
+            item["doc_id"] = "other"
+        with self.assertRaises(ValueError):
+            context_bytes(
+                {
+                    "route": "decomposed",
+                    "hits": expected,
+                    "subqueries": [call(left), call(right)],
+                },
+                parent,
+                None,
+            )
+
+    def test_position_is_an_integer(self):
+        # JSON floats and booleans otherwise compare equal to the integer 1.
+        reference = dict(speech("x"), position=1)
+        for position in (1.0, True):
+            with self.subTest(position=position), self.assertRaises(ValueError):
+                check_hits([dict(reference, position=position)], {"x": reference})
 
     def test_duplicate_alternative_and_missing_fact(self):
         # a and b support the same claim. The first sentence of b is off-topic.

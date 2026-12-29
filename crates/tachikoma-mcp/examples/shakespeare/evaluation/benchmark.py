@@ -9,6 +9,8 @@ from pathlib import Path
 
 from prepare import HERE, corpus
 
+PER_PLAY = {"quotation": 1, "paraphrase": 2, "multiple": 1}
+
 
 def verified_sections(root):
     """Compare every request, including headings, metadata and UTF-8 boundaries."""
@@ -152,13 +154,12 @@ def labels(speeches):
             ],
         }
 
-    expected = {"quotation": 1, "paraphrase": 2, "multiple": 1}
     if (
         witnesses
         or judgments
         or len(gold) != 160
         or len(play_counts) != 37
-        or any(count != expected for count in play_counts.values())
+        or any(count != PER_PLAY for count in play_counts.values())
     ):
         raise ValueError("Unexpected question or annotation inventory")
     return gold

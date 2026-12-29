@@ -186,7 +186,7 @@ question_number	passage_id	relevant	sentence
 147	win_tale:12:234	1	In some sort, sir: but though my case be a pitiful\none, I hope I shall not be flayed out of it.
 148	win_tale:3:29	1	Bear the boy hence; he shall not come about her;\nAway with him!
 148	win_tale:12:234	1	In some sort, sir: but though my case be a pitiful\none, I hope I shall not be flayed out of it.
-149	macbeth:9:20	1	Methought I heard a voice cry 'Sleep no more!
+149	macbeth:9:20	0	Methought I heard a voice cry 'Sleep no more!
 149	hamlet:8:19	0	To be, or not to be: that is the question:\nWhether 'tis nobler in the mind to suffer\nThe slings and arrows of outrageous fortune,\nOr to take arms against a sea of troubles,\nAnd by opposing end them?
 149	macbeth:9:22	1	Still it cried 'Sleep no more!' to all the house:\n'Glamis hath murder'd sleep, and therefore Cawdor\nShall sleep no more; Macbeth shall sleep no more.'
 150	merchant:18:50	1	The quality of mercy is not strain'd,\nIt droppeth as the gentle rain from heaven\nUpon the place beneath: it is twice blest;\nIt blesseth him that gives and him that takes:\n'Tis mightiest in the mightiest: it becomes\nThe throned monarch better than his crown;\nHis sceptre shows the force of temporal power,\nThe attribute to awe and majesty,\nWherein doth sit the dread and fear of kings;\nBut mercy is above this sceptred sway;\nIt is enthroned in the hearts of kings,\nIt is an attribute to God himself;\nAnd earthly power doth then show likest God's\nWhen mercy seasons justice.
@@ -206,7 +206,7 @@ question_number	passage_id	relevant	sentence
 156	tempest:8:33	0	You do look, my son, in a moved sort,\nAs if you were dismay'd: be cheerful, sir.
 157	j_caesar:2:38	0	Why, man, he doth bestride the narrow world\nLike a Colossus, and we petty men\nWalk under his huge legs and peep about\nTo find ourselves dishonourable graves.
 157	hamlet:10:9	1	My words fly up, my thoughts remain below:\nWords without thoughts never to heaven go.
-158	rich_iii:24:2	1	A horse!
+158	rich_iii:24:2	0	A horse!
 158	rich_iii:24:4	0	Slave, I have set my life upon a cast,\nAnd I will stand the hazard of the die:\nI think there be six Richmonds in the field;\nFive have I slain to-day instead of him.
 158	hen_iv_2:15:39	1	Doth any name particular belong\nUnto the lodging where I first did swoon?
 159	r_and_j:9:6	1	'Tis but thy name that is my enemy;\nThou art thyself, though not a Montague.

@@ -20,8 +20,10 @@ scripts/evaluate-shakespeare.sh --replay > target/replay.json &&
 ```
 
 [Replay](../../../crates/tachikoma-mcp/examples/shakespeare/evaluation/replay.py)
-checks the original manifest and question hashes, per-play counts and
-ordered rankings. It reconstructs the 800 ranked lists from the XML.
+requires the original model and manifest revisions, question hash, coverage
+and all five routes with overall and four per-type summaries. Missing
+measurements or incomplete summaries stop replay. It checks per-play counts
+and ordered rankings. It reconstructs the 800 ranked lists from the XML.
 It checks every overall and per-type quality metric at 1, 3 and 5 with
 the historical sentence labels, plus parent counts and potential parent
 coverage at five. The output records the ranking and annotation digests
@@ -51,11 +53,20 @@ sentence ends before the dreams passage. It earns no extract credit.
 
 The [sentence table](../../../crates/tachikoma-mcp/examples/shakespeare/evaluation/extracts.tsv#L189)
 pins the exact first sentence and a binary judgment for each labeled
-question and speech pair. A positive extract addresses at least one part
-of the question. Unlisted pairs get zero credit. The historical rule
+question and speech pair. A positive extract must contain the requested
+quotation or express the defining action or relationship for at least one
+part of the prompt. A citation can identify the speaker, but later lines
+cannot supply an action missing from the opening. A keyword alone earns
+no credit. Unlisted pairs get zero credit. The historical rule
 ends the sentence at the first period, question mark or exclamation mark
 followed by whitespace. It takes the whole fragment otherwise. Identical
 sentences retain the first citation. This is a sparse judgment set.
+
+Of the 214 judgments, 204 are positive. For question 149 the opening of
+`macbeth:9:20` stops at “Sleep no more!” before the voice names the murderer.
+For [question 158](rankings.tsv#L159), `rich_iii:24:2` opens with “A horse!”
+and only later offers a kingdom in exchange. Both openings score zero,
+while both speeches still support their respective facts.
 
 The new labels include two relevant openings outside the fixed passage
 gold sets, identified while auditing the published rankings. In question
@@ -65,12 +76,16 @@ judgments affect only extract relevance. They do not demonstrate an
 improvement in retrieval. The original `relevant_extracts` column remains
 available for historical verification.
 
-| Method | Historical @3 | Replay @3 | Historical @5 | Replay @5 |
-| --- | ---: | ---: | ---: | ---: |
-| Hybrid + Jina | 0.2542 | 0.2583 | 0.1629 | 0.1654 |
-| With splitting | 0.2771 | 0.2812 | 0.1716 | 0.1741 |
+| Extract relevance | Historical @1 | Replay @1 | Historical @3 | Replay @3 | Historical @5 | Replay @5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 0.4750 | 0.4688 | 0.1854 | 0.1833 | 0.1144 | 0.1131 |
+| Vector | 0.3375 | 0.3375 | 0.1552 | 0.1552 | 0.1081 | 0.1081 |
+| Hybrid | 0.4688 | 0.4625 | 0.2167 | 0.2146 | 0.1431 | 0.1406 |
+| Hybrid + Jina | 0.6625 | 0.6500 | 0.2542 | 0.2542 | 0.1629 | 0.1629 |
+| With splitting | 0.6188 | 0.6062 | 0.2771 | 0.2771 | 0.1716 | 0.1716 |
 
-All other overall scores match the [historical table](README.md#quality-by-cutoff).
+For both reranked methods the changes cancel at three and five. All other
+overall metrics match the [historical table](README.md#quality-by-cutoff).
 
 ## Verify actual responses
 
@@ -106,8 +121,12 @@ percentile from a trace reuses the original measurements.
 | retrieval.jsonl | `7c8fafad58d1caea330df502ca2ad21cd5696b65a480ded620e58f07842d24e4` |
 
 The [scorer](../../../crates/tachikoma-mcp/examples/shakespeare/evaluation/score.py)
-checks speech text, headings, line and speaker metadata, and verifies full
-parent contexts before crediting the selected parents. It matches original
+checks speech text, headings, typed positions, line and speaker metadata.
+Each source must have a consistent long-term document ID throughout the
+trace. Parent blocks must reproduce the original sections without unrelated
+text around them. For split queries the scorer alternates left then right at
+each rank, keeps the first occurrence of each speech and checks that the
+first five distinct hits match the recorded merge in full. It matches original
 lines at their labeled positions and checks every emitted sentence against
 its cited speech. Inspect `report.json` for each question's evidence,
 extract judgments, answers and scores. See the
