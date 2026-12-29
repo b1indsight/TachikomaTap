@@ -89,7 +89,8 @@ fps. Rust selects up to one frame per second. Only selected frames, their
 source indices, the source frame count and timing cross into Python. The
 embedding processor expands timestamps in the prompt and uses up to 140
 tokens per frame. The worker applies EXIF orientation, composites transparent
-pixels onto white and retains only RGB pixels. It resamples audio to
+pixels onto white and scales 16-bit grayscale PNGs across the full 8-bit
+range. It retains only RGB pixels. It resamples audio to
 mono 16 kHz. It pads 10 ms clips to 161 samples so the first analysis window
 is valid. Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 
@@ -98,7 +99,9 @@ is valid. Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 The verified `jina-reranker-v3.5` package (CC-BY-NC-4.0) bundles its
 Qwen3 backbone and projector in the same safetensors file. Both runtime
 paths pin the local modeling code and config hashes and reject a local
-`custom_generate` entry before loading any Jina implementation. The full path uses
+`custom_generate` entry before loading any Jina implementation. Both reject
+Qwen turn delimiters, end-of-text tokens and Jina embedding markers in the
+query or any candidate before formatting the prompt. The full path uses
 that revision's prompt and marker positions, checks the formatted token
 count and obtains cosine scores from one listwise forward pass. Split
 oversized batches at the caller or narrow the candidate set.
@@ -132,7 +135,10 @@ until the worker finishes. Either admission or enqueue can return `Busy`.
 
 The runtime reserves a configured workspace plus 17 MiB per outstanding
 request for media, text, container allocations and results. Before loading,
-it constructs model shapes on the PyTorch meta device and checks each
+it uses the pinned Transformers resolver for both standard single files and
+indexed shards. It rejects filename and configuration overrides, distributed
+checkpoints and adapters. Keep the local directories immutable during startup.
+The worker constructs model shapes on the PyTorch meta device and checks each
 safetensors package against them, allowing tied heads to share their source
 matrix. After loading it checks actual parameter and buffer sizes. This
 controls admission. Allocator overhead and peak activation memory depend on
@@ -141,12 +147,12 @@ the host and inputs. Size the workspace accordingly.
 Rust checks item counts separately from allocated buffer sizes. MIME, duration
 and frame limits apply before admission. The worker checks WebP canvas headers
 against the remaining pixel budget before opening the decoder. PNG chunks
-including those after pixel data must pass length and CRC checks. Each call
-allows 1 MiB total for PNG ancillary chunks and their inflated metadata.
+including those after pixel data must pass length and CRC checks. One request
+allows 16 million image pixels and 1 MiB of PNG ancillary chunks and inflated
+metadata. Document batches carry both remaining counts between dispatches.
 The worker caps decompression and discards text and profiles before Pillow
 opens the image. It checks sample values, visual token budgets and exact
-prompt lengths before the
-corresponding expensive operations. `ModelError` distinguishes
+prompt lengths before the corresponding expensive operations. `ModelError` distinguishes
 invalid input, overload (`Busy`), startup, worker, inference and output failures.
 Only explicit validation and decoder errors become `Invalid`. Unexpected
 Python exceptions during inference stay `Inference`. Callers own backoff and retry decisions.

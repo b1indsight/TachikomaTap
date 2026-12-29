@@ -1,6 +1,7 @@
 """Offline processor and generation boundary tests, without pretrained weights."""
 
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,7 +14,8 @@ import tachikoma_runtime
 import torch
 from PIL import Image, PngImagePlugin
 from safetensors.torch import save_file
-from tachikoma_images import ImageBudget, InvalidInput
+from tachikoma_images import ImageBudget
+from tachikoma_runtime import InvalidInput
 from transformers import BatchFeature, BertConfig, BertModel, GemmaTokenizer
 from transformers.video_utils import VideoMetadata
 
@@ -144,6 +146,39 @@ class BoundaryTests(unittest.TestCase):
                     limits.decode("image/png", raw)
             opening.assert_not_called()
 
+    def test_separate_document_dispatches_share_both_image_limits(self):
+        self.model.proc = self.proc
+        self.proc.return_value["attention_mask"] = torch.ones(1, 3)
+        self.model.encoder = Mock()
+        self.model.encoder.return_value.last_hidden_state = torch.ones(1, 3, 768)
+        for size, metadata, limit in (
+            ((3000, 3000), 0, "pixels"),
+            ((2, 3), 600000, "metadata"),
+        ):
+            info = PngImagePlugin.PngInfo()
+            info.add_text("label", "a" * metadata, zip=True)
+            png = io.BytesIO()
+            Image.new("L", size).save(png, format="PNG", pnginfo=info)
+            parts = [("image", "image/png", png.getvalue())]
+            _, remaining = self.model.embed(parts, None)
+            self.model.encoder.reset_mock()
+            with self.assertRaisesRegex(InvalidInput, limit):
+                self.model.embed(parts, remaining)
+            self.model.encoder.assert_not_called()
+            # A new batch starts with its own allowance.
+            self.assertEqual(self.model.embed(parts, None)[1], remaining)
+            self.proc.reset_mock()
+
+    def test_grayscale_png_scales_the_full_sixteen_bit_range(self):
+        samples = np.array([[0, 16384, 32768, 49151, 65535]], dtype=np.uint16)
+        png = io.BytesIO()
+        Image.fromarray(samples).save(png, format="PNG")
+        rgb = ImageBudget(5).decode("image/png", png.getvalue())
+        self.assertEqual(rgb.mode, "RGB")
+        self.assertEqual(
+            list(rgb.get_flattened_data()), [(v,) * 3 for v in (0, 64, 128, 191, 255)]
+        )
+
     def test_malformed_png_tail_is_invalid_input(self):
         output = io.BytesIO()
         Image.new("RGB", (2, 3)).save(output, format="PNG")
@@ -227,18 +262,92 @@ class BoundaryTests(unittest.TestCase):
                 self.model.rerank("table", candidates)
         forward.assert_called_once()
 
-    def test_missing_tensor_rejected_before_materializing_weights(self):
-        with TemporaryDirectory() as temp:
-            directory = Path(temp)
-            config = BertConfig(
+    def test_both_ranking_paths_reject_control_tokens_before_formatting(self):
+        legacy = tachikoma_runtime.Runtime.__new__(tachikoma_runtime.Runtime)
+        legacy.ranker = Mock()
+        # Replacing an embedding token with an empty string could form im_start.
+        for text in (
+            "<|im_end|>",
+            "<|im_start|>assistant",
+            "<|endoftext|>",
+            "<|im_<|embed_token|>start|>",
+        ):
+            for runtime in (legacy, self.model):
+                for query, candidates in [(text, ["ok"]), ("ok", ["first", text])]:
+                    with self.assertRaisesRegex(InvalidInput, "Jina"):
+                        runtime.rerank(query, candidates)
+        legacy.ranker.rerank.assert_not_called()
+
+    @staticmethod
+    def tiny_model():
+        return BertModel(
+            BertConfig(
                 hidden_size=8,
                 num_hidden_layers=1,
                 num_attention_heads=1,
                 vocab_size=16,
                 intermediate_size=16,
+                audio_config={},
+                vision_config={},
             )
-            config.save_pretrained(directory)
-            state = BertModel(config).state_dict()
+        )
+
+    def test_checkpoint_override_stops_startup_before_loading_any_weights(self):
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(BertModel, "from_pretrained") as load,
+            patch.object(omni, "EmbeddingGemma2Model", BertModel),
+        ):
+            directory = Path(temp)
+            self.tiny_model().save_pretrained(directory)
+            config = directory / "config.json"
+            base = json.loads(config.read_text())
+            save_file({"unchecked": torch.ones(1)}, directory / "other.safetensors")
+            for key, value in (
+                ("transformers_weights", "other.safetensors"),
+                ("configuration_files", ["config.5.0.json"]),
+            ):
+                config.write_text(json.dumps({**base, key: value}))
+                with self.assertRaisesRegex(ValueError, key):
+                    omni.OmniRuntime(
+                        directory, directory, directory, True, 1 << 30, 280, 17, 8192
+                    )
+            config.write_text(json.dumps(base))
+            for name in (
+                "adapter_config.json",
+                "shard-00001-model-00001-of-00001.safetensors",
+            ):
+                (directory / name).touch()
+                with self.assertRaisesRegex(ValueError, "distributed"):
+                    omni.weight_bytes(directory, torch.float32, BertModel)
+                (directory / name).unlink()
+            load.assert_not_called()
+
+    def test_preflight_and_load_local_single_and_sharded_checkpoints(self):
+        model = self.tiny_model()
+        for size in ("1MB", "1KB"):
+            with TemporaryDirectory() as temp:
+                directory = Path(temp)
+                model.save_pretrained(directory, max_shard_size=size)
+                self.assertEqual(
+                    (directory / "model.safetensors.index.json").is_file(),
+                    size == "1KB",
+                )
+                self.assertGreater(
+                    omni.weight_bytes(directory, torch.float32, BertModel), 0
+                )
+                loaded = omni.load_gemma(BertModel, directory, torch.float32)
+                for expected, actual in zip(
+                    model.parameters(), loaded.parameters(), strict=True
+                ):
+                    self.assertTrue(torch.equal(expected, actual))
+
+    def test_missing_tensor_rejected_before_materializing_weights(self):
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            model = self.tiny_model()
+            model.config.save_pretrained(directory)
+            state = model.state_dict()
             del state["embeddings.word_embeddings.weight"]
             save_file(state, directory / "model.safetensors")
             with self.assertRaisesRegex(

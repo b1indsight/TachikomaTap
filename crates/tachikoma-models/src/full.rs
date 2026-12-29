@@ -78,10 +78,6 @@ impl FullModels {
     }
 }
 
-fn embed(runtime: &Runtime, input: ModalityInput, query: bool) -> Result<Vec<f32>, ModelError> {
-    validate_vector(runtime.embed(framed(input, query))?)
-}
-
 fn validate_vector(vector: Vec<f32>) -> Result<Vec<f32>, ModelError> {
     let norm = vector.iter().map(|x| x * x).sum::<f32>();
     if vector.len() != 768 || !norm.is_finite() || (norm - 1.).abs() > 0.001 {
@@ -140,7 +136,8 @@ impl ModelRuntime for FullModels {
         Budget::default().document(&input)?;
         self.scheduler
             .run(Priority::Interactive, move |runtime| {
-                embed(runtime, input, true)
+                let (vector, _) = runtime.embed(framed(input, true), None)?;
+                validate_vector(vector)
             })
             .await
     }
@@ -164,12 +161,15 @@ impl ModelRuntime for FullModels {
             DocumentSource::Consolidation => Priority::Background,
         })?;
         let mut vectors = Vec::with_capacity(inputs.len());
+        // Keep the counters with this batch across dispatches. Other callers
+        // can run between documents without sharing or resetting the budget.
+        let mut remaining = None;
         for input in inputs {
-            vectors.push(
-                admission
-                    .run(move |runtime| embed(runtime, input, false))
-                    .await?,
-            );
+            let (vector, left) = admission
+                .run(move |runtime| runtime.embed(framed(input, false), remaining))
+                .await?;
+            vectors.push(validate_vector(vector)?);
+            remaining = Some(left);
         }
         Ok(vectors)
     }

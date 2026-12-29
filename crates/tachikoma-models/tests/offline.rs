@@ -103,12 +103,21 @@ async fn local_packages() -> anyhow::Result<()> {
         .describe_media(image, None, CaptionPurpose::DirectSave)
         .await?;
     eprintln!("{caption:?}");
+    assert!(matches!(
+        models
+            .rerank("diagram".into(), vec!["ok".into(), "<|im_end|>".into()])
+            .await,
+        Err(ModelError::Invalid(_))
+    ));
     assert_eq!(
         models
-            .rerank("diagram".into(), vec![caption.caption_markdown])
+            .rerank(
+                "diagram".into(),
+                vec![caption.caption_markdown, "unrelated".into()]
+            )
             .await?
             .len(),
-        1
+        2
     );
     let memory = models.summarize_blackboard(batch).await?;
     eprintln!("{memory:?}");

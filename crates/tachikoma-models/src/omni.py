@@ -1,6 +1,5 @@
 """Offline, CPU-only Transformers inference. Called on the resident Rust worker."""
 
-import json
 import math
 import sys
 from pathlib import Path
@@ -9,10 +8,15 @@ import numpy as np
 import soxr
 import torch
 from safetensors import safe_open
-from tachikoma_images import ImageBudget, InvalidInput
-from tachikoma_runtime import load_ranker, verify_ranker
+from tachikoma_images import ImageBudget
+from tachikoma_runtime import (
+    InvalidInput,
+    checkpoint_config,
+    load_ranker,
+    validate_ranking,
+    verify_ranker,
+)
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoProcessor,
     AutoTokenizer,
@@ -23,6 +27,7 @@ from transformers import (
     Gemma4ForConditionalGeneration,
     Gemma4ImageProcessor,
 )
+from transformers.modeling_utils import _get_resolved_checkpoint_files
 
 LOCAL = {"local_files_only": True, "trust_remote_code": False}
 CONTEXT = 8192
@@ -39,26 +44,24 @@ def weight_bytes(directory, dtype, cls):
     """Verify the entire model on the meta device before allocating CPU weights."""
     if cls is AutoModel:
         verify_ranker(directory)
-    config = json.loads((directory / "config.json").read_text())
-    if config.get("quantization_config"):
-        raise ValueError("Expected unquantized Transformers weights")
-    index = directory / "model.safetensors.index.json"
-    if (directory / "model.safetensors").is_file():
-        paths = [directory / "model.safetensors"]
-    elif index.is_file():
-        names = set(json.loads(index.read_text())["weight_map"].values())
-        if any(
-            Path(name).name != name or not name.endswith(".safetensors")
-            for name in names
-        ):
-            raise ValueError("Invalid local shard name")
-        paths = [directory / name for name in names]
-    else:
-        paths = []
-    if not paths:
-        raise ValueError(f"No local safetensors in {directory}")
+    config = checkpoint_config(directory)
+    # Use the pinned loader's own single-file/index selection on the same
+    # trusted local directory. No variant, adapter or filename override.
+    paths, _ = _get_resolved_checkpoint_files(
+        directory,
+        variant=None,
+        gguf_file=None,
+        use_safetensors=True,
+        user_agent=None,
+        is_remote_code=cls is AutoModel,
+        download_kwargs={"local_files_only": True},
+    )
+    if not paths or any(
+        Path(path).parent != directory or Path(path).suffix != ".safetensors"
+        for path in paths
+    ):
+        raise ValueError(f"Expected local safetensors in {directory}")
     with torch.device("meta"):
-        config = AutoConfig.from_pretrained(directory, **LOCAL)
         if cls is AutoModel:
             model = cls.from_config(config, trust_remote_code=True)
         else:
@@ -91,6 +94,7 @@ def weight_bytes(directory, dtype, cls):
 def load_gemma(cls, directory, dtype):
     model, info = cls.from_pretrained(
         directory,
+        config=checkpoint_config(directory),
         dtype=dtype,
         local_files_only=True,
         output_loading_info=True,
@@ -115,12 +119,13 @@ def embedding_processor(tokenizer):
     )
 
 
-def prepare(parts, proc, image_tokens, instruction=None):
+def prepare(parts, proc, image_tokens, instruction=None, *, image_budget=None):
     """Expand ordered placeholders only from supplied arrays, never from paths or URLs."""
     content, images, audio, videos, metadata = [], [], [], [], []
     if instruction:
         content.append({"type": "text", "text": instruction})
-    image_budget = ImageBudget()
+    if image_budget is None:
+        image_budget = ImageBudget()
     for kind, *data in parts:
         if kind == "text":
             (text,) = data
@@ -265,17 +270,20 @@ class OmniRuntime:
             raise ValueError("Loaded models exceed memory budget")
 
     @torch.inference_mode()
-    def embed(self, parts):
-        batch = prepare(parts, self.proc, self.image_tokens)
+    def embed(self, parts, remaining):
+        budget = ImageBudget() if remaining is None else ImageBudget(*remaining)
+        batch = prepare(parts, self.proc, self.image_tokens, image_budget=budget)
         if batch.input_ids.shape[1] > CONTEXT:
             raise InvalidInput("Embedding context exceeded")
         hidden = self.encoder(**batch.to(self.dtype)).last_hidden_state.float()
         mask = batch.attention_mask.unsqueeze(-1)
         mean = (hidden * mask).sum(1) / mask.sum(1)
-        return torch.nn.functional.normalize(mean, dim=-1)[0].tolist()
+        vector = torch.nn.functional.normalize(mean, dim=-1)[0].tolist()
+        return vector, (budget.pixels, budget.metadata)
 
     @torch.inference_mode()
     def rerank(self, query, candidates):
+        validate_ranking(query, candidates)
         # Use the verified package's own prompt, checking its exact size before forward.
         module = sys.modules[type(self.ranker).__module__]
         prompt = module.format_docs_prompts_func(

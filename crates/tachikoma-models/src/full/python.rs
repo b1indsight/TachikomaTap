@@ -4,6 +4,9 @@ use super::{FullConfig, Precision};
 use pyo3::{ffi::c_str, prelude::*, types::PyList};
 use tachikoma_core::models::{ModalityPart, ModelError, SummarizationBatch};
 
+/// Remaining decoded pixels and PNG metadata bytes, in that order.
+type ImageAllowance = (usize, usize);
+
 pub(super) struct Runtime {
     model: Py<PyAny>,
     invalid_input: Py<PyAny>,
@@ -109,10 +112,14 @@ impl Runtime {
         })
     }
 
-    pub fn embed(&self, input: Vec<ModalityPart>) -> Result<Vec<f32>, ModelError> {
+    pub fn embed(
+        &self,
+        input: Vec<ModalityPart>,
+        remaining: Option<ImageAllowance>,
+    ) -> Result<(Vec<f32>, ImageAllowance), ModelError> {
         self.call(|model| {
             model
-                .call_method1("embed", (parts(model.py(), &input)?,))?
+                .call_method1("embed", (parts(model.py(), &input)?, remaining))?
                 .extract()
         })
     }
@@ -170,8 +177,14 @@ class Recorder:
     def __init__(self):
         self.calls = []
 
-    def embed(self, parts):
+    def embed(self, parts, remaining):
         self.calls.append("embed-" + str(parts[0][1]))
+        pixels, metadata = remaining if remaining is not None else (16, 8)
+        if parts == [('image', 'image/png', b'png')]:
+            if pixels < 9 or metadata < 5:
+                raise self.InvalidInput("image budget")
+            pixels -= 9
+            metadata -= 5
         if parts == [('text', 'title: none | text: unknown')]:
             raise self.InvalidInput("bad document")
         if parts[0][1].endswith("backend index"):
@@ -183,7 +196,7 @@ class Recorder:
             [('text', 'chart'), ('image', 'image/png', b'png')],
             [('image', 'image/png', b'png')],
         ].index(parts)
-        return [0.] * i + [1.] + [0.] * (767-i)
+        return [0.] * i + [1.] + [0.] * (767-i), (pixels, metadata)
 
     def rerank(self, query, candidates):
         self.calls.append("rerank")
@@ -413,6 +426,31 @@ class Recorder:
     }
 
     #[tokio::test]
+    async fn image_allowance_survives_redispatch_and_resets_for_the_next_batch() {
+        let models = recording_models().await;
+        let document = || ModalityInput {
+            title: None,
+            parts: vec![ModalityPart::Image {
+                mime_type: "image/png".into(),
+                bytes: b"png".to_vec(),
+            }],
+        };
+        // Each image fits alone. A second dispatch must see the first charge.
+        let save = DocumentSource::DirectSave;
+        assert!(matches!(
+            models.embed_documents(vec![document(), document()], save).await,
+            Err(ModelError::Invalid(message)) if message.contains("image budget")
+        ));
+        for _ in 0..2 {
+            let result = models
+                .embed_documents(vec![document()], save)
+                .await
+                .unwrap();
+            assert_eq!(result[0][4], 1.);
+        }
+    }
+
+    #[tokio::test]
     async fn model_arguments_and_results_cross_the_worker_boundary() {
         let models = recording_models().await;
         let image = ModalityPart::Image {
@@ -472,11 +510,22 @@ class Recorder:
             expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
         };
         let id = entry.entry_id;
-        let batch = SummarizationBatch {
+        let batch_with = |attachments| SummarizationBatch {
             namespace: "test".into(),
             session_id: "demo".into(),
-            entries: vec![(entry, vec![image])],
+            entries: vec![(entry.clone(), attachments)],
         };
+        // Neither media-only argument may reach the Python generation method.
+        let text = ModalityPart::Text("chart".into());
+        assert!(matches!(
+            models.describe_media(text.clone(), None, CaptionPurpose::Query).await,
+            Err(ModelError::Invalid(message)) if message == "media required"
+        ));
+        assert!(matches!(
+            models.summarize_blackboard(batch_with(vec![image.clone(), text])).await,
+            Err(ModelError::Invalid(message)) if message == "media required"
+        ));
+        let batch = batch_with(vec![image]);
         assert!(crate::full::parse_summary(r#"{"title":"t","summary_markdown":"s","tags":[],"source_entry_ids":["00000000-0000-0000-0000-000000000000"]}"#,&batch).is_err());
         assert_eq!(
             models

@@ -9,11 +9,45 @@ import numpy as np
 import torch
 from tqdm import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
+from transformers.distributed.checkpoint import is_sharded_checkpoint
 
 # tqdm's default multiprocessing lock can spawn the hosting Rust binary
 # as a Python resource tracker on macOS. All progress is in this process.
 if not hasattr(tqdm, "_lock"):
     tqdm.set_lock(threading.RLock())
+
+
+class InvalidInput(ValueError):
+    """A validated request boundary detected an error in caller-supplied data."""
+
+
+def validate_ranking(query, candidates):
+    """Protect the pinned formatter's single user turn on both inference paths."""
+    # Removing an embedded marker can join two fragments into a delimiter.
+    reserved = (
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|rerank_token|>",
+        "<|embed_token|>",
+    )
+    if any(token in text for text in (query, *candidates) for token in reserved):
+        raise InvalidInput("Reserved Jina conversation or embedding token")
+
+
+def checkpoint_config(directory):
+    """Require the standard local safetensors selection used during preflight."""
+    config = json.loads((directory / "config.json").read_text())
+    for key in ("transformers_weights", "configuration_files", "quantization_config"):
+        if config.get(key) is not None:
+            raise ValueError(f"Unsupported checkpoint override: {key}")
+    if (directory / "adapter_config.json").is_file() or is_sharded_checkpoint(
+        directory
+    ):
+        raise ValueError("Adapter and distributed checkpoints are unsupported")
+    return AutoConfig.from_pretrained(
+        directory, local_files_only=True, trust_remote_code=False
+    )
 
 
 def verify_ranker(rerank):
@@ -45,6 +79,7 @@ def load_ranker(rerank, dtype, device):
     verify_ranker(rerank)
     ranker, info = AutoModel.from_pretrained(
         rerank,
+        config=checkpoint_config(rerank),
         local_files_only=True,
         trust_remote_code=True,
         dtype=dtype,
@@ -68,11 +103,15 @@ class Runtime:
         embed = Path(root) / "models/embed"
         rerank = Path(root) / "models/rerank"
         self.tokenizer = AutoTokenizer.from_pretrained(embed, local_files_only=True)
-        config = AutoConfig.from_pretrained(embed, local_files_only=True)
+        config = checkpoint_config(embed)
         config.vision_config = config.audio_config = None
         self.encoder = (
             AutoModel.from_pretrained(
-                embed, config=config, dtype=dtype, local_files_only=True
+                embed,
+                config=config,
+                dtype=dtype,
+                local_files_only=True,
+                use_safetensors=True,
             )
             .eval()
             .to(self.device)
@@ -111,6 +150,7 @@ class Runtime:
 
     @torch.inference_mode()
     def rerank(self, query, texts):
+        validate_ranking(query, texts)
         # Jina's public method returns sorted items. Restore the caller's ID order.
         ranked = self.ranker.rerank(query, texts)
         if sorted(item["index"] for item in ranked) != list(range(len(texts))):

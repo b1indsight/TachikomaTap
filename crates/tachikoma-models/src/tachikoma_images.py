@@ -5,19 +5,17 @@ import math
 import struct
 import zlib
 
+import numpy as np
 from PIL import Image, ImageOps, WebPImagePlugin
-
-
-class InvalidInput(ValueError):
-    """A validated request boundary detected an error in caller-supplied data."""
+from tachikoma_runtime import InvalidInput
 
 
 class ImageBudget:
     """Limit aggregate pixels and PNG metadata without mutating Pillow globals."""
 
-    def __init__(self, pixels=16_000_000):
+    def __init__(self, pixels=16_000_000, metadata=1024 * 1024):
         self.pixels = pixels
-        self.metadata = 1024 * 1024
+        self.metadata = metadata
 
     def _charge(self, size):
         self.metadata -= size
@@ -99,7 +97,14 @@ class ImageBudget:
                 ImageOps.exif_transpose(image, in_place=True)
                 if image.width * image.height != pixels:
                     raise InvalidInput("Inconsistent oriented image size")
-                if image.has_transparency_data:
+                if fmt == "PNG" and image.mode == "I;16":
+                    # Pillow's direct RGB conversion clips every value above 255.
+                    samples = np.asarray(image)
+                    gray = ((samples.astype(np.uint32) + 128) // 257).astype(np.uint8)
+                    if "transparency" in image.info:
+                        gray[samples == image.info["transparency"]] = 255
+                    rgb = Image.fromarray(gray).convert("RGB")
+                elif image.has_transparency_data:
                     rgba = image.convert("RGBA")
                     rgb = Image.new("RGB", image.size, "white")
                     rgb.paste(rgba, mask=rgba)
