@@ -188,9 +188,11 @@ All three models load directly into the `tachikoma-tap` server process at startu
 | `blackboard_delete` | Delete a short-term entry | `namespace`, `session_id`, `topic`, `key`, `expected_version?` | `deleted`, `session_cursor` |
 | `blackboard_flush` | Manually trigger auto-summarization for a session | `namespace`, `session_id`, `topics[]?` | `job_id`, `entries_captured` |
 | `memory_save` | Directly ingest a text or multimodal document | `namespace`, `source_id`, `title`, `agent_id`, `content`, `attachments[]?`, `tags[]?`, `metadata?`, `valid_from?` | `job_id`, `document_id`, `status` |
-| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality`, `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank`, `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
+| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
 | `memory_delete` | Remove a long-term document and its chunks | `namespace`, `document_id?`, `source_id?` | `deleted_documents`, `deleted_chunks` |
 | `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `error?` |
+
+**[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 
 ### Attachment Input Contract
 - Attachments on `blackboard_put`, `memory_save`, and `memory_query` accept either:
@@ -207,7 +209,8 @@ All three models load directly into the `tachikoma-tap` server process at startu
 | `MEDIA_PAYLOAD_TOO_LARGE` | Attachment exceeds inline RAM cap, blob byte limit, audio duration, or video frame cap | Rejected synchronously with the violated limit metadata. |
 | `INVALID_QUERY_ROUTING` | Incompatible parameters (e.g., `mode: "lexical_bm25"` with no text query and `enable_query_captioning: false`) | Rejected synchronously with actionable routing guidance. |
 | `JOB_QUEUE_SATURATED` | Bounded ingestion/consolidation queue full under heavy load | `memory_save` / `blackboard_flush` returns retryable error; `blackboard_put` still succeeds and re-triggers consolidation later. |
-| `degraded: true` + `degradation_reason` | Reranker runtime error (e.g., transient OOM) during `memory_query` | Falls back to RRF ordering and returns results with explicit degradation marker instead of hiding provenance. |
+| `INFERENCE_ERROR` | Query encoding fails or yields an invalid vector in vector mode | Returns `stage: "embedding"`. Requests requiring models on a model-free server still fail routing. |
+| `degraded: true` + `degradation_reason` | Hybrid query encoding or requested reranking fails | `embedding_unavailable` retains BM25 candidates for optional reranking. `reranker_unavailable` preserves prior ranking and trace. The first failure is the primary reason. `degradation_reasons` lists all failures in order. |
 | `rerank_skipped_reason` | Pure non-text query executed without text surrogate or `enable_query_captioning` | Not an error (`degraded: false`); explicitly tells the agent that native cross-modal vector scores were returned without text reranking. |
 
 ## Related Documents

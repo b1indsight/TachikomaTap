@@ -10,9 +10,11 @@ use rmcp::{
     },
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tachikoma_blackboard::Blackboard;
-use tachikoma_core::{BlackboardStore, JobRequest, Put, Query, Save, SyncRequest, TextModels};
+use tachikoma_core::{
+    BlackboardError, BlackboardStore, Delete, JobRequest, Put, Query, Save, SyncRequest, TextModels,
+};
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -28,10 +30,33 @@ fn invalid(message: &str) -> CallToolResult {
     CallToolResult::structured_error(json!({"code": "INVALID_INPUT", "message": message}))
 }
 
+fn blackboard_error(error: BlackboardError) -> CallToolResult {
+    match error {
+        BlackboardError::Conflict { expected, actual } => CallToolResult::structured_error(json!({
+            "code": "CONFLICT_VERSION_MISMATCH", "expected": expected, "actual": actual
+        })),
+        BlackboardError::InvalidTtl { max_seconds } => {
+            invalid(&format!("ttl_seconds must be between 1 and {max_seconds}"))
+        }
+        BlackboardError::EntryTooLarge => invalid("Note exceeds blackboard capacity"),
+        BlackboardError::SessionCapacity => CallToolResult::structured_error(json!({
+            "code": "BLACKBOARD_SESSION_CAPACITY"
+        })),
+    }
+}
+
+fn blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
 fn memory_error(error: MemoryError) -> CallToolResult {
     CallToolResult::structured_error(match error {
         MemoryError::InvalidRoute(reason) => {
             json!({"code": "INVALID_QUERY_ROUTING", "message": reason})
+        }
+        MemoryError::Inference(error) => {
+            eprintln!("Query embedding failed: {error:#}");
+            json!({"code": "INFERENCE_ERROR", "stage": "embedding"})
         }
         MemoryError::Saturated => json!({"code": "JOB_QUEUE_SATURATED"}),
         MemoryError::Store(error) => {
@@ -54,27 +79,49 @@ impl Tools {
             &request.content,
         ]
         .iter()
-        .any(|s| s.trim().is_empty())
-            || request.ttl_seconds == 0
+        .any(|s| blank(s))
+            || request.tags.iter().any(|tag| blank(tag))
         {
-            return invalid("Note fields and TTL must be nonempty");
+            return invalid("Note fields and tags must be nonempty");
         }
-        let expected = request.expected_version;
         match self.board.put(request) {
             Ok(entry) => CallToolResult::structured(json!({
                 "entry_id": entry.entry_id, "version": entry.version, "session_cursor": entry.session_cursor,
                 "expires_at": entry.expires_at, "consolidation_scheduled": false
             })),
-            Err(actual) => CallToolResult::structured_error(json!({
-                "code": "CONFLICT_VERSION_MISMATCH", "expected": expected, "actual": actual
-            })),
+            Err(error) => blackboard_error(error),
         }
     }
 
-    #[tool(description = "Read live notes changed since a session cursor")]
+    #[tool(description = "Delete a live note, optionally checking its version")]
+    fn blackboard_delete(&self, Parameters(request): Parameters<Delete>) -> CallToolResult {
+        if [
+            &request.namespace,
+            &request.session_id,
+            &request.topic,
+            &request.key,
+        ]
+        .iter()
+        .any(|s| blank(s))
+        {
+            return invalid("Provide namespace, session_id, topic and key");
+        }
+        match self.board.delete(request) {
+            Ok(result) => CallToolResult::structured(json!(result)),
+            Err(error) => blackboard_error(error),
+        }
+    }
+
+    #[tool(
+        description = "Read live notes after a cursor matching the topic and all requested tags"
+    )]
     fn blackboard_sync(&self, Parameters(request): Parameters<SyncRequest>) -> CallToolResult {
-        if request.namespace.trim().is_empty() || request.session_id.trim().is_empty() {
-            return invalid("Provide namespace and session_id");
+        if blank(&request.namespace)
+            || blank(&request.session_id)
+            || request.topic.as_deref().is_some_and(blank)
+            || request.tags.iter().any(|tag| blank(tag))
+        {
+            return invalid("Session fields and filters must be nonempty");
         }
         CallToolResult::structured(json!(self.board.sync(request)))
     }
@@ -115,7 +162,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Use lexical_bm25 or metadata_exact. With local models, long_term supports vector, hybrid and reranking."
+        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. Live notes require session_id. Metadata filters apply to documents."
     )]
     async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
         if request.namespace.trim().is_empty() || request.top_k == 0 {
@@ -124,7 +171,9 @@ impl Tools {
         match self.memory.query(request).await {
             Ok(result) => CallToolResult::structured(json!({
                 "formatted_context": result.formatted_context, "blocks": result.blocks, "trace": result.trace,
-                "media_attachments": [], "degraded": result.degraded, "degradation_reason": result.degraded.then_some("reranker_unavailable")
+                "media_attachments": [], "degraded": !result.degradation_reasons.is_empty(),
+                "degradation_reason": result.degradation_reasons.first(),
+                "degradation_reasons": result.degradation_reasons
             })),
             Err(error) => memory_error(error),
         }
@@ -135,6 +184,16 @@ impl Tools {
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
+
+/// Keep expiry tied to the listener, including when the owner drops its stop sender.
+async fn sweep_until_shutdown(mut shutdown: oneshot::Receiver<()>, mut sweep: impl FnMut()) {
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(Duration::from_secs(30)) => sweep(),
+        }
     }
 }
 
@@ -163,7 +222,7 @@ impl Daemon {
         let store = Arc::new(PgStore::connect(database).await?);
         let (memory, worker) = Memory::start(board.clone(), store, models);
         let tools = Tools {
-            board,
+            board: board.clone(),
             memory: Arc::new(memory),
             tool_router: Tools::tool_router(),
         };
@@ -178,9 +237,9 @@ impl Daemon {
         let (stop, shutdown) = oneshot::channel();
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown.await;
-                })
+                .with_graceful_shutdown(sweep_until_shutdown(shutdown, move || {
+                    board.sweep_expired()
+                }))
                 .await
         });
         Ok(Self {
@@ -198,4 +257,28 @@ impl Daemon {
         self.worker.await?;
         Ok(())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_sweeps_repeat_until_listener_shutdown() {
+    use tokio::time::{Instant, timeout};
+
+    let (stop, shutdown) = oneshot::channel();
+    let (ticks, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let start = Instant::now();
+    let task = tokio::spawn(sweep_until_shutdown(shutdown, move || {
+        ticks.send(start.elapsed()).unwrap();
+    }));
+    for seconds in [30, 60] {
+        let tick = timeout(Duration::from_secs(31), observed.recv())
+            .await
+            .unwrap();
+        assert_eq!(tick, Some(Duration::from_secs(seconds)));
+    }
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.recv().await, None);
 }

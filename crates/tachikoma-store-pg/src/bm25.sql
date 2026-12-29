@@ -23,5 +23,6 @@ WITH corpus AS (
 SELECT document_id, revision, source_id, position, heading_path, content, d.metadata || p.metadata AS provenance, score
 FROM scores JOIN passages p USING (document_id, position)
 JOIN documents d USING (document_id)
-ORDER BY score DESC, source_id, position
+-- Keep the pre-limit order identical to RAG's bytewise source and numeric position.
+ORDER BY score DESC, source_id COLLATE "C", position
 LIMIT $4

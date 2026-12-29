@@ -8,12 +8,16 @@ The blackboard acts as a live shared scratchpad for concurrent agents collaborat
 
 ### Partitioning and Concurrency
 - **Keying:** Entries are addressed by `(namespace, session_id, topic, key)`.
-- **Optimistic concurrency (CAS):** Every entry carries a monotonically increasing integer `version` (starting at `1`). Writes supply `expected_version` (`0` for create-only; `N` to update version `N`). A mismatch fails atomically with `CONFLICT_VERSION_MISMATCH` without modifying state.
-- **Incremental sync cursor:** Each `(namespace, session_id)` maintains a strictly monotonic `session_cursor` incremented on every put or delete. Agents poll or sync via `since_cursor` to observe only new mutations.
+- **Optimistic concurrency (CAS):** Each successful put takes the next session cursor as its `version`. The first put in a session receives 1. Later versions for the same key can skip numbers. Writes supply `expected_version` (`0` for create-only; `N` to update version `N`). A mismatch fails atomically with `CONFLICT_VERSION_MISMATCH` without modifying state.
+- **Incremental sync cursor:** Each `(namespace, session_id)` maintains a strictly monotonic `session_cursor` incremented on every put or delete. Sync returns the latest live revision of each matching key in ascending cursor order. Deletion, expiry and eviction leave no tombstones. Only successful puts and explicit removals increment the cursor. Recreating a missing key assigns a new ID and a fresh version, so delayed requests for the old note cannot update or delete the replacement.
 - **Ephemerality:** State resides exclusively in process RAM. Daemon restart clears all entries and resets `session_cursor` to `0`.
 
 ### Eviction and Attachment Bounds
 - **TTL & capacity eviction:** Entries carry a required `ttl_seconds` (bounded by server max TTL) and expire lazily on read plus periodically via a background sweeper. Per-session and global entry/byte caps enforce LRU eviction when full.
+- **Live text limits:** The daemon uses `Blackboard::default()` with TTL 1–86,400 seconds and a 30-second sweep tied to listener shutdown. `Blackboard::new(Limits)` accepts custom limits. Defaults are 512 notes / 4 MiB per session and 4,096 notes / 32 MiB globally. Charge UTF-8 bytes of namespace, session, topic, key, agent, content and tags plus one Rust string descriptor per tag. These are payload budgets, excluding allocator overhead.
+- **Session reads:** Live entries are ordered by session and cursor. Sync and search expire and inspect only the requested session. A put checks global expiry before making eviction decisions.
+- **Recency:** Puts, returned sync entries and lexical search hits refresh recency. Remove expired entries and the replaced revision before making space locally, then globally. Reject a note that cannot fit alone before evicting anything.
+- **Cursor lifetime:** An empty session retains its identity and cursor until restart. A separate 16 MiB budget covers compact session keys and cursor records to bound churn. Once exhausted, only puts requiring additional history can fail with `BLACKBOARD_SESSION_CAPACITY`.
 - **Media attachment caps:** `BlackboardEntry` may carry `attachments[]`. Inline raw bytes are permitted only under a small per-entry and global RAM budget (e.g., screenshots or short snippets); larger images, audio, or video must reference a content-addressed local blob URI so raw media cannot exhaust process memory.
 
 ### Consolidation Triggers
@@ -219,6 +223,37 @@ sequenceDiagram
 | `vector` | `text` / `image` / `audio` / `video` / `mixed` | Full-modality `EmbeddingGemma 2` -> `pgvector` `<#>` | Runs if text query present; skipped with `rerank_skipped_reason` on pure non-text query unless `enable_query_captioning: true` |
 | `hybrid` | `text` (or `mixed` with text) | Metadata filter + BM25 Top-50 + `pgvector` Top-50 -> RRF (`k=60`) Top-50 | Single-pass listwise over child text + `media_caption` surrogates -> Top-K (default 20) |
 | `hybrid` | Pure `image` / `audio` / `video` | Native cross-modal `pgvector` Top-50 (plus BM25 if `enable_query_captioning: true` generates a text query) | Skipped with `rerank_skipped_reason: "non_text_query_without_text_surrogate"` unless `enable_query_captioning: true` |
+
+### Dual-tier text results
+
+For `scope: "both"`, RAG looks up live matches in the requested namespace
+and nonblank session while searching the same namespace's durable passages.
+Metadata filters restrict both durable routes before scoring. Live notes
+use lexical coverage. The text service requires enabled models for vector,
+hybrid or reranked queries and limits these requests to 50 results.
+
+RAG checks every candidate's internal save revision before merging lexical
+and vector evidence. Conflicting revisions of one document, or a selected
+revision that disappears before parent expansion, fail the query with
+`STORAGE_ERROR`. Retry against the current data. In the text demo the
+stable `parent_id` equals `doc_id` in long-term blocks and context. Live
+notes have no parent.
+
+Plain `lexical_bm25` without reranking pools both tiers by raw score.
+A note with full coverage can win the only slot over a BM25 hit below 1.
+For tied durable scores, both PostgreSQL before `LIMIT` and RAG before
+the global cutoff compare source IDs bytewise, then positions numerically.
+Live notes use their entry ID as the key with position zero. Increasing
+`top_k` preserves the best-first prefix, including positions 2 and 10.
+
+For vector, hybrid or reranked requests with `scope: "both"`, sort each
+tier separately, then take durable rank 1, live rank 1, durable rank 2, live rank 2
+and so on, skipping exhausted lists. Stop at one global `top_k` and
+return the selected child hits best last. A combined block's `score` is
+`1 / (60 + merged rank)`, counting from one. Its passage trace retains
+the original `tier_score` and one-based `tier_rank` alongside any retrieval
+and reranking evidence. Single-tier queries retain their original scores.
+Parent expansion keeps the best citation per document in context.
 
 ### Post-Rerank Aggregation and Cache-Friendly Formatting (blog §2.5)
 1. **Parent-Child deduplication:** Map selected child chunks to their `parent_id`, deduplicating multiple hits under the same parent while retaining the highest child score for that parent.

@@ -1,5 +1,7 @@
 //! Run the acceptance scenario over real Streamable HTTP and PostgreSQL.
 
+#[cfg(test)]
+mod blackboard_tests;
 mod client;
 mod cluster;
 mod corpus;
@@ -114,13 +116,25 @@ async fn check_routes(editor: &Client) -> Result<()> {
         result["formatted_context"].as_str().unwrap()
     );
 
+    // A note matching every term used to beat weaker BM25 hits even at
+    // one slot. Model-based interleaving must not change that cutoff.
+    let mut one = lexical("sleep", 1);
+    one["scope"] = json!("both");
+    one["session_id"] = json!("reading");
+    let winner = editor.call("memory_query", one).await?;
+    ensure!(
+        winner["blocks"].as_array().unwrap().len() == 1
+            && winner["blocks"][0]["content"] == NOTE
+            && winner["blocks"][0]["score"] == 1.0,
+        "{winner}"
+    );
+
     let exact = editor
         .call(
             "memory_query",
             json!({
                 "namespace": "shakespeare", "scope": "long_term", "mode": "metadata_exact",
-                "query_modality": "text", "filters": {"metadata": {"play": "Macbeth"}},
-                "top_k": 3, "rerank": false
+                "filters": {"metadata": {"play": "Macbeth"}}, "top_k": 3
             }),
         )
         .await?;

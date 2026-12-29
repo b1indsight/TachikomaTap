@@ -36,8 +36,10 @@ jobs are marked failed on startup because their payloads lived in RAM.
 The demo supports long-term metadata lookup and lexical text search.
 PostgreSQL computes [BM25](../../crates/tachikoma-store-pg/src/bm25.sql)
 over filtered rows. Live notes score by the fraction of query words matched.
-For both tiers together the demo sorts these raw scores and puts the best
-hit last. The scores are uncalibrated across tiers.
+Plain lexical queries compare those raw scores across both tiers.
+For vector, hybrid or reranked queries, RAG [merges by rank](memory-and-rag.md#dual-tier-text-results)
+because coverage and model scores use different scales. Only durable
+passages are sent to the reranker. The best hit appears last.
 
 After the final cutoff, RAG keeps the individual hits in `blocks`.
 It selects the highest-scoring citation per long-term document and loads

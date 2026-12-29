@@ -5,7 +5,7 @@ mod retrieve;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, Tier, words,
+    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, words,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub enum MemoryError {
     InvalidRoute(&'static str),
     Saturated,
+    Inference(anyhow::Error),
     Store(anyhow::Error),
 }
 
@@ -83,6 +84,7 @@ impl Memory {
         }
         let long = matches!(query.scope, Scope::LongTerm);
         let mut response = Response::default();
+        let mut notes = None;
         if query.mode == "metadata_exact" {
             if !long || query.rerank || query.filters.metadata.is_empty() {
                 return Err(InvalidRoute(
@@ -108,60 +110,39 @@ impl Memory {
             }
             terms.sort_unstable();
             terms.dedup();
-            if query.mode != "lexical_bm25"
-                || query.rerank
-                || (self.models.is_some() && long && query.top_k <= 50)
-            {
-                if !long || query.top_k > 50 {
-                    return Err(InvalidRoute(
-                        "Use long_term and top_k <= 50 for model retrieval",
-                    ));
-                }
-                let models = self
-                    .models
-                    .clone()
-                    .ok_or(InvalidRoute("Start with local models enabled"))?;
-                response = retrieve::ranked(self.store.as_ref(), models, &query, &terms)
-                    .await
-                    .map_err(Store)?;
-            } else {
-                if !long {
-                    let session = query
-                        .session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(InvalidRoute("Live notes require session_id"))?;
-                    if !query.filters.metadata.is_empty() {
-                        return Err(InvalidRoute("Metadata filters require long_term scope"));
+            let session = || {
+                query
+                    .session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(InvalidRoute("Live notes require session_id"))
+            };
+            let durable =
+                retrieve::ranked(self.store.as_ref(), self.models.clone(), &query, &terms);
+            match query.scope {
+                Scope::ShortTerm => {
+                    if !query.lexical_only() || !query.filters.metadata.is_empty() {
+                        return Err(InvalidRoute(
+                            "Live-only queries require lexical_bm25 without reranking or metadata filters",
+                        ));
                     }
-                    response.blocks = self.board.search(&query.namespace, session, &terms);
+                    response.blocks = self.board.search(&query.namespace, session()?, &terms);
                 }
-                if !matches!(query.scope, Scope::ShortTerm) {
-                    response.blocks.extend(
-                        self.store
-                            .search(
-                                &query.namespace,
-                                &query.filters,
-                                Search::Bm25(&terms),
-                                query.top_k,
-                            )
-                            .await
-                            .map_err(Store)?,
-                    );
+                Scope::LongTerm => response = durable.await?,
+                Scope::Both => {
+                    let id = session()?;
+                    let live = async { Ok(self.board.search(&query.namespace, id, &terms)) };
+                    let (ranked, live) = tokio::try_join!(biased; durable, live)?;
+                    response = ranked;
+                    notes = Some(live);
                 }
             }
         }
-        let blocks = &mut response.blocks;
-        blocks.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.passage_id.cmp(&b.passage_id))
-        });
-        blocks.truncate(query.top_k);
-        blocks.reverse();
-        response.formatted_context = format_context(self.store.as_ref(), &query.namespace, blocks)
-            .await
-            .map_err(Store)?;
+        response.select(&query, notes);
+        response.formatted_context =
+            format_context(self.store.as_ref(), &query.namespace, &response.blocks)
+                .await
+                .map_err(Store)?;
         Ok(response)
     }
 }
@@ -180,8 +161,6 @@ async fn format_context(
     namespace: &str,
     blocks: &[Block],
 ) -> anyhow::Result<String> {
-    // A replacement between the two search routes must invalidate the old
-    // revision even when the newer hit for the same document scored higher.
     let mut seen = HashSet::new();
     let selected: Vec<_> = blocks
         .iter()
@@ -199,23 +178,26 @@ async fn format_context(
     };
     let mut context = String::new();
     for block in selected.into_iter().rev() {
-        let (tier, heading, body) = match block.tier {
-            Tier::ShortTerm => ("short_term", String::new(), &block.content),
-            Tier::LongTerm => {
+        let (tier, parent_attributes, body) = match block.parent_id() {
+            None => ("short_term", String::new(), &block.content),
+            Some(parent_id) => {
                 let parent = block
                     .parent_revision
                     .and_then(|id| parents.get(&id))
                     .ok_or_else(|| anyhow::anyhow!("Parent replaced during query"))?;
                 (
                     "long_term",
-                    format!(r#" heading="{}""#, escape(&parent.title)),
+                    format!(
+                        r#" parent_id="{parent_id}" heading="{}""#,
+                        escape(&parent.title)
+                    ),
                     &parent.content,
                 )
             }
         };
         writeln!(
             context,
-            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}"{heading} source="{}">{}</memory_block>"#,
+            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}"{parent_attributes} source="{}">{}</memory_block>"#,
             block.doc_id, escape(&block.passage_id),
             block.score,
             escape(&block.source),
