@@ -32,6 +32,54 @@ fn pixels(width: usize, height: usize) -> Result<usize> {
     Ok(width * height)
 }
 
+/// Validate the palette before allocating a frame. The PNG decoder rejects
+/// duplicate PLTE chunks but can silently discard invalid ancillary tRNS
+/// chunks, so account for each declared transparency chunk as well.
+fn indexed_palette_len(data: &[u8], info: &png::Info<'_>) -> Result<usize> {
+    let palette = info.palette.as_deref().ok_or(Unsupported)?;
+    let entries = palette.len() / 3;
+    let capacity = 1usize << info.bit_depth as usize;
+    if !palette.len().is_multiple_of(3) || !(1..=capacity).contains(&entries) {
+        return Err(Unsupported);
+    }
+
+    let mut transparency = info.trns.as_deref();
+    let mut chunks = &data[8..]; // read_info already consumed the signature.
+    while !chunks.is_empty() {
+        let (length, rest) = chunks.split_first_chunk::<4>().ok_or(Unsupported)?;
+        let len = u32::from_be_bytes(*length) as usize;
+        if rest.starts_with(b"tRNS") && (len > entries || transparency.take().is_none()) {
+            return Err(Unsupported);
+        }
+        // Skip the chunk type, payload and CRC without copying the payload.
+        chunks = rest
+            .get(len.checked_add(8).ok_or(Unsupported)?..)
+            .ok_or(Unsupported)?;
+    }
+    Ok(entries)
+}
+
+/// Identity decoding preserves indices and reconstructs Adam7 rows. Samples
+/// are packed most significant first, with unused low bits on each row.
+fn check_indices(frame: &png::OutputInfo, data: &[u8], entries: usize) -> Result<()> {
+    let bits = frame.bit_depth as usize;
+    let mask = (1usize << bits) - 1;
+    if entries > mask {
+        return Ok(());
+    }
+    for row in data.chunks_exact(frame.line_size) {
+        for x in 0..frame.width as usize {
+            let bit = x * bits;
+            let shift = 8 - bits - bit % 8;
+            let index = (row[bit / 8] >> shift) as usize & mask;
+            if index >= entries {
+                return Err(Unsupported);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Consume ancillary chunks after IDAT as well as the frame. Only the
 /// decoder can distinguish a real IEND from the same bytes in metadata.
 fn png(data: &[u8]) -> Result<()> {
@@ -41,14 +89,23 @@ fn png(data: &[u8]) -> Result<()> {
     options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::Decoder::new_with_options(&mut source, options);
     decoder.set_limits(png::Limits { bytes: 64 << 20 });
+    decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info().map_err(|_| Unsupported)?;
     let info = reader.info();
     if info.animation_control.is_some() {
         return Err(Unsupported);
     }
     pixels(info.width as usize, info.height as usize)?;
+    let entries = if info.color_type == png::ColorType::Indexed {
+        Some(indexed_palette_len(data, info)?)
+    } else {
+        None
+    };
     let mut buffer = vec![0; reader.output_buffer_size().ok_or(Unsupported)?];
-    reader.next_frame(&mut buffer).map_err(|_| Unsupported)?;
+    let frame = reader.next_frame(&mut buffer).map_err(|_| Unsupported)?;
+    if let Some(entries) = entries {
+        check_indices(&frame, &buffer, entries)?;
+    }
     reader.finish().map_err(|_| Unsupported)?;
     if source.position() != data.len() as u64 {
         return Err(Unsupported);
