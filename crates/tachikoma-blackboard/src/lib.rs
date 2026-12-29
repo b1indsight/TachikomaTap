@@ -103,26 +103,33 @@ impl State {
     }
 
     /// Keep scheduling metadata only for sessions with live notes.
-    fn remove(&mut self, position: Position) -> Note {
-        let note = self.notes.remove(&position).unwrap();
-        let id = position.0;
+    fn prune_activity(&mut self, id: usize) {
         if let Some(scheduler) = &mut self.scheduler
             && self.notes.range(session_range(id)).next().is_none()
         {
             scheduler.active.remove(&id);
         }
-        note
+    }
+
+    fn remove(&mut self, position: Position) {
+        self.notes.remove(&position);
+        self.prune_activity(position.0);
     }
 
     fn expire(&mut self, range: impl RangeBounds<Position>) -> DateTime<Utc> {
         let now = self.now();
-        let expired: Vec<_> = self
+        let mut affected = Vec::new();
+        for ((id, _), _) in self
             .notes
-            .range(range)
-            .filter_map(|(&position, note)| (note.entry.expires_at <= now).then_some(position))
-            .collect();
-        for position in expired {
-            self.remove(position);
+            .extract_if(range, |_, note| note.entry.expires_at <= now)
+        {
+            // Positions are ordered by session, then by cursor.
+            if self.scheduler.is_some() && affected.last() != Some(&id) {
+                affected.push(id);
+            }
+        }
+        for id in affected {
+            self.prune_activity(id);
         }
         now
     }
@@ -157,22 +164,22 @@ impl State {
     }
 
     /// Allocate a session only for a successful first put, then advance its cursor.
-    fn advance(&mut self, scope: Scope) -> Result<Session, BlackboardError> {
-        let id = self.sessions.len();
-        let session = match self.sessions.entry(scope) {
-            std::collections::hash_map::Entry::Occupied(existing) => existing.into_mut(),
-            std::collections::hash_map::Entry::Vacant(new) => {
-                let (namespace, session) = new.key();
-                let cost = namespace.len() + session.len() + size_of::<(Scope, Session)>();
-                if self.history_bytes + cost > HISTORY_BYTES {
-                    return Err(BlackboardError::SessionCapacity);
-                }
-                self.history_bytes += cost;
-                new.insert(Session { id, cursor: 0 })
-            }
+    fn advance(&mut self, scope: &Scope) -> Result<Session, BlackboardError> {
+        if let Some(session) = self.sessions.get_mut(scope) {
+            session.cursor += 1;
+            return Ok(*session);
+        }
+        let cost = scope.0.len() + scope.1.len() + size_of::<(Scope, Session)>();
+        if self.history_bytes + cost > HISTORY_BYTES {
+            return Err(BlackboardError::SessionCapacity);
+        }
+        self.history_bytes += cost;
+        let session = Session {
+            id: self.sessions.len(),
+            cursor: 1,
         };
-        session.cursor += 1;
-        Ok(*session)
+        self.sessions.insert(scope.clone(), session);
+        Ok(session)
     }
 
     /// Evict in one batch, preserving cursor order. Only sort on pressure.
@@ -271,11 +278,13 @@ impl BlackboardStore for Blackboard {
             &request.key,
             Some(request.expected_version),
         )?;
-        let activity = state.scheduler.as_ref().map(|_| scope.clone());
-        let session = state.advance(scope)?;
+        let session = state.advance(&scope)?;
         let now = state.now();
         let entry = Entry {
-            entry_id: previous.map_or_else(Uuid::new_v4, |i| state.remove(i).entry.entry_id),
+            // Replacement keeps this session active throughout the write.
+            entry_id: previous.map_or_else(Uuid::new_v4, |i| {
+                state.notes.remove(&i).unwrap().entry.entry_id
+            }),
             topic: request.topic,
             key: request.key,
             agent_id: request.agent_id,
@@ -297,8 +306,8 @@ impl BlackboardStore for Blackboard {
         };
         note.touch(&mut state.clock);
         state.notes.insert((session.id, session.cursor), note);
-        if let (Some(scheduler), Some(scope)) = (&mut state.scheduler, activity) {
-            scheduler.record(session, scope, now);
+        if let Some(scheduler) = &mut state.scheduler {
+            scheduler.record(session, scope);
         }
         Ok(entry)
     }
@@ -314,11 +323,10 @@ impl BlackboardStore for Blackboard {
             request.expected_version,
         )?;
         let session_cursor = if let Some(index) = index {
-            let cursor = state.advance(scope)?.cursor;
+            let cursor = state.advance(&scope)?.cursor;
             state.remove(index);
-            let now = state.now();
             if let Some(scheduler) = &mut state.scheduler {
-                scheduler.deleted(index.0, now);
+                scheduler.deleted(index.0);
             }
             cursor
         } else {

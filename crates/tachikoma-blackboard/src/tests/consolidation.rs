@@ -185,15 +185,24 @@ fn idle_uses_successful_mutations_even_after_delete() {
         idle: Some(Window::from_secs(10)),
         ..manual()
     });
+    let start = std::time::Instant::now();
+    let elapsed = |seconds| {
+        let mut state = board.state.lock().unwrap();
+        state.scheduler.as_mut().unwrap().monotonic = Some(start + Window::from_secs(seconds));
+    };
+    elapsed(0);
     board.put(put("a")).unwrap();
     board.put(put("b")).unwrap();
-    at(&board, 7);
+    elapsed(7);
     board.delete(delete("b", None)).unwrap();
-    at(&board, 16);
+    elapsed(16);
+    // UTC jumps forward, then backward. Only elapsed time should govern idle.
+    at(&board, 40);
     assert!(board.capture(Capture::Automatic).unwrap().is_none());
     assert!(board.put(put("a")).is_err());
     assert_eq!(keys(&board), ["a"]);
-    at(&board, 17);
+    elapsed(17);
+    at(&board, 0);
     claim(&board, Capture::Automatic, Trigger::Idle).acknowledge();
     assert!(board.capture(Capture::Automatic).unwrap().is_none());
 }
@@ -360,4 +369,111 @@ fn cancelling_an_old_version_cannot_unlock_a_newer_claim() {
     let retry = claim(&board, Capture::Automatic, Trigger::Retry);
     assert_eq!(retry.snapshot().entries[0].version, 2);
     retry.acknowledge();
+}
+
+#[test]
+fn exhausted_manual_job_waits_for_explicit_flush() {
+    // Retrying an exhausted job via the fallback trigger would reset its retry budget.
+    let board = board(manual());
+    let original = board.put(put("a")).unwrap();
+    claim(&board, flush(None), Trigger::Flush).fail_permanently();
+    assert!(board.capture(Capture::Automatic).unwrap().is_none());
+    assert_eq!(keys(&board), ["a"]);
+    let manual_retry = claim(&board, flush(Some(&["t".into()])), Trigger::Flush);
+    let captured = &manual_retry.snapshot().entries[0];
+    assert_eq!(
+        (captured.entry_id, captured.version),
+        (original.entry_id, original.version)
+    );
+    manual_retry.acknowledge();
+    assert!(board.capture(flush(None)).unwrap().is_none());
+    assert_eq!(board.sync(sync("n", "s")).next_cursor, 1);
+}
+
+#[test]
+fn automatic_batches_exclude_exhausted_versions_across_topics() {
+    // The failed note alone met the token threshold. A sibling must still
+    // wait for a second pending note and capture only its own topic.
+    let board = board(Policy {
+        count: NonZeroUsize::new(2),
+        tokens: NonZeroUsize::new(2),
+        ..manual()
+    });
+    board.put(put("alpha")).unwrap();
+    claim(&board, Capture::Automatic, Trigger::Tokens).fail_permanently();
+    let sibling = |key| Put {
+        topic: "other".into(),
+        ..put(key)
+    };
+    board.put(sibling("b")).unwrap();
+    assert!(board.capture(Capture::Automatic).unwrap().is_none());
+    board.put(sibling("c")).unwrap();
+    let other = claim(&board, Capture::Automatic, Trigger::Count);
+    assert_eq!(other.snapshot().entries.len(), 2);
+    assert!(
+        other
+            .snapshot()
+            .entries
+            .iter()
+            .all(|entry| entry.topic == "other")
+    );
+    other.acknowledge();
+    board
+        .put(Put {
+            expected_version: 1,
+            ..put("alpha")
+        })
+        .unwrap();
+    let edit = claim(&board, Capture::Automatic, Trigger::Tokens);
+    assert_eq!(edit.snapshot().entries[0].version, 4);
+    edit.acknowledge();
+}
+
+#[test]
+fn late_success_and_failure_only_affect_the_claimed_version() {
+    // Two workers finish opposite outcomes out of order while a writer edits the key.
+    let board = board(Policy {
+        count: NonZeroUsize::new(1),
+        ..manual()
+    });
+    board.put(put("a")).unwrap();
+    let oldest = claim(&board, Capture::Automatic, Trigger::Count);
+    board
+        .put(Put {
+            expected_version: 1,
+            ..put("a")
+        })
+        .unwrap();
+    let failed = claim(&board, Capture::Automatic, Trigger::Count);
+    failed.fail_permanently();
+    oldest.acknowledge();
+    assert!(board.capture(Capture::Automatic).unwrap().is_none());
+    let manual_retry = claim(&board, flush(None), Trigger::Flush);
+    thread::scope(|threads| {
+        threads.spawn(|| {
+            board
+                .put(Put {
+                    expected_version: 2,
+                    ..put("a")
+                })
+                .unwrap()
+        });
+    });
+    manual_retry.fail_permanently();
+    let latest = claim(&board, Capture::Automatic, Trigger::Count);
+    assert_eq!(latest.snapshot().entries[0].version, 3);
+    latest.acknowledge();
+}
+
+#[test]
+fn a_queued_snapshot_does_not_keep_the_board_alive() {
+    // Shutdown must disconnect the receiver even if a worker still owns its snapshot.
+    let (board, wakes) = Blackboard::with_consolidation(Limits::default(), manual());
+    board.put(put("a")).unwrap();
+    let queued = claim(&board, flush(None), Trigger::Flush);
+    wakes.try_recv().unwrap();
+    drop(board);
+    assert_eq!(wakes.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(queued.snapshot().entries[0].key, "a");
+    queued.acknowledge();
 }

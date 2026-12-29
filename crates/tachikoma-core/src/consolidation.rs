@@ -41,8 +41,12 @@ pub trait SummaryBatch: Send + Sync {
     /// Consume the claim after durable success. Never covers newer revisions.
     fn acknowledge(self: Box<Self>);
 
-    /// Return uncommitted work, for example after a failed queue handoff.
+    /// Return work for automatic retry, for example after a failed queue handoff.
     fn release(self: Box<Self>);
+
+    /// End a failed job after exhausting its retry budget. Only a new explicit
+    /// flush can claim these revisions again. Edits remain eligible automatically.
+    fn fail_permanently(self: Box<Self>);
 }
 
 #[derive(Debug, PartialEq, Eq)]

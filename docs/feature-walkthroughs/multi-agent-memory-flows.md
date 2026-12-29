@@ -199,8 +199,9 @@ Start with a shared `Blackboard::with_consolidation` and the
 [trigger policy](../architecture/memory-and-rag.md#consolidation-triggers).
 The default demo leaves this disabled. The following worker-side example
 enables all four automatic triggers. Run the receive loop on a dedicated
-worker thread with a shutdown check. The caller supplies the persistence
-operation and handles failures and capacity with bounded backoff.
+worker thread with a shutdown check. The caller's `commit_with_retries`
+holds the same claim through bounded backoff and returns false only on
+final failure.
 
 ```rust
 use std::{num::NonZeroUsize, time::Duration};
@@ -211,8 +212,7 @@ fn run_worker(
     board: &dyn ConsolidationSource,
     wakes: &std::sync::mpsc::Receiver<()>,
     running: impl Fn() -> bool,
-    commit: impl Fn(&Snapshot) -> bool,
-    backoff: impl Fn(),
+    commit_with_retries: impl Fn(&Snapshot) -> bool,
 ) -> Result<(), CaptureError> {
     while running() {
         match wakes.recv_timeout(Duration::from_secs(1)) {
@@ -221,11 +221,12 @@ fn run_worker(
         }
         while running() {
             match board.capture(Capture::Automatic) {
-                Ok(Some(batch)) if commit(batch.snapshot()) => batch.acknowledge(),
                 Ok(Some(batch)) => {
-                    batch.release();
-                    backoff();
-                    break;
+                    if commit_with_retries(batch.snapshot()) {
+                        batch.acknowledge();
+                    } else {
+                        batch.fail_permanently();
+                    }
                 }
                 Ok(None) | Err(CaptureError::AtCapacity) => break,
                 Err(error) => return Err(error),
@@ -251,13 +252,17 @@ let (board, wakes) = Blackboard::with_consolidation(Limits::default(), Policy {
    ownership of the batch. Drop rejected items and delay the next attempt
    until queue space becomes available.
 2. Edit db before acknowledging its earlier version. Flush with `topics: None`
-   after acknowledgement. Expect design and the new db version. Release this
-   batch and poll again. Both live revisions return for retry, even below
+   after acknowledgement. Expect design and the new db version. Temporarily
+   return this batch with `release()` and poll again. Both revisions return even below
    threshold. See the [filtered flush and cancellation tests](../../crates/tachikoma-blackboard/src/tests/consolidation.rs).
 3. For automatic work, leave a tagged note alone until the idle interval or
    pre-expiry window. On the next poll expect a snapshot with the corresponding
    trigger, provided the note is still live. Polling after expiry cannot
    recover that note. Returning a batch slot wakes the worker again.
+4. Exhaust the job's retry budget and call `fail_permanently()`. Poll again.
+   The failed versions remain readable but cannot trigger or join another
+   automatic batch. Flush db explicitly to start a new attempt for that
+   topic. A later edit is independently eligible for automatic capture.
 
 ### Planned durable integration
 
@@ -268,9 +273,9 @@ source IDs and versions. Only after durable commit should the worker
 acknowledge the batch and report success. Later sessions can then retrieve
 the summary with provenance even after restart.
 
-For temporary failures the worker can hold a batch across bounded retries.
-On abandonment, release it and report job failure. The worker owns retry
-limits, backoff and idempotency. Cancellation returns surviving versions
+On final failure the worker calls `fail_permanently()` and reports job
+failure. Using `release()` here would start automatic retries again.
+The worker owns retry limits, backoff and idempotency. Cancellation returns surviving versions
 automatically. Job creation, the MCP flush tool and model execution remain
 integration work.
 

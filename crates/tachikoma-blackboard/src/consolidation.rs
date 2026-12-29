@@ -6,10 +6,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tachikoma_core::consolidation::{
     Capture, CaptureError, ConsolidationSource, Snapshot, SummaryBatch, Trigger,
@@ -39,28 +39,35 @@ impl Blackboard {
             active: BTreeMap::new(),
             outstanding: 0,
             next: 0,
+            #[cfg(test)]
+            monotonic: None,
         });
         (board, receiver)
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
     Pending,
     InFlight,
     Done,
     Retry,
+    ManualOnly,
 }
 
 impl Progress {
-    fn available(&self) -> bool {
-        matches!(self, Self::Pending | Self::Retry)
+    fn available(self, request: Capture<'_>) -> bool {
+        match self {
+            Self::Pending | Self::Retry => true,
+            Self::ManualOnly => matches!(request, Capture::Flush { .. }),
+            Self::InFlight | Self::Done => false,
+        }
     }
 }
 
 pub(super) struct Activity {
     scope: Scope,
-    changed: DateTime<Utc>,
+    changed: Instant,
 }
 
 pub(super) struct Scheduler {
@@ -70,21 +77,36 @@ pub(super) struct Scheduler {
     pub(super) active: BTreeMap<usize, Activity>,
     outstanding: usize,
     next: usize,
+    #[cfg(test)]
+    pub(super) monotonic: Option<Instant>,
 }
 
 impl Scheduler {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.monotonic {
+            return now;
+        }
+        Instant::now()
+    }
+
     fn notify(&self) {
         // A full channel already promises a scan. A disconnected worker
         // can still poll the board, which owns all pending work.
         let _ = self.wake.try_send(());
     }
 
-    pub(super) fn record(&mut self, session: Session, scope: Scope, changed: DateTime<Utc>) {
-        self.active.insert(session.id, Activity { scope, changed });
+    pub(super) fn record(&mut self, session: Session, scope: Scope) {
+        let changed = self.now();
+        self.active
+            .entry(session.id)
+            .and_modify(|activity| activity.changed = changed)
+            .or_insert(Activity { scope, changed });
         self.notify();
     }
 
-    pub(super) fn deleted(&mut self, id: usize, now: DateTime<Utc>) {
+    pub(super) fn deleted(&mut self, id: usize) {
+        let now = self.now();
         if let Some(activity) = self.active.get_mut(&id) {
             activity.changed = now;
         }
@@ -93,6 +115,7 @@ impl Scheduler {
     /// Round-robin across live sessions so a repeatedly released batch
     /// cannot permanently hide another session when capacity is one.
     fn due(&self, state: &State, now: DateTime<Utc>) -> Option<(usize, Trigger)> {
+        let instant = self.now();
         self.active
             .range(self.next..)
             .chain(self.active.range(..self.next))
@@ -101,9 +124,9 @@ impl Scheduler {
                     .notes
                     .range(session_range(id))
                     .map(|(_, note)| note)
-                    .filter(|note| note.progress.available());
+                    .filter(|note| note.progress.available(Capture::Automatic));
                 self.policy
-                    .trigger(notes, activity.changed, now)
+                    .trigger(notes, instant.duration_since(activity.changed), now)
                     .map(|reason| (id, reason))
             })
     }
@@ -115,7 +138,7 @@ impl Policy {
     fn trigger<'a>(
         &self,
         notes: impl Iterator<Item = &'a Note>,
-        changed: DateTime<Utc>,
+        idle_for: Duration,
         now: DateTime<Utc>,
     ) -> Option<Trigger> {
         let mut count = 0;
@@ -141,11 +164,7 @@ impl Policy {
             Some(Trigger::Count)
         } else if self.tokens.is_some_and(|limit| tokens >= limit.get()) {
             Some(Trigger::Tokens)
-        } else if self.idle.is_some_and(|window| {
-            (now - changed)
-                .to_std()
-                .is_ok_and(|elapsed| elapsed >= window)
-        }) {
+        } else if self.idle.is_some_and(|window| idle_for >= window) {
             Some(Trigger::Idle)
         } else {
             retry.then_some(Trigger::Retry)
@@ -185,7 +204,7 @@ impl ConsolidationSource for Blackboard {
         };
         let mut entries = Vec::new();
         for (_, note) in state.notes.range_mut(session_range(id)) {
-            if note.progress.available()
+            if note.progress.available(request)
                 && (trigger != Trigger::Retry || note.progress == Progress::Retry)
                 && topics
                     .as_ref()
@@ -205,7 +224,7 @@ impl ConsolidationSource for Blackboard {
         }
         let (namespace, session_id) = &scheduler.active[&id].scope;
         Ok(Some(Box::new(Claim {
-            state: Arc::clone(&self.state),
+            state: Arc::downgrade(&self.state),
             id,
             snapshot: Snapshot {
                 namespace: namespace.to_string(),
@@ -213,7 +232,7 @@ impl ConsolidationSource for Blackboard {
                 trigger,
                 entries,
             },
-            committed: false,
+            outcome: Progress::Retry,
         })))
     }
 }
@@ -221,10 +240,10 @@ impl ConsolidationSource for Blackboard {
 /// The claim owns the only snapshot. Cleanup runs exactly once, including
 /// when a cancelled task or a rejected queue item drops its box.
 struct Claim {
-    state: Arc<Mutex<State>>,
+    state: Weak<Mutex<State>>,
     id: usize,
     snapshot: Snapshot,
-    committed: bool,
+    outcome: Progress,
 }
 
 impl SummaryBatch for Claim {
@@ -233,28 +252,31 @@ impl SummaryBatch for Claim {
     }
 
     fn acknowledge(mut self: Box<Self>) {
-        self.committed = true;
+        self.outcome = Progress::Done;
     }
 
     fn release(self: Box<Self>) {
         drop(self);
     }
+
+    fn fail_permanently(mut self: Box<Self>) {
+        self.outcome = Progress::ManualOnly;
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let mut state = state.lock().unwrap();
         for entry in &self.snapshot.entries {
             // The version is the immutable session position. Delete, expiry,
             // eviction or a concurrent edit may have removed it permanently.
             if let Some(note) = state.notes.get_mut(&(self.id, entry.version))
                 && note.entry.entry_id == entry.entry_id
             {
-                note.progress = if self.committed {
-                    Progress::Done
-                } else {
-                    Progress::Retry
-                };
+                note.progress = self.outcome;
             }
         }
         let scheduler = state.scheduler.as_mut().unwrap();
