@@ -194,6 +194,24 @@ All three models load directly into the `tachikoma-tap` server process at startu
 
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 
+### Durable text tools
+
+[Indexed memory](../feature-walkthroughs/postgres-memory.md) accepts optional
+`tags`, `valid_from` and `valid_until` on `memory_save`. Times are RFC 3339.
+The start defaults to recording time. Validity is provenance for future
+temporal retrieval and does not exclude results. Long-term hits expose
+`agent_id`, `source`, `tags`, validity and `recorded_at` separately from
+merged document and passage metadata. They also report parent ID, parent
+order, one-based passage position, byte offsets and overlap length.
+
+Use any combination of `filters.metadata`, `filters.tags`,
+`filters.document_id` and `filters.source_id`. IDs are exact and tags are
+case-sensitive. Metadata-only requests require a nonempty filter.
+For `memory_delete`, send a namespace and exactly one nonblank source ID
+or document UUID. Invalid selector combinations return `INVALID_INPUT`.
+Counts cover committed documents and child passages. A missing document
+or cancelled first save returns two zeroes. Live notes are unaffected.
+
 ### Attachment Input Contract
 - Attachments on `blackboard_put`, `memory_save`, and `memory_query` accept either:
   - Inline base64 payload + `mime_type` (subject to a strict inline byte cap), or

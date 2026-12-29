@@ -8,7 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
-schemars = { workspace = true, features = ["uuid1"] }
+schemars = { workspace = true, features = ["uuid1", "chrono04"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

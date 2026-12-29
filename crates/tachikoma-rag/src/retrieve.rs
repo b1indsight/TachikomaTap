@@ -32,7 +32,7 @@ pub struct Response {
 
 // Match the BM25 cutoff in bm25.sql even when a larger model pool is
 // available. A passage ID's decimal suffix does not sort numerically.
-fn lexical_tie_key(hit: &Block) -> (&str, usize) {
+fn tie_key(hit: &Block) -> (&str, usize) {
     match hit.tier {
         Tier::LongTerm => (&hit.source, hit.position),
         Tier::ShortTerm => (&hit.passage_id, 0),
@@ -43,7 +43,7 @@ fn best_first(blocks: &mut [Block]) {
     blocks.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then_with(|| a.passage_id.cmp(&b.passage_id))
+            .then_with(|| tie_key(a).cmp(&tie_key(b)))
     });
 }
 
@@ -54,16 +54,11 @@ impl Response {
         let limit = query.top_k;
         let model_notes = if query.lexical_only() {
             self.blocks.extend(notes.into_iter().flatten());
-            self.blocks.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| lexical_tie_key(a).cmp(&lexical_tie_key(b)))
-            });
             None
         } else {
-            best_first(&mut self.blocks);
             notes
         };
+        best_first(&mut self.blocks);
         if let Some(mut notes) = model_notes {
             best_first(&mut notes);
             let mut durable = std::mem::take(&mut self.blocks).into_iter();

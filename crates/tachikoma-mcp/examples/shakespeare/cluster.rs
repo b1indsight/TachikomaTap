@@ -20,6 +20,23 @@ fn run(command: &mut Command) -> Result<()> {
 
 impl Cluster {
     pub fn start() -> Result<Self> {
+        Self::configured("")
+    }
+
+    #[cfg(test)]
+    pub fn sql(&self, sql: &str) -> Result<()> {
+        run(Command::new("psql").args([
+            "-X",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            &self.database(),
+            "-c",
+            sql,
+        ]))
+    }
+
+    pub fn configured(options: &str) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         run(Command::new("initdb").arg("-D").arg(dir.path()).args([
             "-U",
@@ -34,12 +51,10 @@ impl Cluster {
         // The server resolves '.' inside its private, mode-0700 data directory.
         let log = dir.path().join("server.log");
         let cluster = Self(dir);
-        run(cluster
-            .pg_ctl()
-            .arg("start")
-            .arg("-l")
-            .arg(&log)
-            .args(["-o", "-c listen_addresses='' -k . -p 5432"]))
+        run(cluster.pg_ctl().arg("start").arg("-l").arg(&log).args([
+            "-o",
+            &format!("-c listen_addresses='' -k . -p 5432 {options}"),
+        ]))
         .with_context(|| {
             fs::read_to_string(log).unwrap_or_else(|_| "PostgreSQL startup failed".into())
         })?;
@@ -53,6 +68,19 @@ impl Cluster {
             .arg(self.0.path())
             .args(["-w", "-t", "15"]);
         command
+    }
+
+    #[cfg(test)]
+    pub fn log(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.0.path().join("server.log"))?)
+    }
+
+    #[cfg(test)]
+    pub fn restart(&self) -> Result<()> {
+        run(self
+            .pg_ctl()
+            .args(["restart", "-m", "fast", "-l"])
+            .arg(self.0.path().join("server.log")))
     }
 
     pub fn stop(&self) -> Result<()> {
