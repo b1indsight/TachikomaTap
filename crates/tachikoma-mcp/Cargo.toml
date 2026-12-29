@@ -20,6 +20,7 @@ tachikoma-store-pg = { path = "../tachikoma-store-pg" }
 tokio.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"
 
