@@ -372,3 +372,5 @@ fn reading_another_session_does_not_sweep_unrelated_notes() {
     assert!(board.sync(sync("n", "s")).entries.is_empty());
     assert_eq!(board.state.lock().unwrap().notes.len(), 1);
 }
+
+mod consolidation;

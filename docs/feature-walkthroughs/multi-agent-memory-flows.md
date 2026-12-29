@@ -193,19 +193,86 @@ without downloading models.
 
 ## Flow 3: Automatic Blackboard Summarization into Long-Term Memory
 
-- **Trigger:** Live blackboard activity in `sess-42` crosses a consolidation threshold (entry/token count, idle timeout, pre-TTL expiration of tagged entries, or explicit `blackboard_flush`).
-- **Steps:**
-  1. `tachikoma-blackboard` emits a `ConsolidationTrigger` for `(namespace: "tachikoma-repo", session_id: "sess-42")`.
-  2. `ConsolidationWorker` snapshots unconsolidated entries up to `high_watermark_cursor` and creates a `blackboard_consolidate` job in `memory_jobs`.
-  3. Under low-priority inference scheduling (yielding to live `memory_query` calls), the local multimodal LLM runs `summarize_blackboard` to distill durable decisions, facts, tags, and referenced media into a `DistilledMemory` document.
-  4. The distilled document runs through the same Parent-Child chunking, full-modality `EmbeddingGemma 2` embedding, CJK lexical tokenization, and transactional PostgreSQL upsert as Flow 2 (using `source_kind = "blackboard_summary"`).
-  5. After PostgreSQL commit, `ConsolidationWorker` advances `consolidated_cursor` on the blackboard and marks the job `succeeded`.
-- **Success criteria:**
-  - Live `blackboard_put` / `blackboard_sync` latency stays unaffected while summarization executes in the background.
-  - Once `succeeded`, agents in later sessions (or after a daemon restart) retrieve the distilled decisions from long-term memory with provenance pointing to `blackboard:sess-42:...`.
-- **Failure and retry outcomes visible to callers:**
-  - **Malformed LLM output or temporary inference failure:** the job enters `retry_pending` (bounded retries) without advancing `consolidated_cursor`, preserving unconsolidated blackboard entries for the next attempt unless TTL expires first.
-  - **Exhausted retries:** `memory_job_status` reports `status: "failed"` with diagnostic reason; an agent can re-trigger manually via `blackboard_flush` while the entries are still live.
+### Blackboard worker handoff
+
+Start with a shared `Blackboard::with_consolidation` and the
+[trigger policy](../architecture/memory-and-rag.md#consolidation-triggers).
+The default demo leaves this disabled. The following worker-side example
+enables all four automatic triggers. Run the receive loop on a dedicated
+worker thread with a shutdown check. The caller supplies the persistence
+operation and handles failures and capacity with bounded backoff.
+
+```rust
+use std::{num::NonZeroUsize, time::Duration};
+use tachikoma_blackboard::{Blackboard, Limits, Policy};
+use tachikoma_core::consolidation::{Capture, CaptureError, ConsolidationSource, Snapshot};
+
+fn run_worker(
+    board: &dyn ConsolidationSource,
+    wakes: &std::sync::mpsc::Receiver<()>,
+    running: impl Fn() -> bool,
+    commit: impl Fn(&Snapshot) -> bool,
+    backoff: impl Fn(),
+) -> Result<(), CaptureError> {
+    while running() {
+        match wakes.recv_timeout(Duration::from_secs(1)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        while running() {
+            match board.capture(Capture::Automatic) {
+                Ok(Some(batch)) if commit(batch.snapshot()) => batch.acknowledge(),
+                Ok(Some(batch)) => {
+                    batch.release();
+                    backoff();
+                    break;
+                }
+                Ok(None) | Err(CaptureError::AtCapacity) => break,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+let (board, wakes) = Blackboard::with_consolidation(Limits::default(), Policy {
+    count: NonZeroUsize::new(12),
+    tokens: NonZeroUsize::new(2048),
+    idle: Some(Duration::from_secs(60)),
+    pre_expiry: Some(Duration::from_secs(15)),
+    max_batches: NonZeroUsize::new(2).unwrap(),
+});
+```
+
+1. Write two topics in `team/s`, design then db. For an immediate manual
+   job call `board.capture(Capture::Flush { namespace: "team", session_id: "s", topics: Some(&["db".into()]) })`.
+   The snapshot contains only db. A second identical flush returns
+   `Ok(None)` while that version is claimed. A worker queue must take
+   ownership of the batch. Drop rejected items and delay the next attempt
+   until queue space becomes available.
+2. Edit db before acknowledging its earlier version. Flush with `topics: None`
+   after acknowledgement. Expect design and the new db version. Release this
+   batch and poll again. Both live revisions return for retry, even below
+   threshold. See the [filtered flush and cancellation tests](../../crates/tachikoma-blackboard/src/tests/consolidation.rs).
+3. For automatic work, leave a tagged note alone until the idle interval or
+   pre-expiry window. On the next poll expect a snapshot with the corresponding
+   trigger, provided the note is still live. Polling after expiry cannot
+   recover that note. Returning a batch slot wakes the worker again.
+
+### Planned durable integration
+
+The integration worker creates a `blackboard_consolidate` job, summarizes
+the snapshot under low-priority inference scheduling and runs the distilled
+document through Flow 2 with `source_kind = "blackboard_summary"`. Record
+source IDs and versions. Only after durable commit should the worker
+acknowledge the batch and report success. Later sessions can then retrieve
+the summary with provenance even after restart.
+
+For temporary failures the worker can hold a batch across bounded retries.
+On abandonment, release it and report job failure. The worker owns retry
+limits, backoff and idempotency. Cancellation returns surviving versions
+automatically. Job creation, the MCP flush tool and model execution remain
+integration work.
 
 ---
 

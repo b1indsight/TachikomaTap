@@ -1,0 +1,60 @@
+//! Volatile blackboard claims for a background consolidation worker.
+
+use crate::Entry;
+
+/// Automatic polls select one due session. A flush bypasses trigger thresholds.
+#[derive(Clone, Copy)]
+pub enum Capture<'a> {
+    Automatic,
+    Flush {
+        namespace: &'a str,
+        session_id: &'a str,
+        /// None selects all topics. An empty slice selects none.
+        topics: Option<&'a [String]>,
+    },
+}
+
+/// Why the board offered this snapshot.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Trigger {
+    Count,
+    Tokens,
+    Idle,
+    PreExpiry,
+    Flush,
+    Retry,
+}
+
+/// One session's reserved live revisions in ascending cursor order.
+pub struct Snapshot {
+    pub namespace: String,
+    pub session_id: String,
+    pub trigger: Trigger,
+    pub entries: Vec<Entry>,
+}
+
+/// Hold this claim across inference and persistence. Dropping it releases
+/// surviving revisions for retry, including on task cancellation.
+pub trait SummaryBatch: Send + Sync {
+    fn snapshot(&self) -> &Snapshot;
+
+    /// Consume the claim after durable success. Never covers newer revisions.
+    fn acknowledge(self: Box<Self>);
+
+    /// Return uncommitted work, for example after a failed queue handoff.
+    fn release(self: Box<Self>);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    /// Consolidation was not enabled on this board.
+    Disabled,
+    /// Retry when an outstanding batch finishes. Nothing was reserved.
+    AtCapacity,
+}
+
+/// Poll on wake and on a timer. Stop draining on empty or at capacity.
+pub trait ConsolidationSource: Send + Sync {
+    /// Atomically select and reserve eligible versions. None means no match.
+    fn capture(&self, request: Capture<'_>) -> Result<Option<Box<dyn SummaryBatch>>, CaptureError>;
+}

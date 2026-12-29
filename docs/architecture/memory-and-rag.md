@@ -21,11 +21,47 @@ The blackboard acts as a live shared scratchpad for concurrent agents collaborat
 - **Media attachment caps:** `BlackboardEntry` may carry `attachments[]`. Inline raw bytes are permitted only under a small per-entry and global RAM budget (e.g., screenshots or short snippets); larger images, audio, or video must reference a content-addressed local blob URI so raw media cannot exhaust process memory.
 
 ### Consolidation Triggers
-The blackboard never blocks writes on model inference. Instead, it emits non-blocking `ConsolidationTrigger` events to `tachikoma-rag` when any of the following occur:
-- Unconsolidated entries in a `(namespace, session_id)` exceed a configured count or token threshold.
-- A session becomes idle for a configured window with unconsolidated entries pending.
-- Tagged or high-priority entries approach TTL expiration.
-- An agent calls `blackboard_flush` explicitly.
+Enable consolidation with `Blackboard::with_consolidation(limits, policy)`.
+The default and `new` constructors stay passive and return `CaptureError::Disabled`
+on capture. The [core contract](../../crates/tachikoma-core/src/consolidation.rs)
+is independent of MCP, storage and model execution.
+
+A successful put or returned batch slot tries to send a unit wake into a
+one-slot channel. Writes never wait for a consumer, I/O or inference. Wakes
+may coalesce or be discarded. The worker drains `Capture::Automatic` on wake
+and timer ticks, scanning live sessions in round-robin order. A disconnected
+receiver still permits polling. Pick a poll interval shorter than the
+pre-expiry window. Delay or saturation can allow a note to expire before
+capture. The board neither pins notes nor runs a timer.
+
+Each poll selects one session. Only live, unacknowledged revisions outside
+other claims qualify. Evaluate the following rules in order, skipping any
+policy field set to `None`. Each ordinary trigger captures all eligible
+revisions in that session.
+
+| Trigger | Inclusive condition |
+| --- | --- |
+| `PreExpiry` | A tagged note has positive remaining TTL at most `pre_expiry`. Encode high priority with the `priority:high` tag in the existing text API. |
+| `Count` | Eligible notes reach `count`. |
+| `Tokens` | The sum of `ceil(content UTF-8 bytes / 4)` per eligible note reaches `tokens`. This estimate requires no model tokenizer. |
+| `Idle` | At least `idle` has elapsed since the session's last successful put or actual delete. Reads, failed CAS, expiry and eviction do not reset the window. |
+| `Retry` | With no other trigger due, recapture only released revisions. This also covers cancelled filtered flushes below threshold. |
+
+`Capture::Flush` selects an exact namespace and session immediately.
+`topics: None` includes all topics. A supplied slice matches any exact topic
+and an empty slice matches none. Selection and reservation are atomic for
+both paths. Each claim owns an immutable cursor-ordered snapshot. A claim
+survives edits and removal until consumed, including when all its notes
+expire. The board allows at most `max_batches` outstanding claims, each
+bounded by one session's entry and payload limits. At capacity the caller
+receives `AtCapacity` without reserving anything. No event backlog, snapshot
+history or extra activity records for empty sessions accumulate.
+
+After durable commit, `acknowledge` marks only surviving captured
+`(entry_id, version)` pairs complete. Release or drop returns those pairs
+to eligibility. Neither path changes live data, TTL, LRU or sync cursors.
+Use source identities for idempotent ingestion if cancellation can occur
+between durable commit and acknowledgement. See the [worker example](../feature-walkthroughs/multi-agent-memory-flows.md#flow-3-automatic-blackboard-summarization-into-long-term-memory).
 
 ---
 
@@ -48,8 +84,9 @@ sequenceDiagram
     BB-->>MCP: Ok(version, session_cursor)
     MCP-->>Agent: Sub-ms ack
 
-    BB-->>Worker: ConsolidationTrigger (threshold / idle / pre-TTL / flush)
-    Worker->>BB: snapshot_unconsolidated_batch(session, cursor_range)
+    BB-->>Worker: Coalesced wake (also poll on timer)
+    Worker->>BB: capture(Automatic or scoped Flush)
+    BB-->>Worker: Exclusive batch of eligible revisions
     Worker->>PG: create_job(blackboard_consolidate, status=running)
     Worker->>Models: summarize_blackboard(batch) [multimodal local LLM]
     Models-->>Worker: DistilledMemory(title, summary_markdown, tags, source_refs)
@@ -62,7 +99,7 @@ sequenceDiagram
     Models-->>Worker: L2-normalized 768-dim vectors
     Worker->>PG: upsert_document_tx(doc, parents, children, media_assets, vectors, lexical_tokens)
     PG-->>Worker: Committed(document_id)
-    Worker->>BB: mark_consolidated(session, up_to_cursor)
+    Worker->>BB: batch.acknowledge()
     Worker->>PG: update_job(status=succeeded, document_id)
 ```
 

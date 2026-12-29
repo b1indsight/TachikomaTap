@@ -1,16 +1,20 @@
 //! Volatile, session-scoped reading notes.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use consolidation::{Progress, Scheduler};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::{RangeBounds, RangeInclusive},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tachikoma_core::{
     BlackboardError, BlackboardStore, Block, Delete, DeleteResult, Entry, Put, SyncPage,
     SyncRequest, Tier, words,
 };
 use uuid::Uuid;
+
+mod consolidation;
+pub use consolidation::Policy;
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +59,7 @@ struct Note {
     entry: Entry,
     bytes: usize,
     last_used: u64,
+    progress: Progress,
 }
 
 impl Note {
@@ -70,10 +75,8 @@ struct Session {
     cursor: u64,
 }
 
-impl Session {
-    fn range(self) -> RangeInclusive<Position> {
-        (self.id, 0)..=(self.id, self.cursor)
-    }
+fn session_range(id: usize) -> RangeInclusive<Position> {
+    (id, 0)..=(id, u64::MAX)
 }
 
 #[derive(Default)]
@@ -85,20 +88,49 @@ struct State {
     // Session ranges stay in cursor order independently of reads and eviction.
     notes: BTreeMap<Position, Note>,
     clock: u64,
+    scheduler: Option<Scheduler>,
+    #[cfg(test)]
+    now: Option<DateTime<Utc>>,
 }
 
 impl State {
-    fn expire(&mut self, range: impl RangeBounds<Position>) {
-        let now = Utc::now();
-        self.notes
-            .extract_if(range, |_, note| note.entry.expires_at <= now)
-            .for_each(drop);
+    fn now(&self) -> DateTime<Utc> {
+        #[cfg(test)]
+        if let Some(now) = self.now {
+            return now;
+        }
+        Utc::now()
+    }
+
+    /// Keep scheduling metadata only for sessions with live notes.
+    fn remove(&mut self, position: Position) -> Note {
+        let note = self.notes.remove(&position).unwrap();
+        let id = position.0;
+        if let Some(scheduler) = &mut self.scheduler
+            && self.notes.range(session_range(id)).next().is_none()
+        {
+            scheduler.active.remove(&id);
+        }
+        note
+    }
+
+    fn expire(&mut self, range: impl RangeBounds<Position>) -> DateTime<Utc> {
+        let now = self.now();
+        let expired: Vec<_> = self
+            .notes
+            .range(range)
+            .filter_map(|(&position, note)| (note.entry.expires_at <= now).then_some(position))
+            .collect();
+        for position in expired {
+            self.remove(position);
+        }
+        now
     }
 
     /// A poll only expires the requested session, even on a shared board.
     fn live_session(&mut self, scope: &Scope) -> Option<Session> {
         let session = *self.sessions.get(scope)?;
-        self.expire(session.range());
+        self.expire(session_range(session.id));
         Some(session)
     }
 
@@ -112,7 +144,7 @@ impl State {
     ) -> Result<Option<Position>, BlackboardError> {
         let current = self.sessions.get(scope).and_then(|session| {
             self.notes
-                .range(session.range())
+                .range(session_range(session.id))
                 .find(|(_, note)| note.entry.topic == topic && note.entry.key == key)
         });
         let actual = current.map_or(0, |(_, note)| note.entry.version);
@@ -166,7 +198,7 @@ impl State {
             .collect();
         oldest.sort_unstable();
         for (_, position, size) in oldest {
-            self.notes.remove(&position);
+            self.remove(position);
             count -= 1;
             total -= size;
             if count <= capacity.entries && total <= capacity.bytes {
@@ -181,7 +213,7 @@ impl State {
 #[derive(Default)]
 pub struct Blackboard {
     limits: Limits,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Blackboard {
@@ -189,7 +221,7 @@ impl Blackboard {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
 
@@ -239,11 +271,11 @@ impl BlackboardStore for Blackboard {
             &request.key,
             Some(request.expected_version),
         )?;
+        let activity = state.scheduler.as_ref().map(|_| scope.clone());
         let session = state.advance(scope)?;
+        let now = state.now();
         let entry = Entry {
-            entry_id: previous.map_or_else(Uuid::new_v4, |i| {
-                state.notes.remove(&i).unwrap().entry.entry_id
-            }),
+            entry_id: previous.map_or_else(Uuid::new_v4, |i| state.remove(i).entry.entry_id),
             topic: request.topic,
             key: request.key,
             agent_id: request.agent_id,
@@ -252,18 +284,22 @@ impl BlackboardStore for Blackboard {
             // A delayed CAS must never match a replacement after delete, TTL or LRU.
             version: session.cursor,
             session_cursor: session.cursor,
-            expires_at: Utc::now() + Duration::seconds(request.ttl_seconds.into()),
+            expires_at: now + Duration::seconds(request.ttl_seconds.into()),
         };
         // Reclaim locally first to avoid displacing another session unnecessarily.
-        state.make_room(per_session, bytes, session.range());
+        state.make_room(per_session, bytes, session_range(session.id));
         state.make_room(global, bytes, ..);
         let mut note = Note {
             entry: entry.clone(),
             bytes,
             last_used: 0,
+            progress: Progress::Pending,
         };
         note.touch(&mut state.clock);
         state.notes.insert((session.id, session.cursor), note);
+        if let (Some(scheduler), Some(scope)) = (&mut state.scheduler, activity) {
+            scheduler.record(session, scope, now);
+        }
         Ok(entry)
     }
 
@@ -279,7 +315,11 @@ impl BlackboardStore for Blackboard {
         )?;
         let session_cursor = if let Some(index) = index {
             let cursor = state.advance(scope)?.cursor;
-            state.notes.remove(&index);
+            state.remove(index);
+            let now = state.now();
+            if let Some(scheduler) = &mut state.scheduler {
+                scheduler.deleted(index.0, now);
+            }
             cursor
         } else {
             current.map_or(0, |s| s.cursor)
@@ -305,7 +345,7 @@ impl BlackboardStore for Blackboard {
         };
         let limit = request.limit.map_or(100, |n| n.get());
         let State { notes, clock, .. } = &mut *state;
-        for (_, note) in notes.range_mut(session.range()) {
+        for (_, note) in notes.range_mut(session_range(session.id)) {
             let entry = &note.entry;
             if entry.session_cursor <= request.since_cursor
                 || request
@@ -343,7 +383,7 @@ impl BlackboardStore for Blackboard {
         };
         let State { notes, clock, .. } = &mut *state;
         notes
-            .range_mut(session.range())
+            .range_mut(session_range(session.id))
             .filter_map(|(_, item)| {
                 let tokens = words(&item.entry.content);
                 let matches = terms.iter().filter(|term| tokens.contains(term)).count();
