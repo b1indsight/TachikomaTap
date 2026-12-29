@@ -199,6 +199,7 @@ async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
         parent_order: 0,
         parent_title: "Hamlet".into(),
         joiner: String::new(),
+        suffix: String::new(),
         start_byte: 0,
         end_byte: 5,
         content: "stale".into(),
@@ -343,6 +344,7 @@ async fn overlap_keeps_searchable_words() -> Result<()> {
         "foo bar PostgreSQL",
         "🧭中文 PostgreSQL",
         "foo bar /PostgreSQL",
+        "中文指南PostgreSQL",
     ] {
         client
             .save_document(json!({"namespace":"shakespeare","source_id":"guide",
@@ -371,10 +373,13 @@ async fn fenced_comments_do_not_change_the_heading_path() -> Result<()> {
     let db = Cluster::start()?;
     let server = Daemon::start(&db.database()).await?;
     let client = Client::connect(&server.url).await?;
-    for fence in ["````", "~~~~"] {
+    for fence in ["````", "~~~~", ""] {
         // Shorter runs and the other delimiter inside a fence are literal.
-        let text =
-            format!("# Setup\n{fence}sh\n```\n~~~\n# install\n{fence}\nAfter\n## Real\nFinal");
+        let text = if fence.is_empty() {
+            "# Setup\n\n    # install\n\nAfter\n## Real\nFinal".to_string()
+        } else {
+            format!("# Setup\n{fence}sh\n```\n~~~\n# install\n{fence}\nAfter\n## Real\nFinal")
+        };
         client
             .save_document(json!({"namespace":"shakespeare","source_id":"guide",
             "title":"Guide","agent_id":"a","content":text}))
@@ -455,7 +460,7 @@ async fn paged_upgrade_rolls_back_then_retries() -> Result<()> {
         SELECT 'shakespeare',i::text,'Title','a','{}',gen_random_uuid() FROM generate_series(1,2) i;
         INSERT INTO passages(document_id,position,heading_path,overlap_prefix_len,content,metadata,tokens,embedding,model)
         SELECT document_id,i,title,0,body,'{}',ARRAY[body],ARRAY[1]::real[] || array_fill(0::real,ARRAY[767]),'test'
-        FROM documents CROSS JOIN (SELECT i, CASE WHEN i=271 THEN repeat('x',1001) ELSE '中文记忆' END AS body
+        FROM documents CROSS JOIN (SELECT i, CASE WHEN i=271 THEN repeat('x',1001) WHEN i=270 THEN 'ΟΣ' ELSE '中文记忆' END AS body
             FROM generate_series(1,271) i) input;
         ALTER TABLE passages ADD CONSTRAINT reject_last CHECK(position<>271 OR cardinality(tokens)=1)")?;
     let database = db.database();
@@ -475,11 +480,16 @@ async fn paged_upgrade_rolls_back_then_retries() -> Result<()> {
             .call("memory_query", lexical(&"x".repeat(1001), 5))
             .await?;
         ensure!(result["blocks"].as_array().unwrap().len() == 2);
+        let greek = client.call("memory_query", lexical("ος", 5)).await?;
+        ensure!(
+            greek["blocks"].as_array().unwrap().len() == 2,
+            "Lost final sigma on upgrade"
+        );
         db.sql(
             "SET search_path TO shakespeare_demo;
             DO $$ BEGIN IF (SELECT count(*) FROM passages WHERE
                 tokens=CASE WHEN position=271 THEN ARRAY['title',repeat('x',1000),'x']
-                       ELSE ARRAY['title','中','文','记','忆'] END)<>542
+                       WHEN position=270 THEN ARRAY['title','ος'] ELSE ARRAY['title','中','文','记','忆'] END)<>542
                 THEN RAISE EXCEPTION 'missing rows'; END IF; END $$",
         )?;
         client.close().await?;
@@ -552,6 +562,177 @@ async fn filtered_snapshot_and_native_routes_agree() -> Result<()> {
     demo.stop().await?;
     let server = Daemon::production(&db.database(), models, Default::default()).await?;
     run(&server.url).await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn final_sigma_matches_in_both_tiers() -> Result<()> {
+    let db = Cluster::start()?;
+    let server = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&server.url).await?;
+    client
+        .call(
+            "blackboard_put",
+            json!({"namespace":"shakespeare","session_id":"s",
+        "topic":"letters","key":"sigma","agent_id":"a","content":"ΟΣ","ttl_seconds":600,"expected_version":0}),
+        )
+        .await?;
+    client.save_document(scene("ΟΣ", "ending")).await?;
+    for scope in ["short_term", "long_term"] {
+        let mut query = lexical("ος", 5);
+        query["scope"] = json!(scope);
+        query["session_id"] = json!("s");
+        let hits = client.call("memory_query", query).await?;
+        ensure!(
+            hits["blocks"][0]["content"] == "ΟΣ",
+            "Missing {scope} final sigma"
+        );
+    }
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn whitespace_is_context_without_blank_hits() -> Result<()> {
+    let db = indexed_cluster()?;
+    let server = Daemon::production(
+        &db.database(),
+        Arc::new(Fixture::default()),
+        tachikoma_mcp::Chunking::new(64, 12, 3)?,
+    )
+    .await?;
+    let client = Client::connect(&server.url).await?;
+    // Leading indentation and runs that exceed a whole window belong in context.
+    for text in [
+        "    PostgreSQL".to_owned(),
+        format!(
+            "{}PostgreSQL{}中文{}",
+            " ".repeat(80),
+            "\t".repeat(16),
+            "\n".repeat(90)
+        ),
+    ] {
+        client
+            .save_document(json!({"namespace":"shakespeare","source_id":"guide",
+            "title":"Guide","agent_id":"a","content":text}))
+            .await?;
+        let result = client.call("memory_query", lexical("Guide", 20)).await?;
+        let hits = result["blocks"].as_array().unwrap();
+        ensure!(!hits.is_empty());
+        for hit in hits {
+            let body = hit["content"].as_str().unwrap();
+            let start = hit["start_byte"].as_u64().unwrap() as usize;
+            let end = hit["end_byte"].as_u64().unwrap() as usize;
+            ensure!(
+                !body.trim().is_empty() && body.chars().count() <= 12 && body == &text[start..end],
+                "{hit}"
+            );
+        }
+        let found = client
+            .call("memory_query", lexical("PostgreSQL", 5))
+            .await?;
+        ensure!(
+            found["blocks"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("PostgreSQL")
+        );
+        ensure!(
+            result["formatted_context"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(">{text}</memory_block>")),
+            "{result}"
+        );
+    }
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn oversized_headings_fail_before_replacement() -> Result<()> {
+    let db = Cluster::start()?;
+    let server = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&server.url).await?;
+    client.save_document(scene("preserved", "original")).await?;
+    let mut save = scene("text", "next");
+    save["spans"][0]["heading_path"] = json!("x".repeat(4097));
+    let mut title = save.clone();
+    title["spans"] = json!([]);
+    title["title"] = json!("x".repeat(1025));
+    let mut heading = title.clone();
+    heading["title"] = json!("Doc");
+    heading["content"] = json!(format!("# {}", "a".repeat(32768)));
+    let mut deep = heading.clone();
+    deep["content"] = json!(
+        (1..=4)
+            .map(|depth| format!("{} {}\n", "#".repeat(depth), "a".repeat(1024)))
+            .collect::<String>()
+    );
+    // Small children can exhaust the total budget by repeating a legal title.
+    let mut repeated = title.clone();
+    repeated["title"] = json!("a".repeat(1024));
+    repeated["content"] = json!("# h\n".repeat(2000));
+    let mut explicit = repeated.clone();
+    explicit["content"] = json!(vec!["x"; 2000].join("\n"));
+    explicit["spans"] = json!(
+        (1..=2000)
+            .map(|i| json!({"end":i*2-1,"metadata":{}}))
+            .collect::<Vec<_>>()
+    );
+    for input in [heading, deep, title, save, repeated, explicit] {
+        let error = client.save_document(input).await.unwrap_err();
+        ensure!(error.to_string().contains("budget"), "{error}");
+    }
+    ensure!(
+        client.call("memory_query", lexical("preserved", 1)).await?["blocks"][0]["content"]
+            == "preserved"
+    );
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires vector and pg_textsearch"]
+async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
+    let db = indexed_cluster()?;
+    // Version 2 stored per-character lowercasing and ignored the first joiner.
+    db.sql(include_str!("../../../tachikoma-store-pg/src/schema.sql"))?;
+    db.sql(&format!("SET search_path TO shakespeare_demo,public;
+        CREATE TABLE memory_schema(singleton boolean PRIMARY KEY DEFAULT true,
+            version int NOT NULL, checkpoint text UNIQUE);
+        INSERT INTO memory_schema(version,checkpoint) VALUES(2,'test');
+        INSERT INTO documents(namespace,source_id,title,agent_id,metadata,revision)
+        VALUES('shakespeare','prior','Title','reader','{{}}',gen_random_uuid());
+        INSERT INTO passages(document_id,position,heading_path,overlap_prefix_len,content,metadata,tokens,embedding,model)
+        SELECT document_id,1,title,0,'ΟΣ','{{}}',ARRAY['title','οσ'],ARRAY[1]::real[] || array_fill(0::real,ARRAY[767]),'test'
+        FROM documents;
+        {}
+        {}
+        UPDATE memory_schema SET version=2;",
+        include_str!("../../../tachikoma-store-pg/src/v1.sql"),
+        include_str!("../../../tachikoma-store-pg/src/v2.sql")))?;
+    let server = Daemon::production(
+        &db.database(),
+        Arc::new(Fixture::default()),
+        Default::default(),
+    )
+    .await?;
+    let client = Client::connect(&server.url).await?;
+    let result = client.call("memory_query", lexical("ος", 2)).await?;
+    ensure!(
+        result["formatted_context"]
+            .as_str()
+            .unwrap()
+            .contains(">ΟΣ</memory_block>"),
+        "{result}"
+    );
+    client.close().await?;
     server.stop().await?;
     db.stop()
 }

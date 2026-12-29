@@ -88,13 +88,16 @@ sequenceDiagram
 [Production startup and verification](../feature-walkthroughs/postgres-memory.md)
 use the existing `shakespeare_demo` schema. PgStore serializes migrations in a
 transaction. Version 1 extends the unversioned documents, passages and jobs,
-retains receipts and backfills legacy parents. It rebuilds all tokens,
-including long ASCII identifiers, in batches of 128 rows ordered by
-document ID and position. Any failed page rolls back the entire migration.
+retains receipts and backfills legacy parents.
 Version 2 adds stored columns derived from the same passage row, a
 `vector(768)` HNSW inner-product index and a pg_textsearch BM25 index.
 This retains the original float arrays at the cost of duplicate vector storage.
-The schema pins one checkpoint and requires normalized embeddings.
+Version 3 applies to both modes. A pinned checkpoint identifies a production
+database and requires normalized embeddings. Version 3 preserves whitespace
+outside the indexed slices and rebuilds all earlier tokens, including long
+ASCII identifiers and context-sensitive Greek lowercase forms. Migration
+processes 128 rows at a time ordered by document ID and position. A failed
+page rolls back the entire upgrade.
 Startup verifies each native index against its table, access method,
 column, operator class and readiness. A mismatched index stops startup.
 The search module binds one set of eligibility predicates for all modes.
@@ -111,8 +114,10 @@ in one transaction. Deletion locks that same document, cancels outstanding
 jobs, removes passages and deletes the reservation. Completed receipts keep
 their original UUID. Recreating the source allocates a new UUID.
 
-Rust splits adjacent CJK characters into individual terms and lowercases
-other alphanumeric runs for both tiers. The native path encodes each term
+The core tokenizer treats each CJK character as an independent term.
+Both tiers lowercase complete alphanumeric runs before splitting long terms
+at UTF-8 boundaries. Explicit and implicit ingestion and migration use the
+same heading-then-body token composition. The native path encodes each term
 as one ASCII word for the simple parser, including in C-locale databases.
 Both routes restrict candidate eligibility by namespace, JSON containment,
 all requested tags and optional source and document IDs before cutoff.
@@ -122,10 +127,12 @@ or a tied cutoff triggers an exact filtered PostgreSQL inner-product query.
 Tied rows sort by source bytes and numeric position.
 
 For implicit text, RAG segments Markdown headings, retaining their hierarchy.
-Backtick and tilde fences protect code comments from heading detection.
+Only headings indented by up to three spaces count. Backtick and tilde
+fences protect code comments from heading detection.
 It recursively chooses paragraph, line (including list items), sentence,
 word or scalar boundaries. Parent regions are disjoint. Child overlap stays
-inside a parent and shrinks when needed to fit the next word.
+inside a parent and shrinks when needed to fit the next word. Both the
+splitter and overlap calculation use the tokenizer's CJK boundaries.
 UTF-8 byte offsets refer to the input and overlap counts
 Unicode scalars. Explicit spans keep their caller-supplied byte ends,
 heading paths, metadata and validated overlaps. Existing rows without
@@ -133,7 +140,21 @@ original offsets return null offsets. Each logical parent consists of
 ordered passage rows. RAG supplies each child's parent heading and join
 separator at ingestion. The store reads selected (parent ID, revision) pairs
 and strips overlap during assembly. Only explicit spans insert a newline
-between adjacent non-overlapping passages.
+between adjacent non-overlapping passages. Empty implicit slices carry
+no searchable content. The next child retains skipped whitespace as a
+literal prefix and the final child retains any trailing gap as a suffix.
+Search hits expose offsets into the original text for their indexed slices.
+
+Before building passages or invoking the encoder, RAG validates document
+titles and individual Markdown headings up to 1,024 UTF-8 bytes and full
+heading paths up to 4,096 bytes. It preflights implicit offsets with a
+shared path per section and checks explicit spans before copying titles.
+The 64 MiB preparation budget charges the source byte length once and,
+per child, 4,096 bytes for descriptors and a vector, the parent title
+length, and 32 times the combined heading and child byte lengths including
+overlap. This conservative estimate covers text and term expansion.
+It excludes request metadata, allocator overhead and model workspace.
+Over-budget jobs fail before replacement.
 
 ### Target schema for the full multimodal service
 

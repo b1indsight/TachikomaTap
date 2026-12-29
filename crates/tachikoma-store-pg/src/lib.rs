@@ -262,7 +262,7 @@ impl LongTermStore for PgStore {
         let (ids, revisions): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
         let rows = self.0.lock().await.client.query(
             "SELECT parent_id, parent_title,
-                string_agg(substr(content, overlap_prefix_len + 1), joiner ORDER BY position) AS body
+                string_agg(joiner || substr(content, overlap_prefix_len + 1) || suffix, '' ORDER BY position) AS body
              FROM documents JOIN passages USING (document_id)
              WHERE namespace=$1 AND (parent_id,revision) IN (SELECT * FROM unnest($2::uuid[], $3::uuid[]))
              GROUP BY parent_id, parent_title",

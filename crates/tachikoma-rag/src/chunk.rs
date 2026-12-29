@@ -1,6 +1,55 @@
-//! Structural text splitting. All budgets count Unicode scalar values.
+//! Structural splitting uses Unicode scalars. Allocation limits use bytes.
 use anyhow::{Result, ensure};
-use tachikoma_core::{Passage, Save, words};
+use std::rc::Rc;
+use tachikoma_core::{Passage, Save, continues_word, passage_tokens};
+
+const MAX_TITLE: usize = 1024;
+const MAX_PATH: usize = 4096;
+const MAX_PREPARED: usize = 64 * 1024 * 1024;
+const CHILD_OVERHEAD: usize = 4096;
+const TOKEN_BYTES_PER_INPUT_BYTE: usize = 32;
+
+/// Preflight both layouts before copying child text, tokenizing or embedding.
+/// Reserve space for gaps, then charge each repeated heading and body byte
+/// for a possible token descriptor and normalized text, plus a vector per hit.
+pub(super) struct Budget(usize);
+
+impl Budget {
+    pub fn new(request: &Save) -> Result<Self> {
+        ensure!(
+            request.title.len() <= MAX_TITLE,
+            "Title exceeds 1024-byte budget"
+        );
+        ensure!(
+            request.content.len() <= MAX_PREPARED,
+            "Passage allocation budget exceeded"
+        );
+        Ok(Self(MAX_PREPARED - request.content.len()))
+    }
+
+    pub fn charge(&mut self, heading: &str, parent: &str, bytes: usize) -> Result<()> {
+        ensure!(
+            heading.len() <= MAX_PATH,
+            "Heading path exceeds 4096-byte budget"
+        );
+        let cost =
+            CHILD_OVERHEAD + parent.len() + TOKEN_BYTES_PER_INPUT_BYTE * (heading.len() + bytes);
+        self.0 = self
+            .0
+            .checked_sub(cost)
+            .ok_or_else(|| anyhow::anyhow!("Passage allocation budget exceeded"))?;
+        Ok(())
+    }
+}
+
+/// Only offsets and one shared heading per section are needed during preflight.
+struct Child {
+    start: usize,
+    end: usize,
+    overlap: usize,
+    parent_order: usize,
+    heading: Rc<str>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Chunking {
@@ -33,42 +82,46 @@ impl Chunking {
         })
     }
 
-    pub(super) fn split(self, request: &Save) -> Result<Vec<Passage>> {
+    pub(super) fn split(self, request: &Save, mut budget: Budget) -> Result<Vec<Passage>> {
         ensure!(!request.content.trim().is_empty(), "Empty document");
-        let mut passages = Vec::new();
+        let mut children = Vec::new();
         let mut parent_order = 0;
-        for (offset, section, heading) in sections(request) {
-            let mut rest = section;
+        sections(request, |mut offset, mut rest, heading| {
             while !rest.is_empty() {
                 let (parent, tail) = rest.split_at(boundary(rest, self.parent, 0));
                 let mut cursor = 0;
+                let mut previous = 0;
                 while cursor < parent.len() {
-                    let (start, overlap) = self.prefix(parent, cursor);
+                    let (start, overlap) = if previous == cursor {
+                        self.prefix(parent, cursor)
+                    } else {
+                        (cursor, 0)
+                    };
                     let end = cursor + boundary(&parent[cursor..], self.child - overlap, 0);
-                    let text = &parent[start..end];
-                    let mut tokens = words(&heading);
-                    tokens.extend(words(text));
-                    let start_byte = offset + section.len() - rest.len() + start;
-                    passages.push(Passage {
-                        parent_order,
-                        parent_title: heading.clone(),
-                        joiner: String::new(),
-                        start_byte,
-                        end_byte: start_byte + text.len(),
-                        content: text.into(),
-                        heading_path: heading.clone(),
-                        overlap_prefix_len: overlap,
-                        tokens,
-                        metadata: Default::default(),
-                        vector: None,
-                    });
+                    // Whitespace alone carries no evidence, even if an overlap
+                    // or the heading would otherwise make it searchable.
+                    if !parent[cursor..end].trim().is_empty() {
+                        budget.charge(&heading, &heading, end - start)?;
+                        children.push(Child {
+                            start: offset + start,
+                            end: offset + end,
+                            overlap,
+                            parent_order,
+                            heading: heading.clone(),
+                        });
+                        previous = end;
+                    }
                     cursor = end;
                 }
-                parent_order += 1;
+                if previous > 0 {
+                    parent_order += 1;
+                }
+                offset += parent.len();
                 rest = tail;
             }
-        }
-        Ok(passages)
+            Ok(())
+        })?;
+        Ok(materialize(&request.content, children))
     }
 
     /// Shrink the repeated suffix if it would force a hard cut in a word
@@ -77,7 +130,7 @@ impl Chunking {
         let word = parent[cursor..]
             .chars()
             .take(self.child + 1)
-            .take_while(|c| c.is_alphanumeric())
+            .take_while(|&c| continues_word(c))
             .count();
         let budget = if word <= self.child {
             self.overlap.min(self.child - word)
@@ -94,22 +147,64 @@ impl Chunking {
     }
 }
 
-/// Keep ATX headings in the source and carry their ancestor path into each child.
-fn sections(request: &Save) -> Vec<(usize, &str, String)> {
-    let mut result = Vec::new();
+/// Keep gaps outside searchable text. Overlapping slices already contain
+/// the repeated prefix, so they never need a separator.
+fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
+    let mut previous = 0;
+    let mut passages = Vec::with_capacity(children.len());
+    for child in children {
+        let text = &content[child.start..child.end];
+        let joiner = &content[previous..child.start.max(previous)];
+        passages.push(Passage {
+            parent_order: child.parent_order,
+            parent_title: child.heading.to_string(),
+            joiner: joiner.into(),
+            suffix: String::new(),
+            start_byte: child.start,
+            end_byte: child.end,
+            content: text.into(),
+            heading_path: child.heading.to_string(),
+            overlap_prefix_len: child.overlap,
+            tokens: passage_tokens(&child.heading, text),
+            metadata: Default::default(),
+            vector: None,
+        });
+        previous = child.end;
+    }
+    if let Some(last) = passages.last_mut() {
+        last.suffix = content[previous..].into();
+    }
+    passages
+}
+
+/// Visit sections one at a time, so even a deep repeated path is checked
+/// before retaining any child layout for that section.
+fn sections(
+    request: &Save,
+    mut visit: impl FnMut(usize, &str, Rc<str>) -> Result<()>,
+) -> Result<()> {
     let mut path = vec![(0, request.title.as_str())];
     let mut start = 0;
     let mut offset = 0;
     let mut fence = None;
-    let title = |path: &[(usize, &str)]| {
-        path.iter()
+    let title = |path: &[(usize, &str)]| -> Result<Rc<str>> {
+        let bytes = path.iter().map(|(_, name)| name.len()).sum::<usize>() + 3 * (path.len() - 1);
+        ensure!(bytes <= MAX_PATH, "Heading path exceeds 4096-byte budget");
+        Ok(path
+            .iter()
             .map(|(_, name)| *name)
             .collect::<Vec<_>>()
             .join(" / ")
+            .into())
     };
     for line in request.content.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let marker = fence_marker(line);
+        let trimmed = line.trim_start_matches(' ');
+        let structural = line.len() - trimmed.len() <= 3;
+        let marker = if structural {
+            fence_marker(trimmed)
+        } else {
+            None
+        };
         if let Some((delimiter, width)) = fence {
             if marker.is_some_and(|(c, n, tail)| c == delimiter && n >= width && tail.is_empty()) {
                 fence = None;
@@ -122,28 +217,28 @@ fn sections(request: &Save) -> Vec<(usize, &str, String)> {
         {
             fence = Some((c, n));
         }
+        let trimmed = trimmed.trim_end();
         let name = trimmed.trim_start_matches('#');
         let level = trimmed.len() - name.len();
-        if (1..=6).contains(&level) && name.starts_with(char::is_whitespace) {
+        if structural && (1..=6).contains(&level) && name.starts_with(char::is_whitespace) {
             if !request.content[start..offset].trim().is_empty() {
-                result.push((start, &request.content[start..offset], title(&path)));
+                visit(start, &request.content[start..offset], title(&path)?)?;
                 start = offset;
             }
+            ensure!(
+                name.trim().len() <= MAX_TITLE,
+                "Markdown heading exceeds 1024-byte budget"
+            );
             path.retain(|(depth, _)| *depth < level);
             path.push((level, name.trim()));
         }
         offset += line.len();
     }
-    result.push((start, &request.content[start..], title(&path)));
-    result
+    visit(start, &request.content[start..], title(&path)?)
 }
 
 /// A closing fence must match the opening character and be at least as wide.
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
+fn fence_marker(trimmed: &str) -> Option<(char, usize, &str)> {
     let marker = trimmed.chars().next()?;
     if !matches!(marker, '`' | '~') {
         return None;
@@ -167,7 +262,7 @@ fn boundary(text: &str, budget: usize, level: usize) -> usize {
             .next()
             .map(|(i, c)| i + c.len()),
         3 => prefix
-            .rmatch_indices(|c: char| !c.is_alphanumeric())
+            .rmatch_indices(|c| !continues_word(c))
             .next()
             .map(|(i, c)| i + c.len()),
         _ => return end,

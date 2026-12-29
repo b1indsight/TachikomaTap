@@ -258,6 +258,8 @@ pub struct Passage {
     pub parent_title: String,
     /// Separator before the non-overlapping text when joining this child.
     pub joiner: String,
+    /// Unindexed whitespace after the last child, retained for parent expansion.
+    pub suffix: String,
     /// Half-open byte range in the original UTF-8 input, including overlap.
     pub start_byte: usize,
     pub end_byte: usize,
@@ -328,22 +330,52 @@ pub trait LongTermStore: Send + Sync {
     ) -> anyhow::Result<Vec<Block>>;
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{323af}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}')
+}
+
+/// Characters that can continue a multi-character search term. CJK scalars
+/// are independent terms and also provide safe cuts for the RAG splitter.
+pub fn continues_word(c: char) -> bool {
+    c.is_alphanumeric() && !is_cjk(c)
+}
+
 /// Use the same word boundaries at ingest time and on both query paths.
 pub fn words(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    let mut word = String::new();
-    for c in text.chars().chain([' ']) {
-        let cjk = matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
-            | '\u{20000}'..='\u{323af}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}');
-        // Keep each encoded lexeme below PostgreSQL's 2 KiB limit.
-        if (cjk || !c.is_alphanumeric() || word.len() >= 1000) && !word.is_empty() {
-            terms.push(std::mem::take(&mut word));
+    let mut start = 0;
+    for (end, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        if continues_word(c) {
+            continue;
         }
-        if cjk {
+        if start < end {
+            // Lowercase before slicing so context-sensitive mappings such as
+            // Greek final sigma see the complete word. Each byte becomes two
+            // hex digits in PostgreSQL, whose lexemes must fit in 2 KiB.
+            let lower = text[start..end].to_lowercase();
+            if lower.len() <= 1000 {
+                terms.push(lower);
+            } else {
+                let mut rest = lower.as_str();
+                while !rest.is_empty() {
+                    let (term, tail) = rest.split_at(rest.floor_char_boundary(1000));
+                    terms.push(term.to_owned());
+                    rest = tail;
+                }
+            }
+        }
+        if is_cjk(c) {
             terms.push(c.to_string());
-        } else if c.is_alphanumeric() {
-            word.extend(c.to_lowercase());
         }
+        start = end + c.len_utf8();
     }
     terms
+}
+
+/// Index headings and bodies as distinct runs, retaining term frequencies.
+pub fn passage_tokens(heading: &str, content: &str) -> Vec<String> {
+    let mut tokens = words(heading);
+    tokens.extend(words(content));
+    tokens
 }

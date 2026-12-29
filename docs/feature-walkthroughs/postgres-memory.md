@@ -45,6 +45,9 @@ Back up existing data before the one-way upgrade. Missing extensions,
 invalid indexes or mismatched checkpoints fail startup. For an unembedded
 demo corpus, re-save the original inputs through `Daemon::with_models`
 with the chosen checkpoint before upgrading. Failed migrations roll back.
+Version 3 also migrates existing indexed databases. It preserves passage
+IDs while rebuilding terms for context-sensitive lowercasing. Stop older
+daemons before upgrading.
 Use `Daemon::start` or `Daemon::with_models` on a separate unindexed
 database for the extension-free [Shakespeare demo](../../README.md).
 See the [storage map](../architecture/memory-and-rag.md#implemented-text-storage)
@@ -68,8 +71,18 @@ tests are opt-in so the demo still runs without extensions.
 
 For the overlap case, use the small settings and save `foo bar PostgreSQL`.
 Searching for `PostgreSQL` returns a child with a two-character overlap.
-Its expanded context contains the original text once. Fenced code comments
-leave the surrounding heading path intact.
+Its expanded context contains the original text once. Try
+`中文指南PostgreSQL` with the same query, then try four spaces followed by
+`PostgreSQL`. Both return the whole word. The four spaces appear in
+context without a separate whitespace hit. Fenced and four-space-indented
+code comments leave the surrounding heading path intact. Saving `ΟΣ`
+and querying `ος` works in both tiers.
+
+Over-limit saves complete with a failed job containing a budget error.
+The previous revision stays searchable. The limits are 1 KiB per title
+or Markdown heading, 4 KiB per full path and a 64 MiB preparation estimate
+for either explicit or implicit splitting. See the
+[budget calculation](../architecture/memory-and-rag.md#implemented-text-storage).
 
 The migration case injects a failure after earlier pages were updated.
 It checks rollback, retries across 542 legacy rows and verifies the same

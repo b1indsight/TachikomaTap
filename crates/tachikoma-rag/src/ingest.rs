@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use std::sync::Arc;
-use tachikoma_core::{LongTermStore, Passage, Save, TextModels, words};
+use tachikoma_core::{LongTermStore, Passage, Save, TextModels, passage_tokens};
 use uuid::Uuid;
 
 /// Verify dimension, finiteness and unit norm before committing or scoring.
@@ -15,15 +15,27 @@ pub fn validate(vector: &[f32]) -> Result<()> {
 
 fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     let mut start = 0;
-    let mut passages: Vec<Passage> = vec![];
+    let mut budget = super::chunk::Budget::new(request)?;
     if request.spans.is_empty() {
-        return config.split(request);
+        return config.split(request, budget);
     }
-    for span in request.spans.drain(..) {
+    // Check every explicit child before cloning the shared fallback title.
+    for span in &request.spans {
         let text = request
             .content
             .get(start..span.end)
             .ok_or_else(|| anyhow::anyhow!("Invalid speech boundary"))?;
+        budget.charge(
+            span.heading_path.as_deref().unwrap_or(&request.title),
+            &request.title,
+            text.len(),
+        )?;
+        start = span.end + 1;
+    }
+    let mut passages: Vec<Passage> = Vec::with_capacity(request.spans.len());
+    start = 0;
+    for span in request.spans.drain(..) {
+        let text = &request.content[start..span.end];
         ensure!(!text.trim().is_empty(), "Empty passage");
         ensure!(
             span.end == request.content.len() || request.content.as_bytes()[span.end] == b'\n',
@@ -45,8 +57,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
                 "Overlap must match the previous passage"
             );
         }
-        let mut tokens = words(&heading_path);
-        tokens.extend(words(text));
+        let tokens = passage_tokens(&heading_path, text);
         passages.push(Passage {
             parent_order: 0,
             parent_title: request.title.clone(),
@@ -56,6 +67,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
                 ""
             }
             .into(),
+            suffix: String::new(),
             start_byte: start,
             end_byte: span.end,
             content: text.into(),

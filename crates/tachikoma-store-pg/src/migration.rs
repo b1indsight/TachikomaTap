@@ -1,7 +1,7 @@
 //! Transactional upgrades of the original demo tables. Extension installation
 //! and server configuration belong to the database operator.
 use anyhow::{Context, Result, ensure};
-use tachikoma_core::words;
+use tachikoma_core::passage_tokens;
 use tokio_postgres::{Client, Transaction, types::Json};
 use uuid::Uuid;
 
@@ -50,11 +50,21 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         .await?;
     let version: i32 = row.get(0);
     ensure!(
-        (0..=2).contains(&version),
+        (0..=3).contains(&version),
         "Unsupported memory schema version {version}"
+    );
+    let indexed = row.get::<_, Option<&str>>(1).is_some();
+    ensure!(
+        model.is_some() || !indexed,
+        "Use production mode for an indexed database"
     );
     if version == 0 {
         tx.batch_execute(include_str!("v1.sql")).await?;
+    }
+    // From v3 the checkpoint distinguishes indexed databases from demos.
+    // Older rows need the same whole-word casing as new writes and queries.
+    if version < 3 {
+        tx.batch_execute(include_str!("v3.sql")).await?;
         retokenize(tx).await?;
     }
     if let Some(model) = model {
@@ -82,7 +92,7 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
                     .is_none(),
             "Embedding model mismatch or missing embeddings, re-embed the corpus before enabling production"
         );
-        if version < 2 {
+        if !indexed {
             tx.execute("UPDATE memory_schema SET checkpoint=$1", &[&model])
                 .await?;
             tx.batch_execute(include_str!("v2.sql")).await?;
@@ -90,8 +100,6 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         check_indexes(tx).await?;
         tx.batch_execute("SET hnsw.iterative_scan = strict_order; SET hnsw.ef_search = 100")
             .await?;
-    } else {
-        ensure!(version < 2, "Use production mode for an indexed database");
     }
     // A second production connection must not fail another worker's queue.
     tx.execute(
@@ -129,9 +137,7 @@ async fn retokenize(tx: &Transaction<'_>) -> Result<()> {
         for row in page {
             ids.push(row.get(0));
             positions.push(row.get(1));
-            let mut terms = words(row.get(2));
-            terms.extend(words(row.get(3)));
-            tokens.push(Json(terms));
+            tokens.push(Json(passage_tokens(row.get(2), row.get(3))));
         }
         let updated = tx
             .execute(

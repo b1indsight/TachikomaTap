@@ -15,4 +15,3 @@ ALTER TABLE passages
     ADD CHECK (abs(vector_norm(dense) - 1) < 0.001);
 CREATE INDEX passages_ip ON passages USING hnsw(dense vector_ip_ops);
 CREATE INDEX passages_bm25 ON passages USING bm25(lexical_tokens) WITH (text_config='simple');
-UPDATE memory_schema SET version = 2;
