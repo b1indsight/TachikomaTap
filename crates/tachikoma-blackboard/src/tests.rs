@@ -10,6 +10,7 @@ fn put(key: &str) -> Put {
         agent_id: "a".into(),
         content: key.into(),
         tags: vec![],
+        attachments: vec![],
         expected_version: 0,
         ttl_seconds: 60,
     }
@@ -374,3 +375,51 @@ fn reading_another_session_does_not_sweep_unrelated_notes() {
 }
 
 mod consolidation;
+
+#[test]
+fn media_handles_charge_session_and_global_capacity() {
+    use tachikoma_core::media::Attachment;
+    // A second handle alone tips this otherwise tiny note over either budget.
+    let handle = Attachment::validated("n", "image/png", "blob:example".into(), 1024);
+    let exact = Capacity {
+        entries: 10,
+        bytes: handle.resident_bytes() + 6,
+    };
+    for global in [false, true] {
+        let mut limits = Limits::default();
+        if global {
+            limits.global = exact;
+        } else {
+            limits.per_session = exact;
+        }
+        let board = Blackboard::new(limits);
+        let note = |key: &str| Put {
+            attachments: vec![handle.clone()],
+            ..put(key)
+        };
+        board.put(note("a")).unwrap();
+        let too_big = Put {
+            attachments: vec![handle.clone(); 2],
+            expected_version: 1,
+            ..put("a")
+        };
+        assert!(matches!(
+            board.put(too_big),
+            Err(BlackboardError::EntryTooLarge)
+        ));
+        assert_eq!(keys(&board), ["a"]);
+        let mut second = note("b");
+        if global {
+            second.session_id = "x".into();
+        }
+        board.put(second).unwrap();
+        let page = board.sync(sync("n", "s"));
+        if global {
+            assert!(page.entries.is_empty());
+            assert_eq!(page.next_cursor, 1);
+        } else {
+            assert_eq!(keys(&board), ["b"]);
+            assert_eq!(page.next_cursor, 2);
+        }
+    }
+}

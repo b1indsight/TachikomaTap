@@ -8,6 +8,8 @@ license.workspace = true
 models = ["dep:tachikoma-models"]
 
 [dependencies]
+tempfile = "3"
+tachikoma-media = { path = "../tachikoma-media" }
 tachikoma-models = { path = "../tachikoma-models", optional = true, features = ["pyo3"] }
 tachikoma-core.workspace = true
 anyhow.workspace = true
@@ -22,7 +24,6 @@ tokio.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
-tempfile = "3"
 
 [[example]]
 name = "shakespeare"

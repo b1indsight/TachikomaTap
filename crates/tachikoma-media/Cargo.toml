@@ -1,0 +1,19 @@
+[package]
+name = "tachikoma-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.23"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+rustix = { version = "1", features = ["fs"] }
+sha2 = "0.11"
+tachikoma-core.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+zune-jpeg = "0.5"
+
+[dev-dependencies]
+tempfile = "3"

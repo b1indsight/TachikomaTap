@@ -213,18 +213,48 @@ Counts cover committed documents and child passages. A missing document
 or cancelled first save returns two zeroes. Live notes are unaffected.
 
 ### Attachment Input Contract
-- Attachments on `blackboard_put`, `memory_save`, and `memory_query` accept either:
-  - Inline base64 payload + `mime_type` (subject to a strict inline byte cap), or
-  - Content-addressed local file/blob URI + `mime_type` (for larger audio/video/high-resolution images).
-- Any attachment exceeding configured size, duration, frame, or MIME limits is rejected synchronously at the MCP boundary before touching the blackboard, blob store, or inference workers.
+
+The live `blackboard_put` tool accepts optional `attachments`. The shared
+contract also targets future `memory_save` and `memory_query` media inputs.
+Each object requires `mime_type` and exactly one string field, `base64`
+(standard padded alphabet) or `uri` (a store-issued
+`blob:sha256:<namespace-sha256>-<original-sha256>` in lowercase hex).
+No paths or network access. The namespace must match the request.
+Sync omits empty attachments and returns `mime_type`, `uri` and original
+length `bytes` for each handle in input order. Send only MIME and URI
+when reusing a handle. A put replaces the entire attachment list.
+
+Accept at most four inputs, 128 KiB decoded per inline input, 32 MiB per
+original and 32 MiB total counting duplicates. The HTTP transport has its
+own 4 MiB request limit. Dimensions must be positive, at most 8,192 per
+axis and 8,388,608 pixels per image or frame.
+
+| MIME | Accepted profile |
+| --- | --- |
+| `image/jpeg` | JPEG still with complete end marker |
+| `image/png` | Static PNG |
+| `image/webp` | Simple single VP8 or VP8L WebP, without extended canvas |
+| `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
+| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames |
+
+The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
+blocking operations per shared instance. A validated batch retains its
+permit through publication or drop. Reads verify the digest and enforce
+the caller's byte ceiling. Complete validation and board preflight precede
+publication. The final atomic board write repeats version and capacity checks.
+See the [operator walkthrough](../feature-walkthroughs/blackboard-sync.md#share-original-media)
+for import, restart and retention.
 
 ### Structured Error and Degradation Semantics
 
 | Code / Flag | Trigger Condition | Caller-Visible Behavior |
 | --- | --- | --- |
 | `CONFLICT_VERSION_MISMATCH` | `blackboard_put` / `blackboard_delete` `expected_version` does not match current version | Write rejected; response includes `{ expected, actual }` so caller can sync and retry. |
+| `INVALID_INPUT` | Ambiguous input or missing, malformed or foreign URI | Supply exactly one source in the current namespace. |
+| `MEDIA_BUSY` | Both media permits in use | Retry later (`retryable: true`). |
+| `STORAGE_ERROR` | Unreadable or inconsistent storage | Check the private directory and original integrity. |
 | `UNSUPPORTED_MEDIA_FORMAT` | Unsupported MIME type or unparseable media header | Rejected synchronously before storage or inference. |
-| `MEDIA_PAYLOAD_TOO_LARGE` | Attachment exceeds inline RAM cap, blob byte limit, audio duration, or video frame cap | Rejected synchronously with the violated limit metadata. |
+| `MEDIA_PAYLOAD_TOO_LARGE` | Attachment exceeds inline RAM cap, blob byte limit, audio duration, or video frame cap | Rejected with `limit` and `max`, including for count, pixel and storage quotas. |
 | `INVALID_QUERY_ROUTING` | Incompatible parameters (e.g., `mode: "lexical_bm25"` with no text query and `enable_query_captioning: false`) | Rejected synchronously with actionable routing guidance. |
 | `JOB_QUEUE_SATURATED` | Bounded ingestion/consolidation queue full under heavy load | `memory_save` / `blackboard_flush` returns retryable error; `blackboard_put` still succeeds and re-triggers consolidation later. |
 | `INFERENCE_ERROR` | Query encoding fails or yields an invalid vector in vector mode | Returns `stage: "embedding"`. Requests requiring models on a model-free server still fail routing. |

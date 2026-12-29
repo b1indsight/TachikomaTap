@@ -12,10 +12,12 @@ use rmcp::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tachikoma_blackboard::Blackboard;
+use tachikoma_core::media::{AttachmentInput, MediaError, MediaStore};
 use tachikoma_core::{
     BlackboardError, BlackboardStore, Delete, JobRequest, MemoryDelete, Put, Query, Save,
     SyncRequest, TextModels,
 };
+pub use tachikoma_media::{LocalMedia, StorageLimits};
 pub use tachikoma_rag::Chunking;
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
@@ -25,11 +27,26 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 struct Tools {
     board: Arc<Blackboard>,
     memory: Arc<Memory>,
+    media: Arc<dyn MediaStore>,
     tool_router: ToolRouter<Self>,
 }
 
 fn invalid(message: &str) -> CallToolResult {
     CallToolResult::structured_error(json!({"code": "INVALID_INPUT", "message": message}))
+}
+
+fn media_error(error: MediaError) -> CallToolResult {
+    CallToolResult::structured_error(match error {
+        MediaError::InvalidInput => {
+            return invalid("Supply either base64 or an existing local blob URI in this namespace");
+        }
+        MediaError::Unsupported => json!({"code":"UNSUPPORTED_MEDIA_FORMAT"}),
+        MediaError::TooLarge { limit, max } => {
+            json!({"code":"MEDIA_PAYLOAD_TOO_LARGE","limit":limit,"max":max})
+        }
+        MediaError::Storage => json!({"code":"STORAGE_ERROR"}),
+        MediaError::Busy => json!({"code":"MEDIA_BUSY","retryable":true}),
+    })
 }
 
 fn blackboard_error(error: BlackboardError) -> CallToolResult {
@@ -40,6 +57,7 @@ fn blackboard_error(error: BlackboardError) -> CallToolResult {
         BlackboardError::InvalidTtl { max_seconds } => {
             invalid(&format!("ttl_seconds must be between 1 and {max_seconds}"))
         }
+        BlackboardError::Media(error) => media_error(error),
         BlackboardError::EntryTooLarge => invalid("Note exceeds blackboard capacity"),
         BlackboardError::SessionCapacity => CallToolResult::structured_error(json!({
             "code": "BLACKBOARD_SESSION_CAPACITY"
@@ -72,7 +90,10 @@ fn memory_error(error: MemoryError) -> CallToolResult {
 #[tool_router]
 impl Tools {
     #[tool(description = "Create or conditionally update a live session note")]
-    fn blackboard_put(&self, Parameters(request): Parameters<Put>) -> CallToolResult {
+    async fn blackboard_put(
+        &self,
+        Parameters(request): Parameters<Put<AttachmentInput>>,
+    ) -> CallToolResult {
         if [
             &request.namespace,
             &request.session_id,
@@ -87,7 +108,49 @@ impl Tools {
         {
             return invalid("Note fields and tags must be nonempty");
         }
-        match self.board.put(request) {
+        let Put {
+            namespace,
+            session_id,
+            topic,
+            key,
+            agent_id,
+            content,
+            tags,
+            expected_version,
+            ttl_seconds,
+            attachments,
+        } = request;
+        let mut note = Put {
+            namespace,
+            session_id,
+            topic,
+            key,
+            agent_id,
+            content,
+            tags,
+            expected_version,
+            ttl_seconds,
+            attachments: Vec::new(),
+        };
+        if !attachments.is_empty() {
+            let batch = match self.media.validate(&note.namespace, attachments).await {
+                Ok(batch) => batch,
+                Err(error) => return media_error(error),
+            };
+            note.attachments = batch
+                .originals()
+                .iter()
+                .map(|item| item.attachment.clone())
+                .collect();
+            if let Err(error) = self.board.preflight(&note) {
+                return blackboard_error(error);
+            }
+            note.attachments = match batch.publish().await {
+                Ok(published) => published,
+                Err(error) => return media_error(error),
+            };
+        }
+        match self.board.put(note) {
             Ok(entry) => CallToolResult::structured(json!({
                 "entry_id": entry.entry_id, "version": entry.version, "session_cursor": entry.session_cursor,
                 "expires_at": entry.expires_at, "consolidation_scheduled": false
@@ -216,6 +279,7 @@ pub struct Daemon {
     stop: oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
     worker: JoinHandle<()>,
+    temporary: Option<tempfile::TempDir>,
 }
 
 impl Daemon {
@@ -233,6 +297,7 @@ impl Daemon {
             PgStore::connect(database).await?,
             models,
             Chunking::default(),
+            None,
         )
         .await
     }
@@ -244,20 +309,44 @@ impl Daemon {
         chunking: Chunking,
     ) -> anyhow::Result<Self> {
         let store = PgStore::production(database, models.model_id()).await?;
-        Self::serve(store, Some(models), chunking).await
+        Self::serve(store, Some(models), chunking, None).await
+    }
+
+    /// Run the model-free daemon with a caller-owned persistent media store.
+    pub async fn with_media(database: &str, media: Arc<dyn MediaStore>) -> anyhow::Result<Self> {
+        Self::serve(
+            PgStore::connect(database).await?,
+            None,
+            Chunking::default(),
+            Some(media),
+        )
+        .await
     }
 
     async fn serve(
         store: PgStore,
         models: Option<Arc<dyn TextModels>>,
         chunking: Chunking,
+        media: Option<Arc<dyn MediaStore>>,
     ) -> anyhow::Result<Self> {
+        let (media, temporary) = match media {
+            Some(media) => (media, None),
+            None => {
+                tokio::task::spawn_blocking(|| -> std::io::Result<_> {
+                    let directory = tempfile::tempdir()?;
+                    let store = LocalMedia::open(directory.path(), StorageLimits::default())?;
+                    Ok((Arc::new(store) as Arc<dyn MediaStore>, Some(directory)))
+                })
+                .await??
+            }
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let board = Arc::new(Blackboard::default());
         let (memory, worker) =
             Memory::with_chunking(board.clone(), Arc::new(store), models, chunking);
         let tools = Tools {
+            media,
             board: board.clone(),
             memory: Arc::new(memory),
             tool_router: Tools::tool_router(),
@@ -283,6 +372,7 @@ impl Daemon {
             stop,
             server,
             worker,
+            temporary,
         })
     }
 
@@ -291,6 +381,9 @@ impl Daemon {
         let _ = self.stop.send(());
         self.server.await??;
         self.worker.await?;
+        if let Some(directory) = self.temporary {
+            tokio::task::spawn_blocking(move || directory.close()).await??;
+        }
         Ok(())
     }
 }
