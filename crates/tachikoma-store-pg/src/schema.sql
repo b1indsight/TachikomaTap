@@ -36,7 +36,3 @@ CREATE TABLE IF NOT EXISTS jobs (
     embedding_count integer NOT NULL DEFAULT 0,
     error text
 );
-
--- The single daemon's queue lives in RAM. A restart cannot resume its payloads.
-UPDATE jobs SET status = 'failed', error = 'daemon restarted during ingestion'
-WHERE status IN ('queued', 'running');

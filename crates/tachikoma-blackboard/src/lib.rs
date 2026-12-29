@@ -352,6 +352,8 @@ impl BlackboardStore for Blackboard {
                     let note = &item.entry;
                     Block {
                         parent_revision: None,
+                        parent_id: None,
+                        provenance: None,
                         heading_path: None,
                         tier: Tier::ShortTerm,
                         passage_id: note.entry_id.to_string(),

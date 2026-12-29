@@ -13,8 +13,10 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tachikoma_blackboard::Blackboard;
 use tachikoma_core::{
-    BlackboardError, BlackboardStore, Delete, JobRequest, Put, Query, Save, SyncRequest, TextModels,
+    BlackboardError, BlackboardStore, Delete, JobRequest, MemoryDelete, Put, Query, Save,
+    SyncRequest, TextModels,
 };
+pub use tachikoma_rag::Chunking;
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -51,6 +53,7 @@ fn blank(value: &str) -> bool {
 
 fn memory_error(error: MemoryError) -> CallToolResult {
     CallToolResult::structured_error(match error {
+        MemoryError::InvalidInput(reason) => return invalid(reason),
         MemoryError::InvalidRoute(reason) => {
             json!({"code": "INVALID_QUERY_ROUTING", "message": reason})
         }
@@ -146,6 +149,16 @@ impl Tools {
         }
     }
 
+    #[tool(
+        description = "Delete a durable document by namespace and either document_id or source_id"
+    )]
+    async fn memory_delete(&self, Parameters(request): Parameters<MemoryDelete>) -> CallToolResult {
+        match self.memory.delete(request).await {
+            Ok(counts) => CallToolResult::structured(json!(counts)),
+            Err(error) => memory_error(error),
+        }
+    }
+
     #[tool(description = "Check a queued ingestion job")]
     async fn memory_job_status(
         &self,
@@ -216,11 +229,34 @@ impl Daemon {
         database: &str,
         models: Option<Arc<dyn TextModels>>,
     ) -> anyhow::Result<Self> {
+        Self::serve(
+            PgStore::connect(database).await?,
+            models,
+            Chunking::default(),
+        )
+        .await
+    }
+
+    /// Require native vector and BM25 indexes and the matching embedding checkpoint.
+    pub async fn production(
+        database: &str,
+        models: Arc<dyn TextModels>,
+        chunking: Chunking,
+    ) -> anyhow::Result<Self> {
+        let store = PgStore::production(database, models.model_id()).await?;
+        Self::serve(store, Some(models), chunking).await
+    }
+
+    async fn serve(
+        store: PgStore,
+        models: Option<Arc<dyn TextModels>>,
+        chunking: Chunking,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let board = Arc::new(Blackboard::default());
-        let store = Arc::new(PgStore::connect(database).await?);
-        let (memory, worker) = Memory::start(board.clone(), store, models);
+        let (memory, worker) =
+            Memory::with_chunking(board.clone(), Arc::new(store), models, chunking);
         let tools = Tools {
             board: board.clone(),
             memory: Arc::new(memory),

@@ -13,18 +13,13 @@ pub fn validate(vector: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn split(request: &mut Save) -> Result<Vec<Passage>> {
+fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     let mut start = 0;
     let mut passages: Vec<Passage> = vec![];
     if request.spans.is_empty() {
-        request.spans.push(tachikoma_core::Span {
-            end: request.content.len(),
-            heading_path: None,
-            overlap_prefix_len: 0,
-            metadata: Default::default(),
-        });
+        return config.split(request);
     }
-    for span in request.spans.drain(..) {
+    for span in &mut request.spans {
         let text = request
             .content
             .get(start..span.end)
@@ -34,8 +29,11 @@ fn split(request: &mut Save) -> Result<Vec<Passage>> {
             span.end == request.content.len() || request.content.as_bytes()[span.end] == b'\n',
             "Expected newline between passages"
         );
-        start = span.end + 1;
-        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
+
+        let heading_path = span
+            .heading_path
+            .take()
+            .unwrap_or_else(|| request.title.clone());
         ensure!(!heading_path.trim().is_empty(), "Empty heading path");
         if span.overlap_prefix_len > 0 {
             let end = text
@@ -53,13 +51,17 @@ fn split(request: &mut Save) -> Result<Vec<Passage>> {
         let mut tokens = words(&heading_path);
         tokens.extend(words(text));
         passages.push(Passage {
+            parent_order: 0,
+            start_byte: start,
+            end_byte: span.end,
             content: text.into(),
             heading_path,
             overlap_prefix_len: span.overlap_prefix_len,
             tokens,
-            metadata: span.metadata,
+            metadata: std::mem::take(&mut span.metadata),
             vector: None,
         });
+        start = span.end + 1;
     }
     ensure!(
         start == request.content.len() + 1,
@@ -74,9 +76,10 @@ pub async fn ingest(
     models: Option<Arc<dyn TextModels>>,
     id: Uuid,
     mut request: Save,
+    config: super::Chunking,
 ) -> Result<()> {
     store.begin(id).await?;
-    let mut passages = split(&mut request)?;
+    let mut passages = split(&mut request, config)?;
     let model = models.as_ref().map(|m| m.model_id());
     if let Some(models) = models {
         passages = tokio::task::spawn_blocking(move || -> Result<_> {

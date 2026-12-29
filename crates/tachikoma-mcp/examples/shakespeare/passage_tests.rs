@@ -376,3 +376,6 @@ async fn lexical_ties_keep_numeric_positions_across_limits_and_model_profiles() 
     }
     db.stop()
 }
+
+#[path = "indexed_memory.rs"]
+mod indexed_memory;

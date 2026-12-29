@@ -1,19 +1,25 @@
-//! Single-daemon PostgreSQL backend for the text demo.
+//! Versioned PostgreSQL memory with private exact and indexed production modes.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use tachikoma_core::{Block, Filters, Job, LongTermStore, Parent, Passage, Save, Search, Tier};
+use tachikoma_core::{
+    Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Parent, Passage, Provenance, Save,
+    Search, Tier,
+};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls, Row, types::Json};
 use uuid::Uuid;
 
 mod dense;
+mod migration;
+mod search;
 
 pub struct PgStore(Mutex<State>);
 
 struct State {
     client: Client,
+    checkpoint: Option<String>,
     // Only this daemon writes the private schema. Keep at most one filtered
     // snapshot to avoid transferring the full embedding matrix per query.
     vectors: Option<dense::Snapshot>,
@@ -22,16 +28,26 @@ struct State {
 impl PgStore {
     /// Initialize an isolated schema in the demo's private database.
     pub async fn connect(database: &str) -> Result<Self> {
-        let (client, connection) = tokio_postgres::connect(database, NoTls).await?;
+        Self::open(database, None).await
+    }
+
+    /// Upgrade a database with vector and pg_textsearch already installed.
+    pub async fn production(database: &str, checkpoint: &str) -> Result<Self> {
+        Self::open(database, Some(checkpoint)).await
+    }
+
+    async fn open(database: &str, model: Option<&str>) -> Result<Self> {
+        let (mut client, connection) = tokio_postgres::connect(database, NoTls).await?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
                 eprintln!("PostgreSQL connection failed: {error}");
             }
         });
-        client.batch_execute(include_str!("schema.sql")).await?;
+        migration::initialize(&mut client, model).await?;
         Ok(Self(Mutex::new(State {
             client,
             vectors: None,
+            checkpoint: model.map(str::to_owned),
         })))
     }
 }
@@ -52,6 +68,18 @@ fn block(row: Row) -> Block {
     let source: String = row.get("source_id");
     let position = row.get::<_, i32>("position") as usize;
     Block {
+        parent_id: Some(row.get("parent_id")),
+        provenance: Some(Provenance {
+            parent_order: row.get("parent_order"),
+            start_byte: row.get("start_byte"),
+            end_byte: row.get("end_byte"),
+            overlap_prefix_len: row.get("overlap_prefix_len"),
+            agent_id: row.get("agent_id"),
+            tags: row.get("tags"),
+            valid_from: row.get("valid_from"),
+            valid_until: row.get("valid_until"),
+            recorded_at: row.get("recorded_at"),
+        }),
         parent_revision: Some(row.get("revision")),
         heading_path: Some(row.get("heading_path")),
         tier: Tier::LongTerm,
@@ -79,7 +107,9 @@ impl LongTermStore for PgStore {
                 ON CONFLICT (namespace, source_id) DO UPDATE SET source_id = excluded.source_id
                 RETURNING document_id
             )
-            INSERT INTO jobs (document_id) SELECT document_id FROM reserved RETURNING *",
+            INSERT INTO jobs (document_id, owner_pid, owner_start)
+            SELECT document_id, pid, backend_start FROM reserved, pg_stat_activity
+            WHERE pid=pg_backend_pid() RETURNING *",
                 &[&request.namespace, &request.source_id],
             )
             .await?;
@@ -87,15 +117,16 @@ impl LongTermStore for PgStore {
     }
 
     async fn begin(&self, id: Uuid) -> Result<()> {
-        self.0
+        let updated = self.0
             .lock()
             .await
             .client
             .execute(
-                "UPDATE jobs SET status = 'running', attempt_count = 1 WHERE job_id = $1",
+                "UPDATE jobs SET status = 'running', attempt_count = 1 WHERE job_id = $1 AND status='queued'",
                 &[&id],
             )
             .await?;
+        ensure!(updated == 1, "Job no longer queued");
         Ok(())
     }
 
@@ -105,7 +136,7 @@ impl LongTermStore for PgStore {
             .await
             .client
             .execute(
-                "UPDATE jobs SET status = 'failed', error = $2 WHERE job_id = $1",
+                "UPDATE jobs SET status = 'failed', error = $2 WHERE job_id = $1 AND status IN ('queued','running')",
                 &[&id, &reason],
             )
             .await?;
@@ -120,19 +151,35 @@ impl LongTermStore for PgStore {
         model: Option<&str>,
     ) -> Result<()> {
         let mut state = self.0.lock().await;
+        ensure!(!passages.is_empty(), "Empty replacement");
+        if let Some(checkpoint) = &state.checkpoint {
+            ensure!(
+                model == Some(checkpoint.as_str()) && passages.iter().all(|p| p.vector.is_some()),
+                "Embedding model mismatch"
+            );
+        }
         // Invalidate before awaiting COMMIT, even if the caller is cancelled.
         state.vectors = None;
         let tx = state.client.transaction().await?;
         let row = tx
             .query_one(
-                "UPDATE documents SET title = $2, agent_id = $3, metadata = $4, revision = $1
-             WHERE document_id = (SELECT document_id FROM jobs WHERE job_id = $1)
-             RETURNING document_id",
+                "UPDATE documents d SET title=$2, agent_id=$3, metadata=$4, revision=$1,
+                    tags=$5, valid_from=coalesce($6, now()), valid_until=$7,
+                    recorded_at=now(), generation=j.generation
+                 FROM jobs j WHERE j.job_id=$1 AND j.status='running'
+                   AND d.document_id=j.document_id AND d.namespace=$8 AND d.source_id=$9
+                   AND d.generation < j.generation
+                 RETURNING d.document_id",
                 &[
                     &id,
                     &request.title,
                     &request.agent_id,
                     &Json(request.metadata),
+                    &request.tags,
+                    &request.valid_from,
+                    &request.valid_until,
+                    &request.namespace,
+                    &request.source_id,
                 ],
             )
             .await?;
@@ -140,14 +187,16 @@ impl LongTermStore for PgStore {
         tx.execute("DELETE FROM passages WHERE document_id = $1", &[&parent])
             .await?;
         tx.execute(
-            "INSERT INTO passages (document_id, position, heading_path, overlap_prefix_len,
-                                   content, metadata, tokens, embedding, model)
-             SELECT $1, i, heading_path, overlap_prefix_len, content, metadata, tokens, vector, $3
-             FROM ROWS FROM(jsonb_to_recordset($2) AS
-                (heading_path text, overlap_prefix_len integer, content text, metadata jsonb,
-                 tokens text[], vector real[]))
-             WITH ORDINALITY AS batch(heading_path, overlap_prefix_len, content, metadata, tokens, vector, i)",
-            &[&parent, &Json(passages), &model]).await?;
+            include_str!("replace.sql"),
+            &[
+                &parent,
+                &Json(passages),
+                &model,
+                &(!request.spans.is_empty()),
+                &request.title,
+            ],
+        )
+        .await?;
         tx.execute(
             "UPDATE jobs SET status = 'succeeded',
                 passage_ids = (SELECT array_agg($2::text || ':' || position ORDER BY position)
@@ -171,33 +220,67 @@ impl LongTermStore for PgStore {
             .await?))
     }
 
-    async fn parents(&self, namespace: &str, revisions: &[Uuid]) -> Result<HashMap<Uuid, Parent>> {
-        // Adjacent children with a shared prefix continue the previous text directly.
-        // PostgreSQL substring offsets are one-based Unicode character positions.
-        let rows = self
-            .0
-            .lock()
-            .await
-            .client
-            .query(
-                "SELECT revision, title,
-                    string_agg(substr(content, overlap_prefix_len + 1),
-                               CASE WHEN overlap_prefix_len = 0 THEN chr(10) ELSE '' END
-                               ORDER BY position) AS body
-             FROM documents JOIN passages USING (document_id)
-             WHERE namespace = $1 AND revision = ANY($2)
-             GROUP BY revision, title",
-                &[&namespace, &revisions],
+    async fn delete(&self, request: MemoryDelete) -> Result<Deleted> {
+        ensure!(
+            request.document_id.is_some() != request.source_id.is_some(),
+            "Expected one selector"
+        );
+        let mut state = self.0.lock().await;
+        state.vectors = None;
+        let tx = state.client.transaction().await?;
+        // Lock the document before counting children or cancelling jobs. A
+        // concurrent replacement must finish first or see a missing document.
+        let row = tx
+            .query_opt(
+                "SELECT document_id, revision FROM documents WHERE namespace=$1
+            AND (document_id=$2 OR source_id=$3) FOR UPDATE",
+                &[&request.namespace, &request.document_id, &request.source_id],
             )
             .await?;
+        let mut counts = Deleted {
+            deleted_documents: 0,
+            deleted_chunks: 0,
+        };
+        if let Some(row) = row {
+            let id: Uuid = row.get(0);
+            counts.deleted_documents = u64::from(row.get::<_, Option<Uuid>>(1).is_some());
+            tx.execute(
+                "UPDATE jobs SET status='failed', error='document deleted'
+                WHERE document_id=$1 AND status IN ('queued','running')",
+                &[&id],
+            )
+            .await?;
+            counts.deleted_chunks = tx
+                .execute("DELETE FROM passages WHERE document_id=$1", &[&id])
+                .await?;
+            tx.execute("DELETE FROM documents WHERE document_id=$1", &[&id])
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(counts)
+    }
+
+    async fn parents(
+        &self,
+        namespace: &str,
+        keys: &[(Uuid, Uuid)],
+    ) -> Result<HashMap<Uuid, Parent>> {
+        let (ids, revisions): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+        let rows = self.0.lock().await.client.query(
+            "SELECT parent_id, parent_title,
+                string_agg(substr(content, overlap_prefix_len + 1), joiner ORDER BY position) AS body
+             FROM documents JOIN passages USING (document_id)
+             WHERE namespace=$1 AND (parent_id,revision) IN (SELECT * FROM unnest($2::uuid[], $3::uuid[]))
+             GROUP BY parent_id, parent_title",
+            &[&namespace,&ids,&revisions]).await?;
         Ok(rows
             .into_iter()
             .map(|row| {
                 (
-                    row.get("revision"),
+                    row.get(0),
                     Parent {
-                        title: row.get("title"),
-                        content: row.get("body"),
+                        title: row.get(1),
+                        content: row.get(2),
                     },
                 )
             })
@@ -212,30 +295,7 @@ impl LongTermStore for PgStore {
         limit: usize,
     ) -> Result<Vec<Block>> {
         let mut state = self.0.lock().await;
-        let State { client, vectors } = &mut *state;
-        let metadata = Json(&filters.metadata);
-        let limit = i64::try_from(limit)?;
-        let rows = match search {
-            Search::Metadata => client.query(
-                "SELECT document_id, revision, source_id, position, heading_path, content, d.metadata || p.metadata AS provenance,
-                 1.0::float8 AS score FROM documents d JOIN passages p USING(document_id)
-                 WHERE namespace = $1 AND d.metadata @> $2 ORDER BY source_id, position LIMIT $3",
-                &[&namespace, &metadata, &limit],
-            ).await?,
-            Search::Bm25(terms) => client.query(include_str!("bm25.sql"),
-                &[&namespace, &metadata, &terms, &limit]).await?,
-            Search::Vector(query, model) => {
-                if vectors.as_ref().is_none_or(|s| !s.matches(namespace,filters,model)) {
-                    *vectors = Some(dense::Snapshot::load(client,namespace,filters,model).await?);
-                }
-                let (ids, positions, scores) = vectors.as_ref().unwrap().top(query,limit as usize);
-                client.query(
-                    "SELECT document_id, revision, source_id, position, heading_path, content, d.metadata || p.metadata AS provenance, score
-                     FROM unnest($1::uuid[], $2::int[], $3::float8[]) WITH ORDINALITY AS hits(document_id, position, score, i)
-                     JOIN passages p USING(document_id, position) JOIN documents d USING(document_id) ORDER BY i",
-                    &[&ids,&positions,&scores]).await?
-            }
-        };
+        let rows = state.candidates(namespace, filters, search, limit).await?;
         Ok(rows.into_iter().map(block).collect())
     }
 }

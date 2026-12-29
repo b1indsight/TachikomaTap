@@ -25,10 +25,19 @@ impl Snapshot {
     ) -> Result<Self> {
         let values = client
             .query(
-                "SELECT document_id, position, model, embedding
+                &format!(
+                    "SELECT document_id, position, model, embedding
              FROM documents d JOIN passages USING(document_id)
-             WHERE namespace = $1 AND d.metadata @> $2 ORDER BY source_id, position",
-                &[&namespace, &Json(&filters.metadata)],
+             WHERE {} ORDER BY source_id COLLATE \"C\", position",
+                    super::search::FILTER
+                ),
+                &[
+                    &namespace,
+                    &Json(&filters.metadata),
+                    &filters.tags,
+                    &filters.document_id,
+                    &filters.source_id,
+                ],
             )
             .await?;
         let mut rows = Vec::with_capacity(values.len());
