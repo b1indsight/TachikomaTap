@@ -46,12 +46,13 @@ cargo test --locked -p tachikoma-models --features pyo3 --test offline -- --igno
    allows 22 GiB overall, reserves 4 GiB workspace, queues four requests and
    selects BF16, 280 image tokens, 256 completion tokens and 8,192 ranking
    tokens. Use FP32 where required and increase memory for the larger tensors.
-2. Submit text, a red PNG, stereo PCM at 48 kHz and RGB frames at 2 fps.
+2. Submit text, a red PNG, stereo PCM at 48 kHz and RGB frames at 2.5 fps.
    Check the 768-component mixed vector, then describe the image. Verify the
    reranker rejects a candidate containing a turn delimiter and returns two
    scores for the caption and an unrelated passage.
-3. Summarize the entry with the attached media. Expect a title, nonempty
-   Markdown, tags and the original UUID. Wording depends on the checkpoint.
+3. Summarize 32 entries, including the one with attached media. Expect a title,
+   nonempty Markdown and tags within the 256-token completion. Rust attaches
+   all 32 source UUIDs in snapshot order. Wording depends on the checkpoint.
 4. Check overload and cancellation without large weights using
    `cargo test --locked -p tachikoma-models --features pyo3 --lib`.
    The [scheduler test](../../crates/tachikoma-models/src/scheduler.rs)
@@ -66,7 +67,8 @@ cargo test --locked -p tachikoma-models --features pyo3 --test offline -- --igno
    retries while loading and during teardown, then verifies recovery.
 5. For small single-file and sharded checkpoints, processor arguments,
    generation limits, cross-document image limits, 16-bit grayscale, EXIF
-   rotation, alpha compositing, Jina hook rejection, score order and a
+   and XMP rotation, transparency keys, fractional video timestamps in both
+   processors, Jina hook rejection, score order and a
    token limit checked before the forward pass, run
    `PYTHONPATH=crates/tachikoma-models/src "$PYO3_PYTHON" -m unittest discover -s crates/tachikoma-models/tests`.
 

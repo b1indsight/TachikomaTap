@@ -87,11 +87,11 @@ async fn local_packages() -> anyhow::Result<()> {
         ModalityPart::VideoFrames {
             width: 96,
             height: 96,
-            fps: 2.,
+            fps: 2.5,
             frames: vec![vec![0; 96 * 96 * 3]; 4],
         },
     ];
-    let batch = batch(media[1..].to_vec());
+    let mut batch = batch(media[1..].to_vec());
     let vector = models
         .embed_query(ModalityInput {
             title: None,
@@ -119,8 +119,26 @@ async fn local_packages() -> anyhow::Result<()> {
             .len(),
         2
     );
+    // The source list alone cannot fit in this 256-token completion.
+    for index in 1..32 {
+        let mut note = batch.entries[0].0.clone();
+        note.entry_id = format!("d5b16e5a-b04d-4d37-aab9-{index:012x}").parse()?;
+        note.agent_id = format!("reviewer-{index}");
+        note.session_cursor += index;
+        note.content = "I approve the selected brand color.".into();
+        batch.entries.push((note, vec![]));
+    }
+    let ids: Vec<_> = batch
+        .entries
+        .iter()
+        .map(|(note, _)| note.entry_id)
+        .collect();
     let memory = models.summarize_blackboard(batch).await?;
-    eprintln!("{memory:?}");
-    assert_eq!(memory.source_entry_ids.len(), 1);
+    eprintln!(
+        "{} ({} sources)",
+        memory.title,
+        memory.source_entry_ids.len()
+    );
+    assert_eq!(memory.source_entry_ids, ids);
     Ok(())
 }

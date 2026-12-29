@@ -101,20 +101,34 @@ fn json_body(raw: &str) -> &str {
 }
 
 fn parse_summary(raw: &str, batch: &SummarizationBatch) -> Result<DistilledMemory, ModelError> {
-    let memory: DistilledMemory =
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Summary {
+        title: String,
+        summary_markdown: String,
+        tags: Vec<String>,
+    }
+
+    let summary: Summary =
         serde_json::from_str(json_body(raw)).map_err(|e| ModelError::Output(e.to_string()))?;
-    if memory.title.trim().is_empty()
-        || memory.summary_markdown.trim().is_empty()
-        || !valid_tags(&memory.tags)
-        || memory.source_entry_ids.len() != batch.entries.len()
-        || !batch
+    if summary.title.trim().is_empty()
+        || summary.summary_markdown.trim().is_empty()
+        || !valid_tags(&summary.tags)
+    {
+        return Err(ModelError::Output("invalid summary".into()));
+    }
+    // Admission verified unique IDs. Copy them from the same immutable snapshot
+    // so a large batch never spends completion tokens reproducing UUIDs.
+    Ok(DistilledMemory {
+        title: summary.title,
+        summary_markdown: summary.summary_markdown,
+        tags: summary.tags,
+        source_entry_ids: batch
             .entries
             .iter()
-            .all(|(entry, _)| memory.source_entry_ids.contains(&entry.entry_id))
-    {
-        return Err(ModelError::Output("invalid summary or source IDs".into()));
-    }
-    Ok(memory)
+            .map(|(entry, _)| entry.entry_id)
+            .collect(),
+    })
 }
 
 fn parse_caption(raw: &str) -> Result<MediaDescription, ModelError> {
@@ -239,6 +253,15 @@ impl ModelRuntime for FullModels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_only_populated_source_seconds() {
+        let samples = |count, fps| input::video_indices(count, fps).collect::<Vec<_>>();
+        assert_eq!(samples(60, 29.97), [0, 30]);
+        assert_eq!(samples(91, 29.97), [0, 30, 60, 90]);
+        assert_eq!(samples(10, 2.5), [0, 3, 5, 8]);
+        assert_eq!(samples(4, 0.6), [0, 1, 2, 3]);
+    }
 
     #[test]
     fn rejects_unbounded_or_malformed_media_before_enqueue() {

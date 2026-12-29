@@ -14,12 +14,10 @@ fn require(condition: bool, message: &str) -> Result<(), ModelError> {
     }
 }
 
-/// One sample per second at most. Admission uses the iterator's exact
-/// length, while the worker evaluates the indices once for the Python call.
-pub(super) fn video_indices(frames: usize, fps: f32) -> impl ExactSizeIterator<Item = usize> {
-    let step = f64::from(fps.max(1.));
-    let count = (frames as f64 / step).ceil() as usize;
-    (0..count).map(move |i| (i as f64 * step) as usize)
+/// Select the first frame in each populated second of the source timeline.
+pub(super) fn video_indices(frames: usize, fps: f32) -> impl Iterator<Item = usize> {
+    let second = move |i: usize| (i as f32 / fps) as usize;
+    (0..frames).filter(move |&i| i == 0 || second(i) != second(i - 1))
 }
 
 #[derive(Default)]
@@ -100,7 +98,7 @@ impl Budget {
                     "invalid RGB video dimensions, rate or frame count",
                 )?;
                 self.container(frames)?;
-                self.frames += video_indices(frames.len(), *fps).len();
+                self.frames += video_indices(frames.len(), *fps).count();
                 require(self.frames <= 32, "sampled video frame budget exceeded")?;
                 for frame in frames {
                     require(

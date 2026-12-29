@@ -1499,6 +1499,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "pyo3",
+ "serde",
  "serde_json",
  "tachikoma-core",
  "tokio",

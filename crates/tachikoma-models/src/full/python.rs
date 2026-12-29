@@ -143,7 +143,11 @@ impl Runtime {
                 serde_json::json!({"namespace":batch.namespace,"session_id":batch.session_id});
             list.append(("text", session.to_string()))?;
             for (entry, media) in &batch.entries {
-                list.append(("text", format!("\n{}", serde_json::json!(entry))))?;
+                let mut note = serde_json::json!(entry);
+                if let Some(fields) = note.as_object_mut() {
+                    fields.remove("entry_id");
+                }
+                list.append(("text", format!("\n{note}")))?;
                 for part in media {
                     append(&list, part)?;
                 }
@@ -208,8 +212,8 @@ class Recorder:
         image = ('image', 'image/png', b'png')
         if summary:
             assert parts[-1] == image and json.loads(parts[1][1])['content'] == 'chart'
-            return json.dumps(dict(title='T', summary_markdown='chart', tags=[],
-                source_entry_ids=[json.loads(parts[1][1])['entry_id']]))
+            assert all('entry_id' not in text for kind, text, *_ in parts if kind == 'text')
+            return json.dumps(dict(title='T', summary_markdown='chart', tags=[]))
         assert parts == [image, ('text','hint')]
         return '{"caption_markdown":"graph","extracted_tags":["tag"]}'
 "#
@@ -525,6 +529,24 @@ class Recorder:
             models.summarize_blackboard(batch_with(vec![image.clone(), text])).await,
             Err(ModelError::Invalid(message)) if message == "media required"
         ));
+        // The 32 UUIDs alone would overflow the largest allowed completion.
+        for count in [8, 12, 32] {
+            let mut snapshot = batch_with(vec![image.clone()]);
+            for index in 1..count {
+                let mut note = entry.clone();
+                note.entry_id = format!("b5b16e5a-b04d-4d37-aab9-{index:012x}")
+                    .parse()
+                    .unwrap();
+                snapshot.entries.push((note, vec![image.clone()]));
+            }
+            let expected: Vec<_> = snapshot
+                .entries
+                .iter()
+                .map(|(note, _)| note.entry_id)
+                .collect();
+            let memory = models.summarize_blackboard(snapshot).await.unwrap();
+            assert_eq!(memory.source_entry_ids, expected);
+        }
         let batch = batch_with(vec![image]);
         assert!(crate::full::parse_summary(r#"{"title":"t","summary_markdown":"s","tags":[],"source_entry_ids":["00000000-0000-0000-0000-000000000000"]}"#,&batch).is_err());
         assert_eq!(

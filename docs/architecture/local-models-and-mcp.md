@@ -83,11 +83,13 @@ window, mean-pools non-padding positions in FP32, L2-normalizes, and verifies
 
 Only pure text gets `task: search result | query: {query}` or
 `title: {title} | text: {content}` with `none` for a missing title. Mixed
-inputs preserve their part order with native placeholders. Supply JPEG, PNG
+inputs preserve their part order with native placeholders. Adjacent text
+fragments form one string for reserved-token validation. Supply JPEG, PNG
 or WebP bytes, interleaved float PCM, or RGB8 frames with dimensions and source
-fps. Rust selects up to one frame per second. Only selected frames, their
-source indices, the source frame count and timing cross into Python. The
-embedding processor expands timestamps in the prompt and uses up to 140
+fps. Rust selects the first frame in each populated second. Only selected
+frames, their source indices, the source frame count and timing cross into
+Python. Both processors use the whole source second as the frame label,
+preserving gaps below 1 fps. The embedding processor uses up to 140
 tokens per frame. The worker applies EXIF orientation, composites transparent
 pixels onto white and scales 16-bit grayscale PNGs across the full 8-bit
 range. It retains only RGB pixels. It resamples audio to
@@ -114,8 +116,11 @@ tokenizer control strings in user-supplied text before rendering the chat
 template, including in entry fields and caption hints. It reserves
 space for the configured completion in the context window, requests greedy
 generation, decodes only new tokens and validates a single JSON object
-(optionally fenced as JSON). Unknown fields, blank required text, invalid tags
-or mismatched source IDs fail the operation.
+(optionally fenced as JSON). Unknown fields, blank required text and invalid
+tags fail the operation. For summaries, the model supplies only the title,
+Markdown and tags. Rust verifies that snapshot IDs are unique before admission
+and fills `source_entry_ids` in snapshot order after validating the completion.
+UUIDs consume no completion tokens.
 
 ### D. Inference resource governor
 
@@ -150,8 +155,11 @@ against the remaining pixel budget before opening the decoder. PNG chunks
 including those after pixel data must pass length and CRC checks. One request
 allows 16 million image pixels and 1 MiB of PNG ancillary chunks and inflated
 metadata. Document batches carry both remaining counts between dispatches.
-The worker caps decompression and discards text and profiles before Pillow
-opens the image. It checks sample values, visual token budgets and exact
+The worker caps decompression, retaining only raw EXIF and XMP text profiles
+until it applies orientation. It scales low-bit grayscale transparency keys
+to match the decoded samples. For RGB16 transparency, TorchVision reads
+the checked PNG at full precision to distinguish colors with identical
+high bytes. It checks sample values, visual token budgets and exact
 prompt lengths before the corresponding expensive operations. `ModelError` distinguishes
 invalid input, overload (`Busy`), startup, worker, inference and output failures.
 Only explicit validation and decoder errors become `Invalid`. Unexpected

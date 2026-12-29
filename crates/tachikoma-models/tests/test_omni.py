@@ -2,8 +2,10 @@
 
 import io
 import json
+import struct
 import sys
 import unittest
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -16,8 +18,14 @@ from PIL import Image, PngImagePlugin
 from safetensors.torch import save_file
 from tachikoma_images import ImageBudget
 from tachikoma_runtime import InvalidInput
-from transformers import BatchFeature, BertConfig, BertModel, GemmaTokenizer
-from transformers.video_utils import VideoMetadata
+from transformers import (
+    BatchFeature,
+    BertConfig,
+    BertModel,
+    Gemma4Processor,
+    Gemma4VideoProcessor,
+    GemmaTokenizer,
+)
 
 
 class BoundaryTests(unittest.TestCase):
@@ -53,10 +61,10 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(args["images_kwargs"]["max_soft_tokens"], 560)
         self.assertEqual(args["videos_kwargs"]["max_soft_tokens"], 140)
         self.assertEqual(args["videos"][0][:, 0, 0, 0].tolist(), [0, 2, 4])
-        self.assertEqual(
-            args["videos_kwargs"]["video_metadata"],
-            [{"fps": 2.0, "frames_indices": [0, 2, 4], "total_num_frames": 6}],
-        )
+        (metadata,) = args["videos_kwargs"]["video_metadata"]
+        self.assertEqual(metadata.fps, 2.0)
+        self.assertEqual(metadata.frames_indices, [0, 2, 4])
+        self.assertEqual(metadata.total_num_frames, 6)
         self.assertEqual(args["audio"][0].shape, (16000,))
         self.assertFalse(args["audio"][0].any())
         self.assertEqual(args["audio_kwargs"]["sampling_rate"], 16000)
@@ -76,29 +84,62 @@ class BoundaryTests(unittest.TestCase):
             self.model.generate(audio, True)
         self.model.generator.generate.assert_called_once()
 
-    def test_shortest_audio_and_source_video_timestamps_reach_the_prompt(self):
+    @staticmethod
+    def tokenizer():
         special = {
             k + "_token": "<" + k + ">"
             for k in ("image", "audio", "boi", "eoi", "boa", "eoa")
         }
-        proc = omni.embedding_processor(
-            GemmaTokenizer(model_specific_special_tokens=special)
-        )
+        return GemmaTokenizer(model_specific_special_tokens=special)
+
+    def test_shortest_audio_reaches_the_prompt(self):
+        proc = omni.embedding_processor(self.tokenizer())
         for rate in (16000, 48000):
             samples = np.ones(rate // 100, dtype=np.float32)
             batch = omni.prepare([("audio", rate, 1, samples.tobytes())], proc, 280)
             self.assertTrue(batch.input_features_mask.any())
             self.assertIn(proc.audio_token_id, batch.input_ids[0].tolist())
-        # Identical frame bytes at half a frame per second span two seconds.
-        metadata = VideoMetadata(total_num_frames=2, fps=0.5, frames_indices=[0, 1])
-        prompt = proc.replace_video_token(
-            {"video_metadata": [metadata], "num_soft_tokens_per_video": [1]},
-            0,
-            videos_kwargs={},
-            load_audio_from_video=False,
-        )
-        self.assertIn("00:00", prompt)
-        self.assertIn("00:02", prompt)
+
+    def test_real_processors_agree_on_fractional_and_sparse_video_seconds(self):
+        # Give the tiny tokenizer explicit timestamp tokens, then inspect actual
+        # processor output after frame expansion and tokenization.
+        markers = [f"00:{i:02d}" for i in range(11)]
+        for instruction in (None, omni.CAPTION, omni.SUMMARY):
+            tokenizer = self.tokenizer()
+            tokenizer.add_tokens(markers)
+            if instruction:
+                proc = Gemma4Processor(
+                    omni.Gemma4AudioFeatureExtractor(),
+                    omni.Gemma4ImageProcessor(),
+                    tokenizer,
+                    Gemma4VideoProcessor(),
+                    chat_template="{{ messages[0]['content'][0]['text'] }}<|video|>",
+                )
+            else:
+                proc = omni.embedding_processor(tokenizer)
+            for fps, indices, seconds in (
+                (29.97, [0, 30, 60, 90], [0, 1, 2, 3]),
+                (2.5, [0, 3, 5, 8], [0, 1, 2, 3]),
+                (0.6, [0, 1, 2, 3], [0, 1, 3, 5]),
+                (0.1, [0, 1], [0, 10]),
+            ):
+                frames = [bytes(32 * 32 * 3)] * len(indices)
+                video = ("video", 32, 32, fps, indices[-1] + 1, indices, frames)
+                batch = omni.prepare([video], proc, 280, instruction)
+                tokens = tokenizer.convert_ids_to_tokens(batch.input_ids[0].tolist())
+                self.assertEqual(
+                    [t for t in tokens if t in markers], [markers[i] for i in seconds]
+                )
+
+    def test_split_placeholders_are_invalid_before_processing_mixed_input(self):
+        audio = ("audio", 16000, 1, bytes(640))
+        for token in ("<image>", "<video>", "<audio>"):
+            parts = [("text", token[:2]), ("text", token[2:-1]), ("text", ">"), audio]
+            with self.assertRaisesRegex(InvalidInput, "placeholder"):
+                omni.prepare(parts, self.proc, 280)
+        self.proc.assert_not_called()
+        omni.prepare([("text", "<im"), audio, ("text", "age>")], self.proc, 280)
+        self.assertEqual(self.proc.call_args.kwargs["text"], "<im<audio>age>")
 
     def test_control_tokens_rejected_before_chat_template(self):
         for summary in (True, False):
@@ -204,6 +245,58 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(oriented.info)
         with self.assertRaisesRegex(InvalidInput, "pixels"):
             budget.decode("image/png", output.getvalue())
+
+    def test_png_transparency_keys_match_original_sample_precision(self):
+        # Neighboring 16-bit colors differ only in a byte Pillow discards.
+        key = (8193, 16384, 32768)
+        rgb = struct.pack(">6H", *key, 8192, 16384, 32768)
+        for depth, color, row, transparent, opaque in (
+            (2, 0, b"\x40", (1,), (0, 0, 0)),
+            (4, 0, b"\x10", (1,), (0, 0, 0)),
+            (16, 2, rgb, key, (32, 64, 128)),
+        ):
+            png = io.BytesIO()
+            png.write(b"\x89PNG\r\n\x1a\n")
+            header = struct.pack(">IIBBBBB", 2, 1, depth, color, 0, 0, 0)
+            PngImagePlugin.putchunk(png, b"IHDR", header)
+            PngImagePlugin.putchunk(
+                png, b"tRNS", struct.pack(f">{len(transparent)}H", *transparent)
+            )
+            PngImagePlugin.putchunk(png, b"IDAT", zlib.compress(b"\0" + row))
+            PngImagePlugin.putchunk(png, b"IEND", b"")
+            budget = ImageBudget(2)
+            image = budget.decode("image/png", png.getvalue())
+            self.assertEqual(
+                list(image.get_flattened_data()), [(255, 255, 255), opaque]
+            )
+            self.assertEqual(budget.pixels, 0)
+            with self.assertRaisesRegex(InvalidInput, "pixels"):
+                budget.decode("image/png", png.getvalue())
+
+    def test_png_text_orientation_is_bounded_and_removed_after_transpose(self):
+        exif = Image.Exif()
+        exif[274] = 6
+        raw = exif.tobytes()
+        profile = f"\nexif\n{len(raw):8}\n{raw.hex()}\n"
+        for compressed in (False, True):
+            for name, value in (
+                ("Raw profile type exif", profile),
+                ("XML:com.adobe.xmp", "<tiff:Orientation>6</tiff:Orientation>"),
+            ):
+                info = PngImagePlugin.PngInfo()
+                add = info.add_text if name.startswith("Raw") else info.add_itxt
+                add(name, value, zip=compressed)
+                png = io.BytesIO()
+                Image.new("RGB", (2, 3)).save(png, format="PNG", pnginfo=info)
+                image = ImageBudget(6).decode("image/png", png.getvalue())
+                self.assertEqual(image.size, (3, 2))
+                self.assertFalse(image.info)
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Raw profile type exif", profile + " " * (1 << 20), zip=True)
+        png = io.BytesIO()
+        Image.new("RGB", (2, 3)).save(png, format="PNG", pnginfo=info)
+        with self.assertRaisesRegex(InvalidInput, "metadata budget"):
+            ImageBudget().decode("image/png", png.getvalue())
 
     def test_template_faults_are_not_invalid_input(self):
         self.proc.apply_chat_template.return_value = "missing media marker"

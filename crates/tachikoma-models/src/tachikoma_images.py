@@ -6,8 +6,39 @@ import struct
 import zlib
 
 import numpy as np
+import torch
 from PIL import Image, ImageOps, WebPImagePlugin
 from tachikoma_runtime import InvalidInput
+from torchvision.io import decode_png
+
+
+def _png_transparency(image, raw):
+    """Match grayscale and truecolor keys before discarding source precision."""
+    depth = raw[24]  # IHDR bit depth
+    key = image.info.get("transparency")
+    if key is None:
+        return image
+    if image.mode == "L" and depth in (2, 4):
+        # Pillow expands the raster to 8 bits but keeps tRNS in source units.
+        image.info["transparency"] = key * 255 // ((1 << depth) - 1)
+    if image.mode != "RGB" or depth != 16:
+        return image
+    # Pillow drops the low byte of RGB16 samples. Decode the checked PNG at
+    # full precision so an opaque neighbor with the same high bytes survives.
+    try:
+        samples = decode_png(torch.frombuffer(raw, dtype=torch.uint8))
+    except RuntimeError as error:
+        raise InvalidInput("Invalid 16-bit PNG raster") from error
+    if samples.dtype != torch.uint16 or samples.shape != (3, image.height, image.width):
+        raise InvalidInput("Inconsistent 16-bit PNG raster")
+    pixels = samples.permute(1, 2, 0).numpy()
+    transparent = np.all(pixels == np.asarray(key, dtype=np.uint16), axis=2)
+    rgb = np.asarray(image).copy()
+    rgb[transparent] = 255
+    result = Image.fromarray(rgb)
+    result.info.update(image.info)
+    result.info.pop("transparency")
+    return result
 
 
 class ImageBudget:
@@ -22,29 +53,33 @@ class ImageBudget:
         if self.metadata < 0:
             raise InvalidInput("PNG metadata budget exceeded")
 
-    def _check_compressed(self, kind, data):
-        """Validate compressed metadata with a hard output ceiling, then discard it."""
-        _, payload = data.split(b"\0", 1)
+    def _metadata(self, kind, payload):
+        """Bound inflation before retaining any orientation-bearing text."""
+        if kind == b"tEXt":
+            return payload
         if kind == b"iTXt":
             if len(payload) < 2 or payload[:2] not in (b"\0\0", b"\1\0"):
                 raise InvalidInput("Invalid PNG text flags")
             _, _, compressed = payload[2:].split(b"\0", 2)
             if not payload[0]:
-                return
+                return compressed
         else:
             if not payload.startswith(b"\0"):
                 raise InvalidInput("Invalid PNG compression method")
             compressed = payload[1:]
         stream = zlib.decompressobj()
-        self._charge(len(stream.decompress(compressed, self.metadata + 1)))
+        decoded = stream.decompress(compressed, self.metadata + 1)
+        self._charge(len(decoded))
         if not stream.eof or stream.unused_data:
             raise InvalidInput("Invalid compressed PNG metadata")
+        return decoded
 
     def _png(self, raw):
         """Check all chunks, including those after IDAT, before Pillow parses them."""
-        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
             raise InvalidInput("Invalid PNG signature")
         result = bytearray(raw[:8])
+        profiles = {}
         view = memoryview(raw)
         pos = 8
         while pos + 12 <= len(raw):
@@ -56,14 +91,20 @@ class ImageBudget:
                 raise InvalidInput("Invalid PNG chunk")
             if kind[0] & 32:  # PNG ancillary bit
                 self._charge(length + 12)
-            if kind in (b"zTXt", b"iTXt", b"iCCP"):
-                self._check_compressed(kind, raw[pos + 8 : end - 4])
-            elif kind != b"tEXt":
+            if kind in (b"tEXt", b"zTXt", b"iTXt", b"iCCP"):
+                name, payload = raw[pos + 8 : end - 4].split(b"\0", 1)
+                decoded = self._metadata(kind, payload)
+                if kind != b"iCCP" and name in (
+                    b"Raw profile type exif",
+                    b"XML:com.adobe.xmp",
+                ):
+                    profiles[name.decode("ascii")] = decoded.decode("latin-1")
+            else:
                 result.extend(view[pos:end])
             if kind == b"IEND":
                 if length or end != len(raw):
                     raise InvalidInput("Invalid PNG trailer")
-                return result
+                return result, profiles
             pos = end
         raise InvalidInput("Truncated PNG")
 
@@ -86,7 +127,7 @@ class ImageBudget:
         size = self._webp_size(raw) if fmt == "WEBP" else None
         try:
             if fmt == "PNG":
-                raw = self._png(raw)
+                raw, profiles = self._png(raw)
             with Image.open(io.BytesIO(raw), formats=[fmt]) as image:
                 if size and image.size != size:
                     raise InvalidInput("Inconsistent WebP canvas")
@@ -94,6 +135,10 @@ class ImageBudget:
                 if pixels > self.pixels or getattr(image, "is_animated", False):
                     raise InvalidInput("Excessive pixels or animated image")
                 self.pixels -= pixels
+                if fmt == "PNG":
+                    image.load()
+                    image.info.update(profiles)
+                    image = _png_transparency(image, raw)
                 ImageOps.exif_transpose(image, in_place=True)
                 if image.width * image.height != pixels:
                     raise InvalidInput("Inconsistent oriented image size")
