@@ -2,7 +2,7 @@ use super::MemoryError;
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
-use tachikoma_core::{Block, LongTermStore, Query, Search, TextModels};
+use tachikoma_core::{Block, LongTermStore, Query, Search, TextModels, Tier};
 
 const POOL: usize = 50;
 
@@ -30,6 +30,15 @@ pub struct Response {
     pub degradation_reasons: Vec<&'static str>,
 }
 
+// Match the BM25 cutoff in bm25.sql even when a larger model pool is
+// available. A passage ID's decimal suffix does not sort numerically.
+fn lexical_tie_key(hit: &Block) -> (&str, usize) {
+    match hit.tier {
+        Tier::LongTerm => (&hit.source, hit.position),
+        Tier::ShortTerm => (&hit.passage_id, 0),
+    }
+}
+
 fn best_first(blocks: &mut [Block]) {
     blocks.sort_by(|a, b| {
         b.score
@@ -39,11 +48,23 @@ fn best_first(blocks: &mut [Block]) {
 }
 
 impl Response {
-    /// Apply one global cutoff before parent expansion. Model queries
-    /// supply notes separately because coverage and logits have no shared scale.
-    pub(super) fn select(&mut self, notes: Option<Vec<Block>>, limit: usize) {
-        best_first(&mut self.blocks);
-        if let Some(mut notes) = notes {
+    /// Apply one global cutoff before parent expansion. Plain BM25 pools
+    /// raw scores. Model queries keep notes separate until rank merging.
+    pub(super) fn select(&mut self, query: &Query, notes: Option<Vec<Block>>) {
+        let limit = query.top_k;
+        let model_notes = if query.lexical_only() {
+            self.blocks.extend(notes.into_iter().flatten());
+            self.blocks.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| lexical_tie_key(a).cmp(&lexical_tie_key(b)))
+            });
+            None
+        } else {
+            best_first(&mut self.blocks);
+            notes
+        };
+        if let Some(mut notes) = model_notes {
             best_first(&mut notes);
             let mut durable = std::mem::take(&mut self.blocks).into_iter();
             let mut live = notes.into_iter();

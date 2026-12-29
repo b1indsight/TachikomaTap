@@ -30,7 +30,8 @@ A concurrent replacement must never combine different saves of one document.
 - [RAG](../architecture/memory-and-rag.md) combines session-scoped live
   matches with independently ranked long-term hits. Document filters and
   model inference apply only to durable passages. Plain lexical queries
-  keep the demo's raw scores. For vector, hybrid or reranked queries
+  keep the demo's raw scores. Tied passages retain source and numeric
+  position order across limits and model profiles. For vector, hybrid or reranked queries
   across both tiers, alternate by rank, durable first, and fill vacant
   slots from the remaining list. Keep original scores and ranks in trace
   and use reciprocal rank for the combined score. Apply one global top_k

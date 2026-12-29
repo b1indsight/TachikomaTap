@@ -114,6 +114,12 @@ parent deduplication, Unicode overlap removal, escaping and preservation of
 the previous parent after a failed save. It also checks namespace isolation,
 metadata filters, idempotent saves and removal of stale vectors.
 
+For the plain BM25 cutoff, run `cargo test --example shakespeare lexical_ties`.
+The fixture saves twelve identical passages and queries both tiers with
+and without models. Read the hits best first by reversing the returned
+blocks. The first two positions are 1 and 2 for each tested limit, and
+position 10 follows position 9 whenever both are returned.
+
 ### Dual-tier query with fixture models
 
 Run `cargo test --example shakespeare passage_tests` with PostgreSQL tools

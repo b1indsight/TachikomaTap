@@ -237,7 +237,10 @@ notes have no parent.
 
 Plain `lexical_bm25` without reranking pools both tiers by raw score.
 A note with full coverage can win the only slot over a BM25 hit below 1.
-Break score ties by passage ID.
+For tied durable scores, both PostgreSQL before `LIMIT` and RAG before
+the global cutoff compare source IDs bytewise, then positions numerically.
+Live notes use their entry ID as the key with position zero. Increasing
+`top_k` preserves the best-first prefix, including positions 2 and 10.
 
 For vector, hybrid or reranked requests with `scope: "both"`, sort each
 tier separately, then take durable rank 1, live rank 1, durable rank 2, live rank 2

@@ -134,15 +134,11 @@ impl Memory {
                     let live = async { Ok(self.board.search(&query.namespace, id, &terms)) };
                     let (ranked, live) = tokio::try_join!(biased; durable, live)?;
                     response = ranked;
-                    if query.lexical_only() {
-                        response.blocks.extend(live);
-                    } else {
-                        notes = Some(live);
-                    }
+                    notes = Some(live);
                 }
             }
         }
-        response.select(notes, query.top_k);
+        response.select(&query, notes);
         response.formatted_context =
             format_context(self.store.as_ref(), &query.namespace, &response.blocks)
                 .await

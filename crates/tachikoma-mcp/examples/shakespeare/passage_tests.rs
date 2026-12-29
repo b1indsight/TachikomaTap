@@ -337,3 +337,42 @@ async fn dual_tier_hybrid_query() -> Result<()> {
     daemon.stop().await?;
     db.stop()
 }
+
+#[tokio::test]
+async fn lexical_ties_keep_numeric_positions_across_limits_and_model_profiles() -> Result<()> {
+    let db = Cluster::start()?;
+    // The model profile used to widen the BM25 pool and re-sort tied
+    // children by string ID, letting scene:10 displace scene:2.
+    let passage = "sleep";
+    let spans: Vec<_> = (1..=12)
+        .map(|i| json!({"end": i * (passage.len() + 1) - 1, "metadata":{}}))
+        .collect();
+    let document = json!({
+        "namespace":"shakespeare", "agent_id":"reader", "source_id":"scene",
+        "title":"Hamlet", "content":([passage; 12].join("\n")), "spans":spans
+    });
+
+    let fixture: Arc<dyn TextModels> = Arc::new(Fixture::default());
+    for models in [Some(fixture), None] {
+        let daemon = Daemon::with_models(&db.database(), models).await?;
+        let client = Client::connect(&daemon.url).await?;
+        client.save_document(document.clone()).await?;
+        for limit in [2, 10, 12, 51] {
+            let mut query = lexical(passage, limit);
+            query["scope"] = json!("both");
+            query["session_id"] = json!("reading");
+            let response = client.call("memory_query", query).await?;
+            let positions: Vec<_> = response["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .map(|hit| hit["position"].as_u64().unwrap())
+                .collect();
+            assert_eq!(positions, (1..=limit.min(12) as u64).collect::<Vec<_>>());
+        }
+        client.close().await?;
+        daemon.stop().await?;
+    }
+    db.stop()
+}
