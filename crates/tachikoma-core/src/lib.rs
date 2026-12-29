@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub mod consolidation;
+
 /// Replace a live note at the expected version. Zero creates a new note.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
