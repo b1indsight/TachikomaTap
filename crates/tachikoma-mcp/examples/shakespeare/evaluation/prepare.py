@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -21,7 +22,7 @@ def fetch(path, url, checksum):
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_suffix(path.suffix + ".part")
-        print("Fetching", path, flush=True)
+        print("Fetching", path, file=sys.stderr, flush=True)
         subprocess.run(
             [
                 "curl",
@@ -106,16 +107,18 @@ def sections(path):
         }
 
 
-def prepare():
+def corpus(root):
+    """Rebuild canonical save requests from the checksum-pinned XML files."""
     documents = []
     for line in (HERE / "plays.sha256").read_text().splitlines():
         checksum, name = line.split()
-        path = DATA / "bosak" / name
+        path = root / "bosak" / name
         fetch(
             path, "https://www.ibiblio.org/xml/examples/shakespeare/" + name, checksum
         )
         documents.extend(sections(path))
     totals = (
+        len({doc["source_id"] for doc in documents}),
         len({doc["metadata"]["play"] for doc in documents}),
         sum(len(doc["spans"]) for doc in documents),
         sum(len(doc["content"].split("\n")) for doc in documents),
@@ -124,9 +127,14 @@ def prepare():
             for doc in documents
         ),
     )
-    if totals != (37, 31014, 107791, 811350):
+    if totals != (771, 37, 31014, 107791, 811350):
         raise ValueError(f"Incomplete corpus: {totals}")
-    print("Plays, speeches, lines, words:", totals)
+    return documents
+
+
+def prepare():
+    """Write the verified requests and fetch the pinned model files."""
+    documents = corpus(DATA)
     with (DATA / "sections.jsonl").open("w", encoding="utf8") as output:
         for doc in documents:
             print(json.dumps(doc, ensure_ascii=False), file=output)
