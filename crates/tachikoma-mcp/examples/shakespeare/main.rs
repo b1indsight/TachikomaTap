@@ -1,5 +1,7 @@
 //! Run the acceptance scenario over real Streamable HTTP and PostgreSQL.
 
+#[cfg(test)]
+mod blackboard_tests;
 mod client;
 mod cluster;
 mod corpus;
