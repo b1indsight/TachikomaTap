@@ -37,141 +37,94 @@ pub struct MediaAssetRef {
     pub byte_size: u64,
 }
 
-pub enum ModalityPart {
-    Text(String),
-    Image {
-        mime_type: String,
-        bytes: Vec<u8>,
-        token_budget: Option<u32>,
-    },
-    Audio {
-        mime_type: String,
-        pcm_16k_mono: Vec<f32>,
-    },
-    VideoFrames {
-        fps: f32,
-        frames_rgb_bytes: Vec<Vec<u8>>,
-    },
-}
-
-pub struct ModalityInput {
-    /// Applied only when parts contain pure text ("title: {title|none} | text: ...").
-    pub title: Option<String>,
-    pub parts: Vec<ModalityPart>,
-}
-
-pub struct RerankCandidate {
-    pub chunk_id: ChunkId,
-    /// Raw chunk text for text chunks, or LLM-generated media_caption for media chunks.
-    pub text: String,
-}
-
-pub struct RerankScore {
-    pub chunk_id: ChunkId,
-    pub score: f32,
-}
-
-pub struct SummarizationBatch {
-    pub namespace: String,
-    pub session_id: String,
-    pub entries: Vec<BlackboardEntry>,
-}
-
-pub struct DistilledMemory {
-    pub title: String,
-    pub summary_markdown: String,
-    pub tags: Vec<String>,
-    pub source_entry_ids: Vec<EntryId>,
-}
-
-pub struct MediaDescription {
-    pub caption_markdown: String,
-    pub extracted_tags: Vec<String>,
-}
-
-#[async_trait]
-pub trait Embedder: Send + Sync {
-    /// Returns the active normalized output dimension (768 default for EmbeddingGemma 2).
-    fn dimension(&self) -> usize;
-
-    /// Encodes a query (applying the asymmetric search task prefix for pure text only)
-    /// into the unified L2-normalized vector space.
-    async fn embed_query(&self, input: &ModalityInput) -> Result<Vec<f32>, ModelError>;
-
-    /// Encodes document or media chunks (applying title framing for pure text only)
-    /// into the unified L2-normalized vector space in input order.
-    async fn embed_documents(
-        &self,
-        inputs: &[ModalityInput],
-    ) -> Result<Vec<Vec<f32>>, ModelError>;
-}
-
-#[async_trait]
-pub trait Reranker: Send + Sync {
-    /// Scores candidates jointly in a single listwise forward pass (or bounded sub-batches
-    /// when candidate token count exceeds the configured memory ceiling).
-    async fn rerank(
-        &self,
-        query: &str,
-        candidates: &[RerankCandidate],
-        top_k: usize,
-    ) -> Result<Vec<RerankScore>, ModelError>;
-}
-
-#[async_trait]
-pub trait Summarizer: Send + Sync {
-    /// Distills transient blackboard entries (including referenced media) into
-    /// structured durable long-term memory.
-    async fn summarize_blackboard(
-        &self,
-        batch: &SummarizationBatch,
-    ) -> Result<DistilledMemory, ModelError>;
-
-    /// Generates Markdown tables/OCR/audio/video descriptions used for BM25 indexing
-    /// and text-only reranking while original media remains intact.
-    async fn describe_media(
-        &self,
-        media: &ModalityPart,
-        context_hint: Option<&str>,
-    ) -> Result<MediaDescription, ModelError>;
-}
 ```
 
----
+The scope and asset types above describe the integration target. The implemented
+[model contract](../../crates/tachikoma-core/src/models.rs) lives separately in
+`tachikoma_core::models`. Share an `Arc<dyn ModelRuntime>` across workers.
+The caller resolves each asset and supplies owned modality parts in order.
+A summary batch pairs each `Entry` snapshot with its own attachments and includes
+the namespace and session ID. The runtime has no store, blackboard or job handle.
+
+| Operation | Input and scheduling | Successful result |
+| --- | --- | --- |
+| `embed_query` | One `ModalityInput`, interactive | One normalized vector |
+| `embed_documents` | 1–32 inputs, save or background | Vectors in input order |
+| `rerank` | Query string and 1–125 candidate strings, interactive | Finite scores in input order |
+| `describe_media` | One media part and optional hint, interactive for query captioning or save for ingestion | Markdown caption and extracted tags |
+| `summarize_blackboard` | 1–32 entries, background | Title, Markdown, tags and exact input UUIDs |
+
+Keep candidate IDs alongside the strings, apply top-k after scoring, and skip
+text ranking for pure media queries without a text surrogate. Persist the
+configured `model_id()` with vectors and use a distinct ID when the embedding
+checkpoint or framing changes. These routing and persistence steps belong to
+the integrating caller.
 
 ## 2. In-Process Full-Modality Local Model Runtime (`tachikoma-models`)
 
-All three models load directly into the `tachikoma-tap` server process at startup from local checkpoint paths configured at launch.
+Enable `pyo3` and call [`FullModels::load`](../../crates/tachikoma-models/src/full.rs)
+once with trusted local Transformers directories. The [offline walkthrough](../feature-walkthroughs/local-omni-inference.md)
+covers dependencies, configuration and the runnable smoke test. The daemon
+and Shakespeare evaluation still use their existing paths. `LocalModels::load`
+keeps its synchronous `TextModels` interface and text cache identity.
 
-### A. Full-Modality `EmbeddingGemma 2` (740M, Apache 2.0)
-- **Loaded components:** Full modular package resident in memory—**270M text/code backbone + 170M vision encoder + 300M audio encoder** (~1.5 GB in BF16)—sharing an **8,192-token context window** and mapping every modality into one **L2-normalized 768-dim vector space** (supporting MRL truncation to 512/256/128 followed by re-normalization if configured).
-- **Precision invariant:** MUST execute in **BF16 or FP32** (or validated quantized GGUF formats). **FP16 is forbidden** because EmbeddingGemma activations overflow/produce NaN under FP16.
-- **Prompt formatting invariant:**
-  - Pure text queries MUST be formatted as `task: search result | query: {query}`.
-  - Pure text documents MUST be formatted as `title: {title} | text: {content}` (or `title: none | text: {content}` when untitled).
-  - Non-text media inputs (images, audio, video) MUST omit text task prefixes.
-- **Media normalization rules (executed prior to tensor allocation):**
-  - **Images:** JPEG, PNG, WebP decoded to RGB; default budget **280 tokens/image** (configurable 70–1,120).
-  - **Video:** Sampled at default **1 fps** (~140 tokens/frame) up to the configured frame ceiling.
-  - **Audio:** Resampled from 16–48 kHz sources to **mono 16 kHz** PCM (~25 tokens/sec; ~5.5 minutes maximum per 8K chunk window).
+### A. Full-modality EmbeddingGemma 2
 
-### B. Listwise `jina-reranker-v3.5` (0.6B, Strictly Text-Only, `CC-BY-NC-4.0`)
-- **Loaded components:** Qwen3-0.6B transformer backbone (28 layers, 16 heads, 1024 hidden dim, **131K context window**) plus companion MLP projector weights (`projector.safetensors`).
-- **Execution paradigm ("Last but Not Late" / LBNL):** Formats the text query and all candidates into one shared prompt using designated special tokens (`<|query_emb|>`, `<|doc_emb|>`), runs a single forward pass, extracts final-layer hidden states at those exact token positions, projects them through the MLP projector $P_\phi$, and scores each candidate via cosine similarity $\cos(\mathbf{q}, \mathbf{d}_i)$.
-- **Modality boundary:** `jina-reranker-v3.5` accepts **text only**. Multimodal chunks enter listwise reranking through their `media_caption` text surrogate when a text query is available; pure non-text queries without a text surrogate skip reranking cleanly and record `rerank_skipped_reason`.
-- **Licensing isolation:** Because `jina-reranker-v3.5` is licensed under `CC-BY-NC-4.0` (non-commercial), no crate outside `tachikoma-models` references its model specifics. Commercial deployments can register an Apache-2.0 `Reranker` implementation (e.g., `Qwen3-Reranker-4B`) via configuration.
+The worker loads the text, vision and audio components together on CPU at
+BF16 or FP32. The pinned text evaluation package includes all three sets
+of weights. Its tokenizer is paired with the Transformers EmbeddingGemma 2
+processor, Gemma 4 image processor and audio feature extractor, and
+EmbeddingGemma 2 video processor. The runtime checks the expanded 8,192-token
+window, mean-pools non-padding positions in FP32, L2-normalizes, and verifies
+768 finite components and unit length.
 
-### C. Local Multimodal Summarization & Media-Description LLM
-- **Role:** Loads a single configured local multimodal (text + vision + audio) instruct checkpoint in process memory to serve both `summarize_blackboard` and `describe_media` (OCR, chart/table-to-Markdown extraction, image captioning, and audio/video transcription).
-- **Output guardrails:** Enforces structured output schemas and bounded generation token budgets; malformed output triggers bounded retry in `ConsolidationWorker` rather than corrupting PostgreSQL documents.
+Only pure text gets `task: search result | query: {query}` or
+`title: {title} | text: {content}` with `none` for a missing title. Mixed
+inputs preserve their part order with native placeholders. Supply JPEG, PNG
+or WebP bytes, interleaved float PCM, or RGB8 frames with dimensions and source
+fps. The processor converts images to RGB, resamples audio to mono 16 kHz and
+samples video at up to 1 fps with source timestamps and 140 tokens per frame.
+Image budgets are 70, 140, 280, 560 or 1,120 tokens.
 
-### D. Inference Resource Governor
-- **Reactor isolation:** All media decoding, audio resampling, tokenization, and tensor forward passes execute on dedicated blocking worker threads off the Tokio async runtime.
-- **Priority scheduling:** A shared priority semaphore governs GPU/CPU memory and compute concurrency across the three resident models:
-  1. **High priority:** interactive query path (`embed_query`, `rerank`, optional `enable_query_captioning`).
-  2. **Normal priority:** direct `memory_save` ingestion (`describe_media`, `embed_documents`).
-  3. **Low priority:** background blackboard consolidation (`summarize_blackboard`, `embed_documents`).
-- **Pre-allocation validation:** Byte limits, MIME allowlists, audio duration caps, and video frame limits are checked before decoding or tensor allocation so malformed inputs fail fast without triggering OOM.
+### B. Text-only Jina reranking
+
+The verified `jina-reranker-v3.5` package (CC-BY-NC-4.0) bundles its
+Qwen3 backbone and projector in the same safetensors file. Both runtime
+paths pin the local modeling code and config hashes. The full path uses
+that revision's prompt and marker positions, checks the formatted token
+count and obtains cosine scores from one listwise forward pass. Split
+oversized batches at the caller or narrow the candidate set.
+
+### C. Local instruct generation
+
+A configured Transformers Gemma 4 instruct checkpoint with vision, audio
+and a chat template processes attachments directly. The runtime reserves
+space for the configured completion in the context window, requests greedy
+generation, decodes only new tokens and validates a single JSON object
+(optionally fenced as JSON). Unknown fields, blank required text, invalid tags
+or mismatched source IDs fail the operation.
+
+### D. Inference resource governor
+
+A [dedicated thread](../../crates/tachikoma-models/src/scheduler.rs) owns
+initialization, decoding, preprocessing and inference. One slot serializes
+all three models. The bounded queue dispatches interactive work first,
+then saves, then background consolidation. Ties preserve submission order.
+Documents re-enter individually. Active work finishes even if its caller
+cancels. Dropping a queued request removes it immediately. Continuous queries
+can delay background work.
+
+The runtime reserves a configured workspace plus 17 MiB per queued and active
+request for captured inputs. It checks weight shapes at the requested precision
+before loading, then checks actual parameter and buffer sizes. The budget is
+admission control. Allocator overhead and peak activation memory depend on
+the host and inputs. Size the workspace accordingly.
+
+Rust checks byte, MIME, duration and frame limits before admission. The worker
+checks image headers, sample values, visual token budgets and exact prompt
+lengths before the corresponding expensive operations. `ModelError` distinguishes
+invalid input, overload (`Busy`), startup, worker, inference and output failures.
+Callers own backoff and retry decisions.
 
 ---
 

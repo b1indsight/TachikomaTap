@@ -2,11 +2,49 @@
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import numpy as np
 import torch
+from tqdm import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+# tqdm's default multiprocessing lock can spawn the hosting Rust binary
+# as a Python resource tracker on macOS. All progress is in this process.
+if not hasattr(tqdm, "_lock"):
+    tqdm.set_lock(threading.RLock())
+
+
+def load_ranker(rerank, dtype, device):
+    """Both paths use the pinned Jina package with its bundled projector."""
+    for name, expected in (
+        (
+            "modeling.py",
+            "ec6612461b4307eb3bab089e6916c00881b7e6b2e8edfbd56a9ace4560244837",
+        ),
+        (
+            "config.json",
+            "6750b018f53b2dc66a9a584ce0c1993542166ce39f9a996f71e0d031ea9c426f",
+        ),
+    ):
+        with (rerank / name).open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != expected:
+                raise ValueError(f"Unexpected Jina {name}")
+    ranker, info = AutoModel.from_pretrained(
+        rerank,
+        local_files_only=True,
+        trust_remote_code=True,
+        dtype=dtype,
+        use_safetensors=True,
+        output_loading_info=True,
+    )
+    if any(info.values()):
+        raise ValueError("Incomplete Jina weights")
+    ranker._tokenizer = AutoTokenizer.from_pretrained(
+        rerank, local_files_only=True, trust_remote_code=False
+    )
+    return ranker.eval().to(device)
 
 
 class Runtime:
@@ -27,22 +65,7 @@ class Runtime:
             .eval()
             .to(self.device)
         )
-        # Only the reviewed implementation at the pinned revision may execute.
-        with (rerank / "modeling.py").open("rb") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != (
-                "ec6612461b4307eb3bab089e6916c00881b7e6b2e8edfbd56a9ace4560244837"
-            ):
-                raise ValueError("Unexpected Jina modeling.py")
-        self.ranker = (
-            AutoModel.from_pretrained(
-                rerank, local_files_only=True, trust_remote_code=True, dtype=dtype
-            )
-            .eval()
-            .to(self.device)
-        )
-        self.ranker._tokenizer = AutoTokenizer.from_pretrained(
-            rerank, local_files_only=True
-        )
+        self.ranker = load_ranker(rerank, dtype, self.device)
 
     @torch.inference_mode()
     def encode(self, texts):

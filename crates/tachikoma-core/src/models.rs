@@ -1,0 +1,111 @@
+//! Owned inputs for bounded asynchronous inference. Resolve assets before submission.
+//! The synchronous text evaluation contracts remain at the crate root.
+
+use crate::Entry;
+use async_trait::async_trait;
+use serde::Deserialize;
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("invalid model input: {0}")]
+    Invalid(String),
+    #[error("model initialization failed: {0}")]
+    Load(String),
+    #[error("inference queue full")]
+    Busy,
+    #[error("inference worker unavailable")]
+    Worker,
+    #[error("inference failed: {0}")]
+    Inference(String),
+    #[error("invalid model output: {0}")]
+    Output(String),
+}
+
+/// Dispatch priority at the next free compute slot. Equal priorities preserve arrival order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Interactive,
+    Save,
+    Background,
+}
+
+#[derive(Clone, Debug)]
+pub enum ModalityPart {
+    Text(String),
+    /// One JPEG, PNG or WebP file.
+    Image {
+        mime_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Interleaved, normalized mono or stereo samples at 16–48 kHz.
+    Audio {
+        sample_rate: u32,
+        channels: u8,
+        pcm: Vec<f32>,
+    },
+    /// Consecutive RGB8 frames with a common size and source frame rate.
+    VideoFrames {
+        width: u32,
+        height: u32,
+        fps: f32,
+        frames: Vec<Vec<u8>>,
+    },
+}
+
+#[derive(Debug)]
+pub struct ModalityInput {
+    /// Used only for pure text documents.
+    pub title: Option<String>,
+    pub parts: Vec<ModalityPart>,
+}
+
+/// Each live snapshot travels with its own resolved attachments.
+pub struct SummarizationBatch {
+    pub namespace: String,
+    pub session_id: String,
+    pub entries: Vec<(Entry, Vec<ModalityPart>)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistilledMemory {
+    pub title: String,
+    pub summary_markdown: String,
+    pub tags: Vec<String>,
+    pub source_entry_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaDescription {
+    pub caption_markdown: String,
+    pub extracted_tags: Vec<String>,
+}
+
+/// Share one runtime across clients. Retry policy belongs to the owning job.
+#[async_trait]
+pub trait ModelRuntime: Send + Sync {
+    /// Stable vector-space identity for persistence and retrieval.
+    fn model_id(&self) -> &str;
+    async fn embed_query(&self, input: ModalityInput) -> Result<Vec<f32>, ModelError>;
+    /// Return one normalized 768-vector per input in caller order.
+    async fn embed_documents(
+        &self,
+        inputs: Vec<ModalityInput>,
+        priority: Priority,
+    ) -> Result<Vec<Vec<f32>>, ModelError>;
+    /// Return scores in candidate order. Supply text or resolved captions only.
+    async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError>;
+    async fn summarize_blackboard(
+        &self,
+        batch: SummarizationBatch,
+    ) -> Result<DistilledMemory, ModelError>;
+    /// Use interactive priority for query captioning and save priority during ingestion.
+    async fn describe_media(
+        &self,
+        media: ModalityPart,
+        context_hint: Option<String>,
+        priority: Priority,
+    ) -> Result<MediaDescription, ModelError>;
+}

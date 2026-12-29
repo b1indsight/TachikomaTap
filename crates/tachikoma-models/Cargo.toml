@@ -8,3 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 pyo3 = { version = "0.28", features = ["auto-initialize"], optional = true}
 tachikoma-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

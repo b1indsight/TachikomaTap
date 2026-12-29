@@ -1470,6 +1470,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "thiserror",
  "uuid",
 ]
 
@@ -1495,8 +1496,11 @@ name = "tachikoma-models"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "pyo3",
+ "serde_json",
  "tachikoma-core",
+ "tokio",
 ]
 
 [[package]]

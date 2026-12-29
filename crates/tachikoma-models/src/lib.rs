@@ -1,11 +1,23 @@
-//! Local text models shared by all clients of a model-enabled daemon.
+//! Local models shared by all clients of a model-enabled daemon.
 #![cfg(feature = "pyo3")]
 
+mod full;
+mod scheduler;
 use anyhow::Result;
+pub use full::{FullConfig, FullModels, Precision};
 use pyo3::{ffi::c_str, prelude::*};
 use tachikoma_core::{Embedder, Reranker, TextModels};
 
 const MODEL: &str = "embeddinggemma2-f9972ac2-v1";
+
+fn runtime_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    PyModule::from_code(
+        py,
+        c_str!(include_str!("runtime.py")),
+        c_str!("runtime.py"),
+        c_str!("tachikoma_runtime"),
+    )
+}
 
 pub struct LocalModels(Py<PyAny>);
 
@@ -13,12 +25,7 @@ impl LocalModels {
     /// Load only from a directory populated by the verified preparation step.
     pub fn load(root: &str) -> Result<Self> {
         Python::attach(|py| {
-            let module = PyModule::from_code(
-                py,
-                c_str!(include_str!("runtime.py")),
-                c_str!("runtime.py"),
-                c_str!("tachikoma_runtime"),
-            )?;
+            let module = runtime_module(py)?;
             Ok(Self(
                 module.getattr("Runtime")?.call1((root, MODEL))?.unbind(),
             ))
