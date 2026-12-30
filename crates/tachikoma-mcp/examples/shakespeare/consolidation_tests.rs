@@ -1,4 +1,5 @@
 //! Real PostgreSQL and independent Streamable HTTP clients, with controlled inference.
+mod lifecycle;
 mod regressions;
 use super::{Client, Cluster, Daemon};
 use anyhow::Result;
@@ -26,6 +27,7 @@ struct Models {
     background: AtomicUsize,
     documents: AtomicUsize,
     cancelled: Notify,
+    rankings: AtomicUsize,
 }
 
 fn vector() -> Vec<f32> {
@@ -86,7 +88,22 @@ impl ModelRuntime for Models {
         }
         Ok(vec![vector(); inputs.len()])
     }
-    async fn rerank(&self, _: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError> {
+    async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError> {
+        if query.capacity() + candidates.iter().map(String::capacity).sum::<usize>() > 32768
+            || candidates.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(ModelError::Invalid("rerank overflow or empty".into()));
+        }
+        if query == "rank" {
+            self.rankings.fetch_add(1, Ordering::SeqCst);
+            return Ok(candidates
+                .iter()
+                .map(|s| s.trim_start()[..2].parse::<f64>().unwrap())
+                .collect());
+        }
+        if query == "offline" {
+            return Err(ModelError::Busy);
+        }
         Ok(vec![1.; candidates.len()])
     }
     async fn describe_media(
@@ -304,7 +321,10 @@ async fn manual_media_and_concurrent_edit() -> Result<()> {
     assert_eq!(hit["metadata"]["sources"], job["sources"]);
     assert_eq!(models.background.load(Ordering::SeqCst), 2);
     let mut direct = json!({"namespace":"shakespeare","source_id":hit["source"],"agent_id":"agent","title":"Direct","content":"metric"});
-    writer.rejection("memory_save", direct.clone()).await?;
+    assert_eq!(
+        writer.rejection("memory_save", direct.clone()).await?["code"],
+        "INVALID_INPUT"
+    );
     direct["namespace"] = json!("other");
     assert_eq!(
         writer.save_document(direct).await?["job_kind"],
@@ -335,6 +355,37 @@ async fn manual_media_and_concurrent_edit() -> Result<()> {
     db.stop()
 }
 
+async fn observe_retry(reader: &Client, delete: bool) -> Result<(Value, Value)> {
+    // Hold Tokio's retry clock through the SQL transition and deletion.
+    // A blocking task prevents automatic clock advances during real HTTP I/O.
+    tokio::time::pause();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
+    let receipt = reader.call("blackboard_flush", flush()).await?;
+    let job = loop {
+        assert!(!guard.is_finished(), "retry observation timed out");
+        let job = reader
+            .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
+            .await?;
+        if job["status"] == "retry_pending" {
+            break job;
+        }
+        assert!(matches!(job["status"].as_str(), Some("queued" | "running")));
+    };
+    if delete {
+        reader
+            .call(
+                "memory_delete",
+                json!({"namespace":"shakespeare","document_id":job["document_id"]}),
+            )
+            .await?;
+    }
+    tokio::time::resume();
+    release.send(())?;
+    guard.await??;
+    Ok((receipt, job))
+}
+
 #[tokio::test]
 async fn retry_budget_manual_recovery_and_new_version() -> Result<()> {
     let db = Cluster::start()?;
@@ -355,8 +406,8 @@ async fn retry_budget_manual_recovery_and_new_version() -> Result<()> {
     let reader = Client::connect(&daemon.url).await?;
     writer.call("blackboard_put", put("bad sources")).await?;
     let started = std::time::Instant::now();
-    let receipt = reader.call("blackboard_flush", flush()).await?;
-    let retry = wait(&reader, &receipt, "retry_pending").await?;
+    let (receipt, retry) = observe_retry(&reader, false).await?;
+    assert_eq!(retry["attempt_count"], 1);
     assert!(retry["retry_at"].is_string());
     assert_eq!(retry["error"], "Summary source mismatch");
     let failed = wait(&reader, &receipt, "failed").await?;
@@ -420,30 +471,7 @@ async fn delete_during_retry_and_stop_during_inference() -> Result<()> {
     let writer = Client::connect(&daemon.url).await?;
     let reader = Client::connect(&daemon.url).await?;
     writer.call("blackboard_put", put("busy")).await?;
-    // Hold Tokio's retry clock through the SQL transition and deletion.
-    // A blocking task prevents automatic clock advances during real HTTP I/O.
-    tokio::time::pause();
-    let (release, hold) = std::sync::mpsc::channel::<()>();
-    let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
-    let receipt = reader.call("blackboard_flush", flush()).await?;
-    let job = loop {
-        let job = reader
-            .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
-            .await?;
-        if job["status"] == "retry_pending" {
-            break job;
-        }
-        assert!(matches!(job["status"].as_str(), Some("queued" | "running")));
-    };
-    reader
-        .call(
-            "memory_delete",
-            json!({"namespace":"shakespeare","document_id":job["document_id"]}),
-        )
-        .await?;
-    tokio::time::resume();
-    release.send(())?;
-    guard.await??;
+    let (receipt, _) = observe_retry(&reader, true).await?;
     let deleted = wait(&reader, &receipt, "failed").await?;
     assert_eq!(deleted["error"], "document deleted");
     let mut edit = put("pause metric");

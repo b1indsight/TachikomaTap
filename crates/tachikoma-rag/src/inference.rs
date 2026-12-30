@@ -38,23 +38,61 @@ pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) ->
     Ok(count)
 }
 
+/// Each blocking closure keeps a subscription until it releases the
+/// service's model reference. Caller-owned references are independent.
+#[derive(Clone)]
+pub struct BlockingCalls(tokio::sync::watch::Sender<()>);
+
+impl BlockingCalls {
+    pub async fn drained(&self) {
+        self.0.closed().await;
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Text {
+    model: Arc<dyn TextModels>,
+    pub calls: BlockingCalls,
+}
+
+impl Text {
+    async fn run<T: Send + 'static>(
+        self,
+        call: impl FnOnce(&dyn TextModels) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let guard = self.calls.0.subscribe();
+        spawn_blocking(move || {
+            let _guard = guard;
+            let model = self.model;
+            call(model.as_ref())
+        })
+        .await?
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Inference {
-    Text(Arc<dyn TextModels>),
+    Text(Text),
     Runtime(Arc<dyn ModelRuntime>),
 }
 
 impl Inference {
+    pub fn text(model: Arc<dyn TextModels>) -> Self {
+        Self::Text(Text {
+            model,
+            calls: BlockingCalls(tokio::sync::watch::Sender::new(())),
+        })
+    }
     pub fn model_id(&self) -> &str {
         match self {
-            Self::Text(m) => m.model_id(),
+            Self::Text(m) => m.model.model_id(),
             Self::Runtime(m) => m.model_id(),
         }
     }
 
     pub async fn query(self, text: String) -> Result<Vec<f32>> {
         match self {
-            Self::Text(m) => spawn_blocking(move || m.query(&text)).await?,
+            Self::Text(m) => m.run(move |m| m.query(&text)).await,
             Self::Runtime(m) => Ok(m
                 .embed_query(ModalityInput {
                     title: None,
@@ -67,12 +105,13 @@ impl Inference {
     pub async fn rerank(self, text: String, candidates: Vec<String>) -> Result<Vec<f64>> {
         match self {
             Self::Text(m) => {
-                spawn_blocking(move || {
-                    m.rerank(&text, candidates.iter().map(String::as_str).collect())
-                })
-                .await?
+                m.run(move |m| m.rerank(&text, candidates.iter().map(String::as_str).collect()))
+                    .await
             }
-            Self::Runtime(m) => Ok(m.rerank(text, candidates).await?),
+            Self::Runtime(m) => {
+                let (text, candidates) = listwise_input(text, candidates);
+                Ok(m.rerank(text, candidates).await?)
+            }
         }
     }
 
@@ -85,18 +124,18 @@ impl Inference {
     ) -> Result<Vec<Passage>> {
         match self {
             Self::Text(m) => {
-                let m = m.clone();
-                spawn_blocking(move || {
-                    let vectors = m.documents(
-                        passages
-                            .iter()
-                            .map(|p| (p.heading_path.as_str(), p.content.as_str()))
-                            .collect(),
-                    )?;
-                    attach(&mut passages, vectors)?;
-                    Ok(passages)
-                })
-                .await?
+                m.clone()
+                    .run(move |m| {
+                        let vectors = m.documents(
+                            passages
+                                .iter()
+                                .map(|p| (p.heading_path.as_str(), p.content.as_str()))
+                                .collect(),
+                        )?;
+                        attach(&mut passages, vectors)?;
+                        Ok(passages)
+                    })
+                    .await
             }
             Self::Runtime(m) => {
                 let mut remaining = passages.as_mut_slice();
@@ -123,6 +162,40 @@ impl Inference {
             }
         }
     }
+}
+
+/// Keep the score vector aligned with all original candidates. Share
+/// unused space from shorter passages before clipping longer UTF-8 text.
+fn listwise_input(mut query: String, mut candidates: Vec<String>) -> (String, Vec<String>) {
+    let bytes = query.capacity() + candidates.iter().map(String::capacity).sum::<usize>();
+    if bytes <= MAX_TEXT_BYTES {
+        return (query, candidates);
+    }
+    // Rebuild tight strings even if spare capacity was the only excess.
+    let total = query.len() + candidates.iter().map(String::len).sum::<usize>();
+    let clipped = total > MAX_TEXT_BYTES;
+    let excerpt = |s: &str, limit: usize| {
+        let s = if clipped { s.trim_start() } else { s };
+        s[..s.floor_char_boundary(limit)].to_owned()
+    };
+    query = excerpt(
+        &query,
+        if clipped {
+            MAX_TEXT_BYTES / 2
+        } else {
+            MAX_TEXT_BYTES
+        },
+    );
+    let mut remaining = MAX_TEXT_BYTES - query.capacity();
+    let mut order: Vec<_> = (0..candidates.len()).collect();
+    order.sort_by_key(|&i| candidates[i].len());
+    for (rank, i) in order.into_iter().enumerate() {
+        let share = remaining / (candidates.len() - rank);
+        let part = excerpt(&candidates[i], share);
+        remaining -= part.capacity();
+        candidates[i] = part;
+    }
+    (query, candidates)
 }
 
 fn attach(passages: &mut [Passage], vectors: Vec<Vec<f32>>) -> Result<()> {
@@ -158,4 +231,24 @@ fn spare_capacity_counts_even_when_the_text_is_short() {
             .unwrap_err()
             .is::<OversizedText>()
     );
+}
+
+#[test]
+fn listwise_input_limits_allocations_and_preserves_indices() {
+    let last = "文".repeat(10_920);
+    let exact = vec![last.clone(), "abc".into()];
+    let (query, items) = listwise_input("query".into(), exact.clone());
+    assert_eq!(items, exact);
+    assert_eq!(query, "query");
+    let mut reserved = String::with_capacity(MAX_TEXT_BYTES);
+    reserved.push_str("abc");
+    let (_, items) = listwise_input("query".into(), vec![last.clone(), reserved]);
+    assert_eq!(items, exact);
+    assert_eq!(items[1].capacity(), 3);
+    let (_, items) = listwise_input("query!".into(), exact);
+    assert_eq!(items[0].len(), last.len() - 3);
+    assert_eq!(items[1], "abc");
+    let (query, items) = listwise_input("🧭".repeat(9000), vec!["  文".repeat(5000); 50]);
+    assert!(!query.is_empty() && items.iter().all(|s| s.starts_with('文')));
+    assert!(query.capacity() + items.iter().map(String::capacity).sum::<usize>() <= MAX_TEXT_BYTES);
 }

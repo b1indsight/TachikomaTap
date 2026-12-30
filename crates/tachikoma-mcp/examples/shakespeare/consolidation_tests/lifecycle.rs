@@ -1,0 +1,277 @@
+//! Coordinate real database clients independently of the HTTP requests.
+use super::regressions::{connect, direct, start};
+use super::*;
+use tachikoma_store_pg::PgStore;
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
+async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
+    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
+    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    drop(PgStore::production(&db.database(), "fixture").await?);
+    let old = connect(&db.database()).await?;
+    old.batch_execute(
+        "SET search_path TO shakespeare_demo,public;
+        ALTER TABLE documents DROP COLUMN source_kind;
+        ALTER TABLE jobs DROP COLUMN job_kind, DROP COLUMN sources, DROP COLUMN retry_at;
+        UPDATE memory_schema SET version=3;
+        SELECT pg_advisory_lock_shared(78643402)",
+    )
+    .await?;
+    let legacy="WITH reserved AS (
+        INSERT INTO documents(namespace,source_id) VALUES('legacy','one')
+        ON CONFLICT(namespace,source_id) DO UPDATE SET source_id=excluded.source_id RETURNING document_id
+    ) INSERT INTO jobs(document_id,owner_pid,owner_start)
+      SELECT document_id,pid,backend_start FROM reserved,pg_stat_activity WHERE pid=pg_backend_pid()";
+    old.execute(legacy, &[]).await?;
+    let attempt = timeout(
+        Duration::from_secs(4),
+        PgStore::production(&db.database(), "fixture"),
+    )
+    .await?;
+    assert!(attempt.is_err());
+    assert_eq!(
+        old.query_one("SELECT version FROM memory_schema", &[])
+            .await?
+            .get::<_, i32>(0),
+        3
+    );
+    old.execute(legacy, &[]).await?;
+    drop(old);
+    let first = PgStore::production(&db.database(), "fixture").await?;
+    let second = PgStore::production(&db.database(), "fixture").await?;
+    let check = connect(&db.database()).await?;
+    let rows = check
+        .query_one(
+            "SELECT count(*),count(DISTINCT document_id)
+         FROM shakespeare_demo.jobs JOIN shakespeare_demo.documents USING(document_id)
+         WHERE job_kind='direct_ingest' AND source_kind='direct_save'
+         AND source_id='one' AND status='failed'",
+            &[],
+        )
+        .await?;
+    assert_eq!((rows.get::<_, i64>(0), rows.get::<_, i64>(1)), (2, 1));
+    drop((first, second));
+    db.stop()
+}
+
+#[tokio::test]
+async fn unrelated_direct_save_completes_while_one_receipt_is_locked() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::start(&format!(
+        "{} options='-c lock_timeout=250ms'",
+        db.database()
+    ))
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut observer = connect(&db.database()).await?;
+    observer
+        .batch_execute(
+            "SET search_path TO shakespeare_demo;
+      CREATE FUNCTION hold_first() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(81099); RETURN NEW; END $$;
+      CREATE TRIGGER hold_first BEFORE UPDATE ON jobs FOR EACH ROW
+      WHEN (NEW.status='running' AND NEW.generation=1) EXECUTE FUNCTION hold_first();",
+        )
+        .await?;
+    let lock = observer.transaction().await?;
+    lock.batch_execute("SELECT pg_advisory_xact_lock(81099)")
+        .await?;
+    let first = client.call("memory_save", direct("blocked")).await?;
+    lock.query_one("SELECT * FROM jobs FOR UPDATE", &[]).await?;
+    timeout(Duration::from_secs(3), async {
+        while db
+            .log()
+            .unwrap()
+            .matches("canceling statement due to lock timeout")
+            .count()
+            < 2
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let mut other = direct("other");
+    other["source_id"] = json!("second");
+    other["metadata"] = json!({"sources":"document"});
+    other["spans"] = json!([{"end":5,"metadata":{"sources":"passage"}}]);
+    let job = timeout(Duration::from_secs(3), client.save_document(other)).await??;
+    assert_eq!(job["status"], "succeeded");
+    assert_eq!(
+        client
+            .call("memory_query", super::super::lexical("other", 1))
+            .await?["blocks"][0]["metadata"]["sources"],
+        "passage"
+    );
+    lock.commit().await?;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let job = client
+                .call("memory_job_status", json!({"job_id":first["job_id"]}))
+                .await?;
+            if job["status"] == "failed" {
+                assert_eq!(job["attempt_count"], 0);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    client.close().await?;
+    daemon.stop().await?;
+    assert_eq!(
+        observer
+            .query_one("SELECT count(*) FROM jobs", &[])
+            .await?
+            .get::<_, i64>(0),
+        2
+    );
+    db.stop()
+}
+
+#[tokio::test]
+async fn shutdown_releases_a_blocked_direct_reservation() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&daemon.url).await?;
+    client.save_document(direct("existing")).await?;
+    let mut observer = connect(&db.database()).await?;
+    observer
+        .batch_execute(
+            "SET search_path TO shakespeare_demo;
+            CREATE FUNCTION block_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM set_config('lock_timeout','0',true); RETURN NEW; END $$;
+            CREATE TRIGGER block_reservation BEFORE INSERT ON documents FOR EACH ROW
+            EXECUTE FUNCTION block_reservation()",
+        )
+        .await?;
+    let lock = observer.transaction().await?;
+    lock.query_one("SELECT * FROM documents FOR UPDATE", &[])
+        .await?;
+    disconnect_while_locked(client, &lock).await?;
+    timeout(Duration::from_secs(8), daemon.stop()).await??;
+    let probe = connect(&db.database()).await?;
+    probe
+        .batch_execute("SET lock_timeout='1s'; SELECT pg_advisory_xact_lock(78643402)")
+        .await?;
+    lock.commit().await?;
+    let restarted = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&restarted.url).await?;
+    assert_eq!(
+        observer
+            .query_one("SELECT count(*) FROM jobs", &[])
+            .await?
+            .get::<_, i64>(0),
+        1
+    );
+    client.save_document(direct("new")).await?;
+    client.close().await?;
+    restarted.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn one_listwise_call_covers_fifty_long_utf8_passages() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Models::default());
+    let daemon = start(&db.database(), models.clone(), &root).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut input = direct("");
+    let mut spans = Vec::new();
+    let mut content = String::new();
+    for i in 1..=50 {
+        if i > 1 {
+            content.push('\n');
+        }
+        content.push_str(&format!("{i:02} rank {}", "文🧭".repeat(110)));
+        spans.push(json!({"end":content.len(),"metadata":{}}));
+    }
+    input["content"] = json!(content);
+    input["spans"] = json!(spans);
+    client.save_document(input).await?;
+    let mut request = query();
+    request["scope"] = json!("long_term");
+    request["query"] = json!("rank");
+    request["top_k"] = json!(1);
+    let result = client.call("memory_query", request.clone()).await?;
+    assert_eq!(result["degraded"], false);
+    assert_eq!(models.rankings.load(Ordering::SeqCst), 1);
+    assert_eq!(result["blocks"][0]["passage_id"], "direct:50");
+    assert!(result["blocks"][0]["content"].as_str().unwrap().len() > 750);
+    for i in 1..=50 {
+        assert_eq!(
+            result["trace"][format!("direct:{i}")]["rerank_score"].as_f64(),
+            Some(i as f64)
+        );
+    }
+    request["query"] = json!("offline");
+    assert_eq!(
+        client.call("memory_query", request).await?["degradation_reason"],
+        "reranker_unavailable"
+    );
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+async fn disconnect_while_locked(
+    client: Client,
+    lock: &tokio_postgres::Transaction<'_>,
+) -> Result<()> {
+    let saving =
+        tokio::spawn(async move { client.call("memory_save", direct("replacement")).await });
+    let wait_sql = "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))";
+    timeout(Duration::from_secs(3), async {
+        while !lock.query_one(wait_sql, &[]).await?.get::<_, bool>(0) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    saving.abort();
+    let _ = saving.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnected_direct_save_still_has_one_owner() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut observer = connect(&db.database()).await?;
+    observer
+        .batch_execute("SET search_path TO shakespeare_demo")
+        .await?;
+    let mut invalid = direct("bad");
+    invalid["source_id"] = json!("bad\0source");
+    assert_eq!(
+        client.rejection("memory_save", invalid).await?["code"],
+        "STORAGE_ERROR"
+    );
+    client.save_document(direct("existing")).await?;
+    let lock = observer.transaction().await?;
+    lock.query_one("SELECT * FROM documents FOR UPDATE", &[])
+        .await?;
+    disconnect_while_locked(client, &lock).await?;
+    lock.commit().await?;
+    daemon.stop().await?;
+    let rows = observer
+        .query_one(
+            "SELECT count(*),count(*) FILTER (WHERE status='succeeded' AND attempt_count=1)
+         FROM jobs",
+            &[],
+        )
+        .await?;
+    assert_eq!((rows.get::<_, i64>(0), rows.get::<_, i64>(1)), (2, 2));
+    assert_eq!(
+        observer
+            .query_one("SELECT content FROM passages", &[])
+            .await?
+            .get::<_, String>(0),
+        "replacement"
+    );
+    db.stop()
+}

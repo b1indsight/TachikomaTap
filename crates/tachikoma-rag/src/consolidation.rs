@@ -179,13 +179,7 @@ impl Pipeline {
             let result = AssertUnwindSafe(async {
                 let request = timeout(
                     super::inference::BACKGROUND_TIMEOUT,
-                    summary::distill(
-                        snapshot,
-                        &source,
-                        &sources,
-                        self.models.as_ref(),
-                        self.media.as_ref(),
-                    ),
+                    summary::distill(snapshot, &source, self.models.as_ref(), self.media.as_ref()),
                 )
                 .await
                 .context("Summary timed out")??;
@@ -218,7 +212,7 @@ impl Pipeline {
             }
             sleep(delay).await;
         };
-        match jobs::settle(self.store.as_ref(), id, &failure).await {
+        match jobs::settle(self.store.as_ref(), id, jobs::diagnostic(&failure)).await {
             jobs::Outcome::Committed => batch.acknowledge(),
             jobs::Outcome::Failed => batch.fail_permanently(),
         }

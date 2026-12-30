@@ -36,7 +36,6 @@ pub(super) fn provenance(snapshot: &Snapshot) -> (String, Value) {
 pub(super) async fn distill(
     snapshot: &Snapshot,
     source: &str,
-    sources: &Value,
     models: &dyn ModelRuntime,
     media: &dyn ModelMedia,
 ) -> Result<Save> {
@@ -50,7 +49,7 @@ pub(super) async fn distill(
         spans: vec![],
         valid_from: None,
         valid_until: None,
-        metadata: serde_json::Map::from_iter([("sources".into(), sources.clone())]),
+        metadata: Default::default(),
     };
     let mut remaining = snapshot.entries.as_slice();
     while !remaining.is_empty() {

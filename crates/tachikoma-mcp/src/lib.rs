@@ -320,6 +320,7 @@ pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
     handlers: watch::Sender<bool>,
+    blocking: Option<tachikoma_rag::BlockingCalls>,
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
     store: Arc<PgStore>,
@@ -437,6 +438,7 @@ impl Daemon {
                 (board, memory, Some(worker), vec![writer, scanner])
             }
         };
+        let blocking = memory.blocking_calls();
         let (handlers, shutdown) = watch::channel(false);
         let tools = Arc::new(Tools {
             shutdown,
@@ -476,6 +478,7 @@ impl Daemon {
             url,
             stop,
             handlers,
+            blocking,
             server,
             workers,
             store,
@@ -498,13 +501,14 @@ impl Daemon {
             Ok::<_, anyhow::Error>(())
         })
         .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         if !matches!(drain, Ok(Ok(()))) {
             self.handlers.send_replace(true);
             self.server.abort();
             for worker in &self.workers {
                 worker.abort();
             }
-            timeout(Duration::from_secs(2), async {
+            tokio::time::timeout_at(deadline, async {
                 // Every Tools clone holds a receiver until the handler exits.
                 self.handlers.closed().await;
                 for worker in self.workers {
@@ -516,6 +520,13 @@ impl Daemon {
             if let Ok(error) = drain {
                 error?;
             }
+        }
+        if let Some(calls) = self.blocking {
+            tokio::time::timeout_at(deadline, calls.drained())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Shutdown incomplete: blocking inference still running")
+                })?;
         }
         if let Some(directory) = self.temporary {
             tokio::task::spawn_blocking(move || directory.close()).await??;

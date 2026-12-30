@@ -45,6 +45,12 @@ token thresholds, have the first client put a decision and the second flush it.
 - Exercise exact and one-byte-over text budgets with UTF-8 and allocated
   capacity. A single oversized item fails once. Check unrepresentable source
   fields, panic isolation, permit release, PCM samples and both video ranges.
+- Publish from a second connection with conflicting citations and compare
+  the retrieved block to the reserved revisions. Reject a v4 upgrade while
+  a v3 writer is active. Verify rollback, retry and concurrent v4 opens.
+- Block a direct reservation, a receipt and a synchronous model call
+  independently. Check cancellation, continued ingestion, bounded shutdown
+  and recovery. Confirm a long listwise pool preserves every trace ID.
 
 ### Cross-module interface and behavior
 

@@ -158,7 +158,8 @@ A third failure ends automatic retries. Both writers contain model panics
 within the affected job. If an update fails or publication is uncertain,
 [reconcile the same receipt](../../crates/tachikoma-rag/src/jobs.rs).
 The conditional failure update preserves committed success and deletion.
-Read the durable state before consuming the claim. Repeat unresolved
+A confirmed failure from `UPDATE RETURNING` settles the claim immediately.
+For an unchanged row or uncertain write, read the durable state. Repeat unresolved
 status checks and conditional updates with delays from 100 ms to five
 seconds. Keep the slot occupied through lock timeouts without new inference.
 Only confirmed success acknowledges the captured versions. A confirmed
@@ -194,17 +195,31 @@ default to `direct_save` and `direct_ingest`. A summary source uses
 session and ordered revision descriptors. Repeated attempts target one
 document. The store rejects a collision across source kinds. Job receipts
 and searchable document metadata retain the exact entry UUIDs, versions,
-topics, keys, authors and attachment descriptors. Raw live text stays volatile.
+topics, keys, authors and attachment descriptors. Inside the publication
+transaction, `jobs.sources` replaces caller-supplied summary citations.
+Strip `sources` from summary passages before insertion so the right side of
+the metadata merge cannot replace the reserved citations. Direct saves keep
+their original passage-over-document precedence. Raw live text stays volatile.
 Startup verifies each native index against its table, access method,
 column, operator class and readiness. A mismatched index stops startup.
 The search module binds one set of eligibility predicates for all modes.
 Only the demo keeps an exact vector snapshot, keyed by namespace, filters
 and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
-Production sessions share a lock and read PostgreSQL directly.
+Production sessions share a lock and read PostgreSQL directly. To upgrade
+to version 4, the migration transaction also needs the exclusive lock.
+An active v3 writer prevents the upgrade. After two seconds the transaction
+rolls back. Disconnect old writers and retry. Version 4 sessions may coexist.
+After migration the service caps database lock waits at one second and keeps
+shorter configured limits.
 
-Each save reserves the document by namespace and source. The queue holds
-the payload in memory. Startup fails abandoned jobs by checking the owning
+The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
+ordered ingestion and reconciliation. Each save takes one of 16 write slots
+before reserving the document by namespace and source. Disconnecting the
+caller leaves the handoff with the worker. Up to 16 receipts can reconcile
+concurrently without replaying inference. A filled reconciliation stage
+eventually applies backpressure to the same write queue. The payload stays
+in memory. Startup fails abandoned jobs by checking the owning
 PostgreSQL session. A worker can replace only an older generation of the
 reserved ID. It updates the document, swaps the passages and records success
 in one transaction. Deletion locks that same document, cancels outstanding
@@ -407,6 +422,16 @@ and nonblank session while searching the same namespace's durable passages.
 Metadata filters restrict both durable routes before scoring. Live notes
 use lexical coverage. The text service requires enabled models for vector,
 hybrid or reranked queries and limits these requests to 50 results.
+
+The shared runtime ranks the whole candidate pool in one listwise call.
+Charge the query and candidate string capacities against 32,768 bytes.
+Copy exact text into compact strings when only spare capacity exceeds the
+limit. On text overflow, remove leading whitespace, limit the query to half
+the budget and divide the remaining bytes among candidates, shortest first.
+Each UTF-8 prefix ends at a character boundary. Only the model sees excerpts.
+Original passages and trace IDs stay aligned with the returned scores.
+Model errors or invalid scores preserve the previous ranking and report
+`reranker_unavailable`. The synchronous evaluation fixture keeps full inputs.
 
 RAG checks every candidate's internal save revision before merging lexical
 and vector evidence. Conflicting revisions of one document, or a selected

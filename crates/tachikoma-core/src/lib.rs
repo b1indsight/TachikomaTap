@@ -312,6 +312,12 @@ pub enum Search<'a> {
     Vector(&'a [f32], &'a str),
 }
 
+/// Only a confirmed transition allows the worker to skip reconciliation.
+pub enum FailureUpdate {
+    Failed,
+    Unchanged,
+}
+
 /// One worker consumes reserved jobs. A successful write publishes the passage
 /// and its terminal job state atomically.
 #[async_trait]
@@ -335,7 +341,7 @@ pub trait LongTermStore: Send + Sync {
         passages: Vec<Passage>,
         model: Option<&str>,
     ) -> anyhow::Result<()>;
-    async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<()>;
+    async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<FailureUpdate>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
     /// Cancel pending writes and delete exactly one scoped source or document.
     async fn delete(&self, request: MemoryDelete) -> anyhow::Result<Deleted>;

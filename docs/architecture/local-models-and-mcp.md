@@ -200,15 +200,26 @@ and the separate media index are still planned.
 
 Runtime-enabled puts reject U+0000 in namespace, session, topic, key or
 agent ID before publishing media. PostgreSQL cannot persist those fields.
-A permanent source rejection on flush returns `INVALID_INPUT`.
+A permanent source rejection on flush returns `INVALID_INPUT`. A direct
+save targeting a summary source in the same namespace also returns
+`INVALID_INPUT`. Other database failures retain `STORAGE_ERROR`.
 
 Shutdown closes the listener and allows five seconds for HTTP and both
 workers to drain. At the deadline MCP signals every active tool handler,
 including requests waiting on interactive models. A weak HTTP factory
 prevents idle connections from retaining the store. MCP allows two seconds
 to wait for handlers and aborted workers and fail remaining reservations
-on the same backend. If cleanup fails, stop returns an error. Startup
-checks owner liveness again.
+on the same backend. Check that previously dispatched PostgreSQL commands
+have completed and send a protocol cancellation for a stalled command
+before marking pending jobs failed. Startup checks owner liveness again.
+
+Synchronous text embedding and reranking can continue inside a blocking
+thread after cancellation. Each call retains its model reference until it
+exits. Shutdown uses the remaining cleanup time to wait for these calls.
+It reports incomplete shutdown if inference is still running or database
+cleanup failed. Callers keep ownership of any shared model handles.
+A new local model load can remain busy until the old call and all other
+holders have released the model.
 
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 

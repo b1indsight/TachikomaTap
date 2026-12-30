@@ -54,6 +54,16 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         "Unsupported memory schema version {version}"
     );
     let checkpoint = row.get::<_, Option<&str>>(1);
+    if version < 4 && model.is_some() {
+        // A v3 writer holds the shared session lock and does not check
+        // document kind. Exclude it until COMMIT. The migration lock above
+        // serializes new opens, which will then observe version 4.
+        tx.batch_execute("SET LOCAL lock_timeout='2s'; SELECT pg_advisory_xact_lock(78643402)")
+            .await
+            .context("Disconnect existing writers before upgrading memory to v4")?;
+        tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
+            .await?;
+    }
     if let Some(model) = model {
         check_compatibility(tx, checkpoint, model).await?;
     } else {

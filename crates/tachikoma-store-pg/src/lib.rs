@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use tachikoma_core::consolidation::RejectedSource;
 use tachikoma_core::{
-    Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Parent, Passage, Provenance, Save,
-    Search, Tier,
+    Block, Deleted, FailureUpdate, Filters, Job, LongTermStore, MemoryDelete, Parent, Passage,
+    Provenance, Save, Search, Tier,
 };
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls, Row, types::Json};
@@ -32,6 +32,18 @@ impl PgStore {
     pub async fn cancel_pending(&self) -> Result<()> {
         let mut state = self.0.lock().await;
         state.closing = true;
+        // A dropped query future releases the mutex, but the backend can
+        // still be waiting on a row. Fence prior commands before cleanup
+        // and cancel a stalled statement over a separate protocol socket.
+        let client = &state.client;
+        let fence = client.batch_execute("SET statement_timeout='1s'");
+        match tokio::time::timeout(std::time::Duration::from_millis(150), fence).await {
+            Ok(result) => result?,
+            Err(_) => {
+                client.cancel_token().cancel_query(NoTls).await?;
+                client.batch_execute("SET statement_timeout='1s'").await?;
+            }
+        }
         state.client.execute(
             "UPDATE jobs SET status='failed', error='daemon shutdown', retry_at=NULL
              WHERE owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
@@ -70,9 +82,10 @@ impl PgStore {
             // Class 22 includes unrepresentable JSONB and text (e.g. NUL).
             // 54000 includes sources too large for the unique index.
             Err(error)
-                if error.code().is_some_and(|state| {
-                    state.code().starts_with("22") || state.code() == "54000"
-                }) =>
+                if sources.is_some()
+                    && error.code().is_some_and(|state| {
+                        state.code().starts_with("22") || state.code() == "54000"
+                    }) =>
             {
                 Err(anyhow::Error::new(error)
                     .context(RejectedSource("PostgreSQL cannot store this source")))
@@ -99,6 +112,14 @@ impl PgStore {
             }
         });
         migration::initialize(&mut client, model).await?;
+        // A single locked receipt must not monopolize the shared backend.
+        // Preserve a shorter operator timeout.
+        client
+            .batch_execute(
+                "SELECT set_config('lock_timeout','1s',false)
+            FROM pg_settings WHERE name='lock_timeout' AND (setting::int=0 OR setting::int>1000)",
+            )
+            .await?;
         Ok(Self(Mutex::new(State {
             client,
             closing: false,
@@ -200,24 +221,27 @@ impl LongTermStore for PgStore {
         Ok(())
     }
 
-    async fn fail(&self, id: Uuid, reason: &str) -> Result<()> {
-        self.0
+    async fn fail(&self, id: Uuid, reason: &str) -> Result<FailureUpdate> {
+        let row=self.0
             .lock()
             .await
             .client
-            .execute(
-                "UPDATE jobs SET status = 'failed', retry_at=NULL, error = $2 WHERE job_id = $1 AND status IN ('queued','running','retry_pending')",
+            .query_opt(
+                "UPDATE jobs SET status = 'failed', retry_at=NULL, error = $2 WHERE job_id = $1 AND status IN ('queued','running','retry_pending') RETURNING status",
                 &[&id, &reason],
             )
             .await?;
-        Ok(())
+        Ok(match row {
+            Some(row) if row.get::<_, &str>(0) == "failed" => FailureUpdate::Failed,
+            _ => FailureUpdate::Unchanged,
+        })
     }
 
     async fn commit(
         &self,
         id: Uuid,
         request: Save,
-        passages: Vec<Passage>,
+        mut passages: Vec<Passage>,
         model: Option<&str>,
     ) -> Result<()> {
         let mut state = self.0.lock().await;
@@ -233,13 +257,18 @@ impl LongTermStore for PgStore {
         let tx = state.client.transaction().await?;
         let row = tx
             .query_one(
-                "UPDATE documents d SET title=$2, agent_id=$3, metadata=$4, revision=$1,
+                "UPDATE documents d SET title=$2, agent_id=$3, metadata=CASE
+                    WHEN j.job_kind='blackboard_consolidate'
+                    THEN $4::jsonb || jsonb_build_object('sources', j.sources)
+                    ELSE $4::jsonb END, revision=$1,
                     tags=$5, valid_from=coalesce($6, now()), valid_until=$7,
                     recorded_at=now(), generation=j.generation
                  FROM jobs j WHERE j.job_id=$1 AND j.status='running'
                    AND d.document_id=j.document_id AND d.namespace=$8 AND d.source_id=$9
                    AND d.generation < j.generation
-                 RETURNING d.document_id",
+                   AND ((j.job_kind='direct_ingest' AND d.source_kind='direct_save')
+                     OR (j.job_kind='blackboard_consolidate' AND d.source_kind='blackboard_summary' AND j.sources IS NOT NULL))
+                 RETURNING d.document_id, d.source_kind",
                 &[
                     &id,
                     &request.title,
@@ -254,6 +283,13 @@ impl LongTermStore for PgStore {
             )
             .await?;
         let parent: Uuid = row.get(0);
+        // Search merges document || passage. Only the receipt can supply
+        // summary citations, even when another writer completes this job.
+        if row.get::<_, &str>(1) == "blackboard_summary" {
+            for passage in &mut passages {
+                passage.metadata.remove("sources");
+            }
+        }
         tx.execute("DELETE FROM passages WHERE document_id = $1", &[&parent])
             .await?;
         tx.execute(

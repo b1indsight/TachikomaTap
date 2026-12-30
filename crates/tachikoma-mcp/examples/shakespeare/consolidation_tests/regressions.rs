@@ -1,13 +1,17 @@
 //! Exercise worker failure boundaries through independent HTTP and SQL connections.
 use super::*;
 
-async fn connect(database: &str) -> Result<tokio_postgres::Client> {
+pub(super) async fn connect(database: &str) -> Result<tokio_postgres::Client> {
     let (client, connection) = tokio_postgres::connect(database, tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     Ok(client)
 }
 
-async fn start(database: &str, models: Arc<Models>, root: &tempfile::TempDir) -> Result<Daemon> {
+pub(super) async fn start(
+    database: &str,
+    models: Arc<Models>,
+    root: &tempfile::TempDir,
+) -> Result<Daemon> {
     Daemon::with_runtime(
         database,
         models,
@@ -78,7 +82,7 @@ async fn shutdown_cancels_blocked_query_and_releases_backend() -> Result<()> {
     db.stop()
 }
 
-fn direct(text: &str) -> Value {
+pub(super) fn direct(text: &str) -> Value {
     json!({"namespace":"shakespeare","source_id":"direct","agent_id":"a","title":"D","content":text})
 }
 
@@ -348,7 +352,7 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
     )
     .await?;
     let client = Client::connect(&daemon.url).await?;
-    client.call("blackboard_put", put("pause metric")).await?;
+    let revision = client.call("blackboard_put", put("pause metric")).await?;
     let receipt = client.call("blackboard_flush", flush()).await?;
     timeout(Duration::from_secs(3), models.started.notified()).await?;
     let job = wait(&client, &receipt, "running").await?;
@@ -362,7 +366,7 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
         .get(0);
     let request: Save = serde_json::from_value(
         json!({"namespace":"shakespeare","source_id":source,"agent_id":"consolidation",
-        "title":"Stored","content":"metric","metadata":{"sources":job["sources"]}}),
+        "title":"Stored","content":"metric","metadata":{"sources":"wrong document"}}),
     )?;
     let passage = Passage {
         parent_order: 0,
@@ -374,7 +378,7 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
         end_byte: 6,
         content: "metric".into(),
         overlap_prefix_len: 0,
-        metadata: Default::default(),
+        metadata: serde_json::from_value(json!({"sources":"wrong passage","other":"allowed"}))?,
         tokens: vec!["metric".into()],
         vector: Some(vector()),
     };
@@ -388,7 +392,16 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
         wait(&client, &receipt, "succeeded").await?["attempt_count"],
         1
     );
-    assert_eq!(durable(&client, 1).await?[0]["content"], "metric");
+    let hit = durable(&client, 1).await?[0].clone();
+    assert_eq!(hit["content"], "metric");
+    assert_eq!(hit["metadata"]["sources"], job["sources"]);
+    assert_eq!(hit["metadata"]["other"], "allowed");
+    assert_eq!(
+        job["sources"]["entries"][0]["entry_id"],
+        revision["entry_id"]
+    );
+    assert_eq!(job["sources"]["entries"][0]["version"], revision["version"]);
+    assert!(connect(&db.database()).await?.query_one("SELECT d.metadata->'sources'=j.sources AND NOT(p.metadata ? 'sources') FROM shakespeare_demo.documents d JOIN shakespeare_demo.jobs j ON j.job_id=d.revision JOIN shakespeare_demo.passages p ON p.document_id=d.document_id",&[]).await?.get::<_,bool>(0));
     assert_eq!(models.calls.load(Ordering::SeqCst), 1);
     drop(writer);
     client.close().await?;

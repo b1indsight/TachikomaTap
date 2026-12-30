@@ -262,7 +262,28 @@ lock through shutdown instead produces a cleanup error and startup recovery.
 Another case stalls a query through the grace period and acquires the
 private store lock from a separate connection before restarting the daemon.
 The indexed tests also commit a job from another connection and check that
-a late error cannot overwrite success.
+a late error cannot overwrite success. The competing writer supplies false
+citations in both the document and passage. Compare the retrieved
+`metadata.sources` to the job and original put revision.
+
+Run the [lifecycle cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
+with the same PostgreSQL prerequisites.
+
+```sh
+cargo test --locked --example shakespeare -- --include-ignored lifecycle:: blocked_text_inference
+```
+
+- Keep a v3 writer connected. The upgrade must roll back, old SQL must
+  still work, and two v4 sessions must open after disconnecting the writer.
+- Hold one receipt through repeated timeouts. An unrelated save must publish
+  before the lock is released. After release the first receipt must settle.
+- Disconnect during a locked reservation. Releasing the lock permits one
+  replacement. Holding it through shutdown leaves the original intact and
+  allows a new session to acquire the private lock.
+- Block synchronous embedding past the shutdown deadline. Expect an
+  incomplete-shutdown error, then release the call and reuse the model.
+- Rank 50 long UTF-8 passages with `top_k=1`. Check one model call, scores
+  for all original trace IDs and an unabridged winning block.
 
 ---
 

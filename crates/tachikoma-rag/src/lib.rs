@@ -2,21 +2,22 @@
 
 mod chunk;
 pub use chunk::Chunking;
+mod direct;
 mod inference;
 mod ingest;
 mod jobs;
+pub use inference::BlockingCalls;
 use inference::Inference;
 mod consolidation;
 pub use consolidation::{ConsolidationWorker, FlushReceipt};
 mod retrieve;
-use futures_util::FutureExt;
 pub use retrieve::Response;
-use std::{collections::HashSet, fmt::Write, panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
     BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
     Search, TextModels, words,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub enum MemoryError {
@@ -31,10 +32,18 @@ pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
     models: Option<Inference>,
-    queue: mpsc::Sender<(Uuid, Save)>,
+    queue: direct::Queue,
 }
 
 impl Memory {
+    /// Observe only blocking calls started by this service.
+    pub fn blocking_calls(&self) -> Option<BlockingCalls> {
+        match self.models.as_ref()? {
+            Inference::Text(text) => Some(text.calls.clone()),
+            Inference::Runtime(_) => None,
+        }
+    }
+
     /// The worker drains accepted jobs when the last server handle is dropped.
     pub fn start(
         board: Arc<dyn BlackboardStore>,
@@ -51,7 +60,7 @@ impl Memory {
         models: Option<Arc<dyn TextModels>>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
-        Self::start_writer(board, store, models.map(Inference::Text), chunking)
+        Self::start_writer(board, store, models.map(Inference::text), chunking)
     }
 
     /// Share the scheduler used by consolidation with interactive and direct calls.
@@ -70,31 +79,7 @@ impl Memory {
         models: Option<Inference>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
-        let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
-        let writer = store.clone();
-        let encoder = models.clone();
-        let worker = tokio::spawn(async move {
-            while let Some((id, request)) = jobs.recv().await {
-                let result = AssertUnwindSafe(async {
-                    writer.begin(id).await?;
-                    ingest::ingest(
-                        writer.as_ref(),
-                        encoder.as_ref(),
-                        id,
-                        request,
-                        chunking,
-                        tachikoma_core::models::DocumentSource::DirectSave,
-                    )
-                    .await
-                })
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Direct ingestion panicked")));
-                if let Err(error) = result {
-                    jobs::settle(writer.as_ref(), id, &error).await;
-                }
-            }
-        });
+        let (queue, worker) = direct::Queue::start(store.clone(), models.clone(), chunking);
         (
             Self {
                 board,
@@ -118,21 +103,7 @@ impl Memory {
                 "Invalid tags or validity interval",
             ));
         }
-        let permit = self
-            .queue
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| MemoryError::Saturated)?;
-        // Finish the durable reservation and handoff together even when the
-        // requesting HTTP client disconnects while PostgreSQL is responding.
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            let job = store.enqueue(&request).await.map_err(MemoryError::Store)?;
-            permit.send((job.job_id, request));
-            Ok(job)
-        })
-        .await
-        .map_err(|e| MemoryError::Store(e.into()))?
+        self.queue.save(request).await
     }
 
     /// Fail closed on missing, ambiguous or empty deletion selectors.
