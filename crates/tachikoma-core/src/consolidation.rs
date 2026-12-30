@@ -11,6 +11,22 @@ pub struct Flush {
     pub topics: Option<Vec<String>>,
 }
 
+impl Flush {
+    /// Verify a complete capture before accepting it from a producer.
+    pub fn includes(&self, snapshot: &Snapshot) -> bool {
+        if snapshot.entries.is_empty()
+            || self.namespace != snapshot.namespace
+            || self.session_id != snapshot.session_id
+        {
+            return false;
+        }
+        self.topics.as_ref().is_none_or(|topics| {
+            let selected: std::collections::HashSet<_> = topics.iter().collect();
+            snapshot.entries.iter().all(|e| selected.contains(&e.topic))
+        })
+    }
+}
+
 /// Automatic polls select one due session. A flush bypasses trigger thresholds.
 #[derive(Clone, Copy)]
 pub enum Capture<'a> {

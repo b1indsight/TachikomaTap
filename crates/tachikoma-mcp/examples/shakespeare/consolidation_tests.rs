@@ -30,6 +30,8 @@ struct Models {
     documents: AtomicUsize,
     cancelled: Notify,
     rankings: AtomicUsize,
+    invalid_sources_left: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    cleanup: std::sync::Mutex<Option<lifecycle::Cleanup>>,
 }
 
 fn vector() -> Vec<f32> {
@@ -167,6 +169,7 @@ impl ModelRuntime for Models {
         }
         match entry.content.as_str() {
             "pause metric" => {
+                let _cleanup = self.cleanup.lock().unwrap().take();
                 self.started.notify_one();
                 self.resume.notified().await;
             }
@@ -181,7 +184,14 @@ impl ModelRuntime for Models {
             _ => {}
         }
         let mut ids: Vec<_> = batch.entries.iter().map(|(e, _)| e.entry_id).collect();
-        if entry.content == "bad sources" && self.calls.load(Ordering::SeqCst) <= 3 {
+        if let Some(left) = self
+            .invalid_sources_left
+            .lock()
+            .unwrap()
+            .get_mut(&entry.entry_id.to_string())
+            && *left > 0
+        {
+            *left -= 1;
             ids.clear();
         }
         Ok(DistilledMemory {
@@ -389,17 +399,23 @@ async fn observe_retry(reader: &Client, delete: bool) -> Result<(Value, Value)> 
     tokio::time::pause();
     let (release, hold) = std::sync::mpsc::channel::<()>();
     let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
-    let receipt = reader.call("blackboard_flush", flush()).await?;
-    let job = loop {
-        assert!(!guard.is_finished(), "retry observation timed out");
-        let job = reader
-            .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
-            .await?;
-        if job["status"] == "retry_pending" {
-            break job;
+    let poll = async |receipt: &Value, expected: &str| -> Result<Value> {
+        loop {
+            assert!(!guard.is_finished(), "waiting for {expected} timed out");
+            let job = reader
+                .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
+                .await?;
+            if job["status"] == expected {
+                return Ok(job);
+            }
+            assert!(
+                matches!(job["status"].as_str(), Some("queued" | "running")),
+                "{job}"
+            );
         }
-        assert!(matches!(job["status"].as_str(), Some("queued" | "running")));
     };
+    let receipt = reader.call("blackboard_flush", flush()).await?;
+    let job = poll(&receipt, "retry_pending").await?;
     if delete {
         reader
             .call(
@@ -407,6 +423,15 @@ async fn observe_retry(reader: &Client, delete: bool) -> Result<(Value, Value)> 
                 json!({"namespace":"shakespeare","document_id":job["document_id"]}),
             )
             .await?;
+    } else {
+        // Exercise another summary during backoff with the retry clock held.
+        let mut note = put("bad sources");
+        note["namespace"] = json!("other");
+        reader.call("blackboard_put", note).await?;
+        let mut scope = flush();
+        scope["namespace"] = json!("other");
+        let other = reader.call("blackboard_flush", scope).await?;
+        poll(&other, "succeeded").await?;
     }
     tokio::time::resume();
     release.send(())?;
@@ -426,13 +451,20 @@ async fn retry_budget_manual_recovery_and_new_version() -> Result<()> {
         Default::default(),
         Policy {
             idle: Some(Duration::from_millis(600)),
+            max_batches: NonZeroUsize::new(2).unwrap(),
             ..manual()
         },
     )
     .await?;
     let writer = Client::connect(&daemon.url).await?;
     let reader = Client::connect(&daemon.url).await?;
-    writer.call("blackboard_put", put("bad sources")).await?;
+    let target = writer.call("blackboard_put", put("bad sources")).await?;
+    let id = target["entry_id"].as_str().unwrap();
+    models
+        .invalid_sources_left
+        .lock()
+        .unwrap()
+        .insert(id.to_owned(), 3);
     let started = std::time::Instant::now();
     let (receipt, retry) = observe_retry(&reader, false).await?;
     assert_eq!(retry["attempt_count"], 1);
@@ -440,6 +472,8 @@ async fn retry_budget_manual_recovery_and_new_version() -> Result<()> {
     assert_eq!(retry["error"], "Summary source mismatch");
     let failed = wait(&reader, &receipt, "failed").await?;
     assert_eq!(failed["attempt_count"], 3);
+    assert_eq!(failed["error"], "Summary source mismatch");
+    assert_eq!(models.invalid_sources_left.lock().unwrap()[id], 0);
     assert!(started.elapsed() >= Duration::from_millis(750));
     assert_eq!(
         reader.sync("s", 0).await?["entries"][0]["content"],
@@ -447,9 +481,10 @@ async fn retry_budget_manual_recovery_and_new_version() -> Result<()> {
     );
     // Wait through at least one eligible timer scan after the exhausted job.
     sleep(Duration::from_millis(1100)).await;
-    assert_eq!(models.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(models.calls.load(Ordering::SeqCst), 4);
     let recovered = reader.call("blackboard_flush", flush()).await?;
     let success = wait(&reader, &recovered, "succeeded").await?;
+    assert_eq!(success["attempt_count"], 1);
     assert_eq!(success["document_id"], failed["document_id"]);
     assert_ne!(success["job_id"], failed["job_id"]);
     assert_eq!(wait(&reader, &receipt, "failed").await?, failed);

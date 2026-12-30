@@ -88,19 +88,21 @@ impl Scheduler {
         Instant::now()
     }
 
-    fn notify(&self) {
-        // A full channel already promises a scan. A disconnected worker
-        // can still poll the board, which owns all pending work.
-        let _ = self.wake.try_send(());
+    fn notify(&self) -> bool {
+        // A full channel already promises a scan.
+        !matches!(
+            self.wake.try_send(()),
+            Err(mpsc::error::TrySendError::Closed(()))
+        )
     }
 
-    pub(super) fn record(&mut self, session: Session, scope: Scope) {
+    pub(super) fn record(&mut self, session: Session, scope: Scope) -> bool {
         let changed = self.now();
         self.active
             .entry(session.id)
             .and_modify(|activity| activity.changed = changed)
             .or_insert(Activity { scope, changed });
-        self.notify();
+        self.notify()
     }
 
     pub(super) fn deleted(&mut self, id: usize) {

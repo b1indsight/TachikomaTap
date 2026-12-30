@@ -180,10 +180,10 @@ impl Tools {
                 Err(error) => return media_error(error),
             };
         }
-        match self.board.put(note) {
-            Ok(entry) => CallToolResult::structured(json!({
+        match self.board.put_with_schedule(note) {
+            Ok((entry, scheduled)) => CallToolResult::structured(json!({
                 "entry_id": entry.entry_id, "version": entry.version, "session_cursor": entry.session_cursor,
-                "expires_at": entry.expires_at, "consolidation_scheduled": self.consolidation.is_some()
+                "expires_at": entry.expires_at, "consolidation_scheduled": scheduled
             })),
             Err(error) => blackboard_error(error),
         }
@@ -323,6 +323,7 @@ pub struct Daemon {
     blocking: tachikoma_core::models::BlockingCalls,
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
+    abort_writer: tokio::task::AbortHandle,
     store: Arc<PgStore>,
     temporary: Option<tempfile::TempDir>,
 }
@@ -415,13 +416,14 @@ impl Daemon {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let store = Arc::new(store);
-        let (board, memory, consolidation, workers, blocking) = match mode {
+        let (handlers, shutdown) = watch::channel(false);
+        let (board, memory, consolidation, writer, scanner, blocking) = match mode {
             Mode::Text(models, _) => {
                 let board = Arc::new(Blackboard::default());
                 let (memory, writer) =
                     Memory::with_chunking(board.clone(), store.clone(), models, chunking);
                 let calls = memory.blocking_calls().unwrap_or_default();
-                (board, memory, None, vec![writer], calls)
+                (board, memory, None, writer, None, calls)
             }
             Mode::Runtime(models, originals, policy) => {
                 let calls = tachikoma_core::models::BlockingCalls::default();
@@ -430,18 +432,23 @@ impl Daemon {
                 let board = Arc::new(board);
                 let (memory, writer) =
                     Memory::with_runtime(board.clone(), store.clone(), models.clone(), chunking);
-                let (worker, scanner) = ConsolidationWorker::start(
+                let mut force = shutdown.clone();
+                let (worker, scanner) = ConsolidationWorker::start_until(
                     board.clone(),
                     wakes,
                     store.clone(),
                     models,
                     originals,
                     chunking,
+                    async move {
+                        let _ = force.wait_for(|closing| *closing).await;
+                    },
                 );
-                (board, memory, Some(worker), vec![writer, scanner], calls)
+                (board, memory, Some(worker), writer, Some(scanner), calls)
             }
         };
-        let (handlers, shutdown) = watch::channel(false);
+        let abort_writer = writer.abort_handle();
+        let workers = std::iter::once(writer).chain(scanner).collect();
         let tools = Arc::new(Tools {
             shutdown,
             consolidation,
@@ -483,6 +490,7 @@ impl Daemon {
             blocking,
             server,
             workers,
+            abort_writer,
             store,
             temporary,
         })
@@ -507,22 +515,36 @@ impl Daemon {
         if !matches!(drain, Ok(Ok(()))) {
             self.handlers.send_replace(true);
             self.server.abort();
-            for worker in &self.workers {
-                worker.abort();
-            }
+            // The writer owns its futures directly. The scanner must stay
+            // alive to join its children after the shared shutdown signal.
+            self.abort_writer.abort();
             tokio::time::timeout_at(deadline, async {
                 // Every Tools clone holds a receiver until the handler exits.
                 self.handlers.closed().await;
                 for worker in self.workers {
-                    let _ = worker.await;
+                    if let Err(error) = worker.await
+                        && !error.is_cancelled()
+                    {
+                        return Err(error.into());
+                    }
                 }
                 self.store.cancel_pending().await
             })
-            .await??;
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Shutdown incomplete: worker or database cleanup timed out")
+            })??;
             if let Ok(error) = drain {
                 error?;
             }
         }
+        let store = Arc::try_unwrap(self.store)
+            .map_err(|_| anyhow::anyhow!("Shutdown incomplete: database still in use"))?;
+        tokio::time::timeout_at(deadline, store.close())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Shutdown incomplete: database connection still open")
+            })??;
         tokio::time::timeout_at(deadline, self.blocking.drained())
             .await
             .map_err(|_| {

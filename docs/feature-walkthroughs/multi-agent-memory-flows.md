@@ -248,7 +248,9 @@ clients to `daemon.url`. Follow the [acceptance calls](../feature-record/durable
    scan covers quiet sessions. Namespaces scope retrieval. Session IDs
    scope capture and identify sources within a namespace.
 4. In `retry_budget_manual_recovery_and_new_version`, an invalid source
-   list puts the job into `retry_pending` twice. Three failures leave the
+   list puts the job into `retry_pending` twice. During the first backoff,
+   flush the same text in another namespace. It succeeds while the original
+   entry still consumes all three injected failures. Three failures leave the
    note readable. The next explicit flush creates a fresh job against the
    same document. If every slot is occupied, retry after a job finishes.
 5. Call `daemon.stop().await?` and restart with the same database, model
@@ -291,6 +293,18 @@ cargo test --locked -p tachikoma-core --test summary_source
 - Terminate the owning PostgreSQL backend during a save and a flush.
   Both workers must exit within two seconds. Reopen the store and check
   committed history, interrupted receipts and the released revision.
+- After a backend disconnect, wait until flush returns `STORAGE_ERROR`.
+  A new note must be readable with `consolidation_scheduled=false`.
+  Check false in passive mode and true on a live or coalesced wake.
+- Have a custom producer ignore namespace, session and topic filters.
+  Include an empty topic list and a partially matching batch. Expect a
+  released claim, no job, no media reads and no inference. Select both
+  topics and verify a single committed snapshot.
+- On a four-thread runtime, hold a summary destructor through forced
+  shutdown. Release it inside the cleanup window and immediately acquire
+  the private lock from another connection. Repeat beyond the deadline
+  and expect an incomplete shutdown. After releasing the task, restart
+  and check that the interrupted receipt is failed in both cases.
 - Query literal Jina markers with a compatible test ranker. Check the
   original query, both passage markers and the scores on their trace IDs.
 - Hold one receipt through repeated timeouts. An unrelated save must publish

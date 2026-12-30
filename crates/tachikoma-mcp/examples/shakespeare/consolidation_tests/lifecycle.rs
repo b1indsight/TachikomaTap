@@ -302,3 +302,87 @@ async fn disconnected_direct_save_still_has_one_owner() -> Result<()> {
     );
     db.stop()
 }
+
+/// Hold cancellation inside the actual summary future's destructor until
+/// the test releases it. Dropping a JoinSet alone would detach this work.
+pub(super) struct Cleanup {
+    started: Arc<Notify>,
+    release: std::sync::mpsc::Receiver<()>,
+    finished: Arc<Notify>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.started.notify_one();
+        let _ = self.release.recv_timeout(Duration::from_secs(6));
+        self.finished.notify_one();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_stop_waits_for_summary_cleanup_and_unlocks_before_return() -> Result<()> {
+    forced_summary_stop(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_stop_reports_summary_cleanup_timeout() -> Result<()> {
+    forced_summary_stop(true).await
+}
+
+async fn forced_summary_stop(exceed_deadline: bool) -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Models::default());
+    let started = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
+    let (release, hold) = std::sync::mpsc::channel();
+    *models.cleanup.lock().unwrap() = Some(Cleanup {
+        started: started.clone(),
+        release: hold,
+        finished: finished.clone(),
+    });
+    let daemon = start(&db.database(), models.clone(), &root).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let observer = connect(&db.database()).await?;
+    client.call("blackboard_put", put("pause metric")).await?;
+    let receipt = client.call("blackboard_flush", flush()).await?;
+    timeout(Duration::from_secs(2), models.started.notified()).await?;
+    client.close().await?;
+    let mut stopping = tokio::spawn(daemon.stop());
+    timeout(Duration::from_secs(6), started.notified()).await?;
+    if exceed_deadline {
+        let error = timeout(Duration::from_secs(3), stopping)
+            .await??
+            .unwrap_err();
+        assert!(error.to_string().contains("Shutdown incomplete"), "{error}");
+        release.send(())?;
+    } else {
+        assert!(
+            timeout(Duration::from_millis(250), &mut stopping)
+                .await
+                .is_err()
+        );
+        release.send(())?;
+        timeout(Duration::from_secs(2), stopping).await???;
+        let lock = observer
+            .query_one("SELECT pg_try_advisory_xact_lock(78643402)", &[])
+            .await?;
+        assert!(lock.get::<_, bool>(0));
+    }
+    timeout(Duration::from_secs(1), finished.notified()).await?;
+    let restarted = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&restarted.url).await?;
+    let job = wait(&client, &receipt, "failed").await?;
+    assert_eq!(job["attempt_count"], 1);
+    assert_eq!(
+        job["error"],
+        if exceed_deadline {
+            "daemon restarted during ingestion"
+        } else {
+            "daemon shutdown"
+        }
+    );
+    client.close().await?;
+    restarted.stop().await?;
+    db.stop()
+}

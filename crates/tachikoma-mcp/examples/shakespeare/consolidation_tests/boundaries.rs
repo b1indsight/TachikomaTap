@@ -68,9 +68,15 @@ impl ConsolidationSource for Producer {
     }
 }
 
-struct Claim(Snapshot, tokio::sync::oneshot::Sender<&'static str>);
+struct Claim(
+    Snapshot,
+    tokio::sync::oneshot::Sender<&'static str>,
+    AtomicUsize,
+);
 impl SummaryBatch for Claim {
     fn snapshot(&self) -> &Snapshot {
+        // An untrusted producer could change the snapshot on a second read.
+        assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 0);
         &self.0
     }
     fn acknowledge(self: Box<Self>) {
@@ -115,7 +121,7 @@ async fn last_attachment_is_checked_before_reservation_or_media_access() -> Resu
             let (finish, done) = tokio::sync::oneshot::channel();
             let producer = Arc::new(Producer {
                 auto,
-                claim: std::sync::Mutex::new(Some(Claim(snap, finish))),
+                claim: std::sync::Mutex::new(Some(Claim(snap, finish, AtomicUsize::new(0)))),
             });
             let reads = Arc::new(Reads::default());
             let models = Arc::new(Models::default());
@@ -281,5 +287,120 @@ async fn lost_owner_releases_claim_and_standalone_workers_drain() -> Result<()> 
     assert_eq!(retry.snapshot().entries[0].entry_id, note.entry_id);
     assert_eq!(retry.snapshot().entries[0].version, note.version);
     retry.release();
+    db.stop()
+}
+
+#[tokio::test]
+async fn manual_claim_must_match_the_complete_selector() -> Result<()> {
+    let db = Cluster::start()?;
+    let store = Arc::new(PgStore::connect(&db.database()).await?);
+    let sql = connect(&db.database()).await?;
+    let reads = Arc::new(Reads::default());
+    let models = Arc::new(Models::default());
+    // The producer ignores the selector. One matching entry must never
+    // authorize a second entry from a topic the caller did not request.
+    for (namespace, session, topics, valid) in [
+        ("other", "s", json!(["db", "notes"]), false),
+        ("shakespeare", "other", json!(["db", "notes"]), false),
+        ("shakespeare", "s", json!([]), false),
+        ("shakespeare", "s", json!(["other"]), false),
+        ("shakespeare", "s", json!(["db"]), false),
+        ("shakespeare", "s", json!(["notes", "db"]), true),
+    ] {
+        let mut snap = snapshot();
+        snap.entries[0].attachments.push(Attachment::validated(
+            "shakespeare",
+            "image/png",
+            "private".into(),
+            1,
+        ));
+        let mut second = snap.entries[0].clone();
+        second.entry_id = "c1865af3-cb53-41c8-919f-752154fe05a0".parse()?;
+        second.topic = "notes".into();
+        second.version = 2;
+        second.session_cursor = 2;
+        snap.entries.push(second);
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let producer = Arc::new(Producer {
+            auto: false,
+            claim: std::sync::Mutex::new(Some(Claim(snap, finish, AtomicUsize::new(0)))),
+        });
+        let (_wake, wakes) = mpsc::channel(1);
+        let (worker, task) = ConsolidationWorker::start(
+            producer,
+            wakes,
+            store.clone(),
+            models.clone(),
+            reads.clone(),
+            Default::default(),
+        );
+        let request = json!({"namespace":namespace,"session_id":session,"topics":topics});
+        let result = worker.flush(serde_json::from_value(request)?).await;
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(
+            timeout(Duration::from_secs(2), done).await??,
+            if valid { "committed" } else { "released" }
+        );
+        drop(worker);
+        timeout(Duration::from_secs(2), task).await??;
+        let rows = sql.query_one("SELECT (SELECT count(*) FROM shakespeare_demo.jobs), (SELECT count(*) FROM shakespeare_demo.documents)",&[]).await?;
+        for index in 0..2 {
+            assert_eq!(rows.get::<_, i64>(index), i64::from(valid));
+        }
+        assert_eq!(reads.0.load(Ordering::SeqCst), if valid { 2 } else { 0 });
+        assert_eq!(
+            models.calls.load(Ordering::SeqCst),
+            if valid { 2 } else { 0 }
+        );
+    }
+    db.stop()
+}
+
+#[tokio::test]
+async fn put_reports_live_wake_channel_after_backend_loss_and_in_passive_mode() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let daemon = start(&db.database(), Arc::new(Models::default()), &root).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let initial = client.call("blackboard_put", put("metric")).await?;
+    assert_eq!(initial["consolidation_scheduled"], true);
+    let receipt = client.call("blackboard_flush", flush()).await?;
+    wait(&client, &receipt, "succeeded").await?;
+    let sql = connect(&db.database()).await?;
+    let row = sql
+        .query_one(
+            "SELECT pg_terminate_backend(owner_pid,3000) FROM shakespeare_demo.jobs",
+            &[],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0));
+    // Wait for the worker to close admission, independently of HTTP liveness.
+    timeout(Duration::from_secs(2), async {
+        while client.call("blackboard_flush", flush()).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        client.rejection("blackboard_flush", flush()).await?["code"],
+        "STORAGE_ERROR"
+    );
+    let mut note = put("still live");
+    note["key"] = json!("fresh");
+    let saved = client.call("blackboard_put", note).await?;
+    assert_eq!(saved["consolidation_scheduled"], false);
+    assert_eq!(
+        client.sync("s", 1).await?["entries"][0]["content"],
+        "still live"
+    );
+    client.close().await?;
+    daemon.stop().await?;
+
+    let passive = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&passive.url).await?;
+    let saved = client.call("blackboard_put", put("passive")).await?;
+    assert_eq!(saved["consolidation_scheduled"], false);
+    client.close().await?;
+    passive.stop().await?;
     db.stop()
 }

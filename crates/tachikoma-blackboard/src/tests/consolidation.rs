@@ -263,13 +263,14 @@ fn saturated_wakes_and_cancelled_batches_recover_without_another_write() {
         },
     );
     at(&board, 0);
-    board.put(put("a")).unwrap();
-    board
-        .put(Put {
+    let (_, sent) = board.put_with_schedule(put("a")).unwrap();
+    let (_, coalesced) = board
+        .put_with_schedule(Put {
             namespace: "other".into(),
             ..put("a")
         })
         .unwrap();
+    assert!(sent && coalesced);
     assert_eq!(std::iter::from_fn(|| wakes.try_recv().ok()).count(), 1);
     let first = claim(&board, Capture::Automatic, Trigger::Count);
     board.delete(delete("a", None)).unwrap();

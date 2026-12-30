@@ -42,6 +42,8 @@ token thresholds, have the first client put a decision and the second flush it.
   Hold a job lock through both start and failure timeouts. Release it and
   verify convergence without restart. Block a query across shutdown and
   verify the private database lock can be acquired independently.
+  During retry backoff, publish identical text from a different namespace
+  and verify all three injected failures still affect the original entry.
 - Exercise exact and one-byte-over text budgets with UTF-8 and allocated
   capacity. A single oversized item fails once. Check unrepresentable source
   fields, panic isolation, permit release, PCM samples and both video ranges.
@@ -54,10 +56,15 @@ token thresholds, have the first client put a decision and the second flush it.
   v4 clients retry together. Compare historical receipts on both clients.
 - Reject a foreign final attachment from a custom producer before any
   descriptor leaves the snapshot. Check both automatic and manual claims.
+  Release manual claims outside the requested namespace, session or topic
+  set before reserving, reading media or running inference.
   Verify a fixed source ID across JSON map implementations and reproduce
   the original receipt after publication.
 - Terminate a backend with both workers active. Verify bounded exit,
   recovery of live versions and preservation of previously committed jobs.
+  A put reports a sent or coalesced wake only while the scanner is live.
+  Hold a cancelled summary through cleanup. Check immediate lock acquisition
+  after successful shutdown and an explicit error beyond the deadline.
 - Block a direct reservation, a receipt and a synchronous model call
   independently. Check cancellation, continued ingestion, bounded shutdown
   and recovery. Track dispatched work through native completion. Verify

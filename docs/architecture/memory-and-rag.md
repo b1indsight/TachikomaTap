@@ -56,8 +56,15 @@ expire. The board allows at most `max_batches` outstanding claims, each
 bounded by one session's entry and payload limits. At capacity the caller
 receives `AtCapacity` without reserving anything. No event backlog, snapshot
 history or extra activity records for empty sessions accumulate. Queued
-claims retain their snapshots alone. Dropping the board disconnects the
-wake sender and makes completion a no-op.
+manual claims retain their selector alongside the snapshot until the worker
+checks it. Dropping the board disconnects the wake sender and makes completion
+a no-op.
+
+A custom producer can ignore the selector. Before deriving a source or
+reading media, the worker checks the actual namespace, session and every
+entry topic against the original request. The same snapshot reference
+supplies the reservation and inference inputs. A mismatch releases the
+entire claim without acknowledging any version or suppressing future work.
 
 Completion frees the slot and signals the worker to check for more work.
 It applies only to surviving captured `(entry_id, version)` pairs and leaves

@@ -315,8 +315,10 @@ impl Blackboard {
     }
 }
 
-impl BlackboardStore for Blackboard {
-    fn put(&self, request: Put) -> Result<Entry, BlackboardError> {
+impl Blackboard {
+    /// Write a note and report whether its wake was sent or coalesced.
+    /// With no live receiver the note remains available to board readers.
+    pub fn put_with_schedule(&self, request: Put) -> Result<(Entry, bool), BlackboardError> {
         let bytes = self.payload_bytes(&request)?;
         let Limits {
             per_session,
@@ -362,10 +364,17 @@ impl BlackboardStore for Blackboard {
         };
         note.touch(&mut state.clock);
         state.notes.insert((session.id, session.cursor), note);
-        if let Some(scheduler) = &mut state.scheduler {
-            scheduler.record(session, scope);
-        }
-        Ok(entry)
+        let scheduled = state
+            .scheduler
+            .as_mut()
+            .is_some_and(|scheduler| scheduler.record(session, scope));
+        Ok((entry, scheduled))
+    }
+}
+
+impl BlackboardStore for Blackboard {
+    fn put(&self, request: Put) -> Result<Entry, BlackboardError> {
+        self.put_with_schedule(request).map(|(entry, _)| entry)
     }
 
     fn delete(&self, request: Delete) -> Result<DeleteResult, BlackboardError> {

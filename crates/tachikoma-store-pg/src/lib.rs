@@ -54,6 +54,20 @@ impl PgStore {
         Ok(())
     }
 
+    /// Relinquish this session's store lock before reporting a clean stop.
+    /// Closing the local socket alone can race a replacement backend.
+    pub async fn close(self) -> Result<()> {
+        let client = self.state.into_inner().client;
+        if !client.is_closed() {
+            client
+                .batch_execute("SELECT pg_advisory_unlock_all()")
+                .await?;
+        }
+        drop(client);
+        self.connection.closed().await;
+        Ok(())
+    }
+
     /// Initialize an isolated schema in the demo's private database.
     pub async fn connect(database: &str) -> Result<Self> {
         Self::open(database, None).await

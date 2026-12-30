@@ -33,7 +33,7 @@ type Reply = oneshot::Sender<Result<FlushReceipt, MemoryError>>;
 
 struct Work {
     batch: Box<dyn SummaryBatch>,
-    reply: Option<Reply>,
+    manual: Option<(Flush, Reply)>,
 }
 
 /// Drop the last handle to stop automatic capture and drain accepted work.
@@ -54,11 +54,33 @@ impl ConsolidationWorker {
     /// The board limits all outstanding claims including handoffs and sleepers.
     pub fn start(
         board: Arc<dyn ConsolidationSource>,
+        wakes: mpsc::Receiver<()>,
+        store: Arc<dyn LongTermStore>,
+        models: Arc<dyn ModelRuntime>,
+        media: Arc<dyn ModelMedia>,
+        chunks: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        Self::start_until(
+            board,
+            wakes,
+            store,
+            models,
+            media,
+            chunks,
+            std::future::pending(),
+        )
+    }
+
+    /// As in start, dropping the last handle drains accepted work. Resolving
+    /// force_stop instead cancels it and joins every child before returning.
+    pub fn start_until(
+        board: Arc<dyn ConsolidationSource>,
         mut wakes: mpsc::Receiver<()>,
         store: Arc<dyn LongTermStore>,
         models: Arc<dyn ModelRuntime>,
         media: Arc<dyn ModelMedia>,
         chunks: Chunking,
+        force_stop: impl Future<Output = ()> + Send + 'static,
     ) -> (Self, JoinHandle<()>) {
         let (queue, mut manual) = mpsc::channel(16);
         let worker = Self {
@@ -93,7 +115,10 @@ impl ConsolidationWorker {
                         }
                     }
                     while let Ok(Some(batch)) = board.capture(Capture::Automatic) {
-                        jobs.spawn(pipeline.clone().run(Work { batch, reply: None }));
+                        jobs.spawn(pipeline.clone().run(Work {
+                            batch,
+                            manual: None,
+                        }));
                     }
                 }
                 while let Some(result) = jobs.join_next().await {
@@ -104,11 +129,15 @@ impl ConsolidationWorker {
             };
             tokio::select! {
                 biased;
-                // No result can be confirmed on this session. Dropping
-                // claims releases live revisions for the next owner.
-                _ = pipeline.store.owner_lost() => jobs.shutdown().await,
-                () = scan => {}
+                () = force_stop => {}
+                _ = pipeline.store.owner_lost() => {}
+                () = scan => return,
             }
+            // Close both admission paths before waiting on destructors.
+            // Released claims remain available to the next owner.
+            drop(wakes);
+            drop(manual);
+            jobs.shutdown().await;
         });
         (worker, task)
     }
@@ -134,15 +163,29 @@ impl ConsolidationWorker {
         let (reply, receipt) = oneshot::channel();
         permit.send(Work {
             batch,
-            reply: Some(reply),
+            manual: Some((request, reply)),
         });
         receipt.await.map_err(|e| MemoryError::Store(e.into()))?
     }
 }
 
 impl Pipeline {
-    async fn run(self: Arc<Self>, Work { batch, reply }: Work) {
+    async fn run(self: Arc<Self>, Work { batch, manual }: Work) {
+        // A public producer may ignore capture filters. Validate the same
+        // borrow used for identity, media reads and publication.
         let snapshot = batch.snapshot();
+        let reply = if let Some((request, reply)) = manual {
+            if !request.includes(snapshot) {
+                batch.release();
+                let _ = reply.send(Err(MemoryError::InvalidInput(
+                    "Snapshot outside flush scope",
+                )));
+                return;
+            }
+            Some(reply)
+        } else {
+            None
+        };
         let reservation = async {
             let source = snapshot.source()?;
             let id = self.store.enqueue_summary(&source).await?;

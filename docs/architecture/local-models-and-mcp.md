@@ -195,9 +195,11 @@ Python exceptions during inference stay `Inference`. Callers own backoff and ret
 | `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `retry_at?`, `error?`, `sources?` |
 
 **[Consolidation](memory-and-rag.md#backpressure-and-failure-handling).**
-A true `consolidation_scheduled` means the board signalled a scheduler
-check. Thresholds determine when a job is actually created. Only the two
-runtime constructors enable this. Passive profiles return false and reject
+A true `consolidation_scheduled` means the board sent a wake or found one
+already queued. A closed receiver returns false even if the daemon still
+holds a worker handle. Live puts and reads continue after backend loss.
+Thresholds determine when a job is actually created. Only the two runtime
+constructors enable this. Passive profiles return false and reject
 flush with `CONSOLIDATION_DISABLED`. Flush accepts a nonblank namespace and
 session and optional exact topic names. Omit topics to select all eligible
 revisions. An empty array selects none. An empty capture returns
@@ -217,11 +219,16 @@ save targeting a summary source in the same namespace also returns
 Shutdown closes the listener and allows five seconds for HTTP and both
 workers to drain. At the deadline MCP signals every active tool handler,
 including requests waiting on interactive models. A weak HTTP factory
-prevents idle connections from retaining the store. MCP allows two seconds
-to wait for handlers and aborted workers and fail remaining reservations
-on the same backend. Check that previously dispatched PostgreSQL commands
+prevents idle connections from retaining the store. MCP aborts the direct
+writer and signals the scanner to close admission, cancel all summary
+tasks and join them. A shared two-second cleanup deadline covers handler
+and worker exit, failure of remaining reservations on the same backend,
+database closure and outstanding inference. Check that previously dispatched PostgreSQL commands
 have completed and send a protocol cancellation for a stalled command
-before marking pending jobs failed. Startup checks owner liveness again.
+before marking pending jobs failed. Before reporting success, the store
+explicitly releases its advisory locks and waits for the connection driver
+to exit. If task cleanup times out, shutdown reports incomplete and the
+next startup checks owner liveness again.
 
 Synchronous text embedding and reranking can continue inside a blocking
 thread after cancellation. Each call retains its model reference until it
