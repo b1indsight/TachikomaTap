@@ -477,3 +477,38 @@ fn a_queued_snapshot_does_not_keep_the_board_alive() {
     assert_eq!(queued.snapshot().entries[0].key, "a");
     queued.acknowledge();
 }
+
+#[test]
+fn media_snapshot_survives_replacement_cancellation_and_expiry() {
+    use tachikoma_core::media::Attachment;
+    let board = board(manual());
+    let write = |version, uri: &str| {
+        board
+            .put(Put {
+                attachments: vec![Attachment::validated("n", "image/png", uri.into(), 68)],
+                expected_version: version,
+                ..put("a")
+            })
+            .unwrap()
+    };
+    let original = write(0, "blob:first");
+    let old = claim(&board, flush(None), Trigger::Flush);
+    let replacement = write(1, "blob:second");
+    assert_eq!(old.snapshot().entries[0].attachments, original.attachments);
+    old.acknowledge();
+    drop(claim(&board, flush(None), Trigger::Flush));
+    let retry = claim(&board, flush(None), Trigger::Flush);
+    at(&board, 61);
+    board.sweep_expired();
+    assert_eq!(
+        retry.snapshot().entries[0].attachments,
+        replacement.attachments
+    );
+    assert!(keys(&board).is_empty());
+    write(0, "blob:third");
+    retry.acknowledge();
+    assert_eq!(
+        board.sync(sync("n", "s")).entries[0].attachments[0].uri(),
+        "blob:third"
+    );
+}

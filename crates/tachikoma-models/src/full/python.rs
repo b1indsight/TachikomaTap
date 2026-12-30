@@ -143,6 +143,7 @@ impl Runtime {
                 serde_json::json!({"namespace":batch.namespace,"session_id":batch.session_id});
             list.append(("text", session.to_string()))?;
             for (entry, media) in &batch.entries {
+                debug_assert_eq!(entry.attachments.capacity(), 0);
                 let mut note = serde_json::json!(entry);
                 if let Some(fields) = note.as_object_mut() {
                     fields.remove("entry_id");
@@ -161,7 +162,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::{FullModels, scheduler::Scheduler};
-    use tachikoma_core::{Entry, models::*};
+    use tachikoma_core::{Entry, media::Attachment, models::*};
 
     /// Record the actual PyO3 arguments without installing torch for Rust unit tests.
     async fn recording_models() -> FullModels {
@@ -213,6 +214,12 @@ class Recorder:
         if summary:
             assert parts[-1] == image and json.loads(parts[1][1])['content'] == 'chart'
             assert all('entry_id' not in text for kind, text, *_ in parts if kind == 'text')
+            for index, i in enumerate(range(1, len(parts), 3)):
+                kind, text = parts[i]
+                assert kind == 'text' and 'blob:sha256:' not in text
+                assert not {'attachments', 'uri', 'mime_type', 'bytes'}.intersection(json.loads(text))
+                jpeg = ('image', 'image/jpeg', f'jpeg-{index:02}'.encode())
+                assert parts[i + 1:i + 3] == [jpeg, image]
             return json.dumps(dict(title='T', summary_markdown='chart', tags=[]))
         assert parts == [image, ('text','hint')]
         return '{"caption_markdown":"graph","extracted_tags":["tag"]}'
@@ -502,7 +509,12 @@ class Recorder:
                 .unwrap(),
             [0.1, 0.8]
         );
+        let handle = |mime, digest: &str, bytes| {
+            let uri = format!("blob:sha256:{}-{}", "a".repeat(64), digest.repeat(64));
+            Attachment::validated("test", mime, uri, bytes)
+        };
         let entry = Entry {
+            attachments: vec![handle("image/jpeg", "b", 7), handle("image/png", "c", 3)],
             entry_id: "b5b16e5a-b04d-4d37-aab9-fbb73439d077".parse().unwrap(),
             topic: "design".into(),
             key: "color".into(),
@@ -529,15 +541,25 @@ class Recorder:
             models.summarize_blackboard(batch_with(vec![image.clone(), text])).await,
             Err(ModelError::Invalid(message)) if message == "media required"
         ));
+        // Distinguish both the ordering of notes and the media within a note.
+        let resolved = |index| {
+            vec![
+                ModalityPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    bytes: format!("jpeg-{index:02}").into_bytes(),
+                },
+                image.clone(),
+            ]
+        };
         // The 32 UUIDs alone would overflow the largest allowed completion.
         for count in [8, 12, 32] {
-            let mut snapshot = batch_with(vec![image.clone()]);
+            let mut snapshot = batch_with(resolved(0));
             for index in 1..count {
                 let mut note = entry.clone();
                 note.entry_id = format!("b5b16e5a-b04d-4d37-aab9-{index:012x}")
                     .parse()
                     .unwrap();
-                snapshot.entries.push((note, vec![image.clone()]));
+                snapshot.entries.push((note, resolved(index)));
             }
             let expected: Vec<_> = snapshot
                 .entries
@@ -547,7 +569,7 @@ class Recorder:
             let memory = models.summarize_blackboard(snapshot).await.unwrap();
             assert_eq!(memory.source_entry_ids, expected);
         }
-        let batch = batch_with(vec![image]);
+        let batch = batch_with(resolved(0));
         assert!(crate::full::parse_summary(r#"{"title":"t","summary_markdown":"s","tags":[],"source_entry_ids":["00000000-0000-0000-0000-000000000000"]}"#,&batch).is_err());
         assert_eq!(
             models

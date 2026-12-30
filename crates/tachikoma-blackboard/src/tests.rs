@@ -10,6 +10,7 @@ fn put(key: &str) -> Put {
         agent_id: "a".into(),
         content: key.into(),
         tags: vec![],
+        attachments: vec![],
         expected_version: 0,
         ttl_seconds: 60,
     }
@@ -287,17 +288,29 @@ fn exhausted_cursor_history_only_rejects_new_sessions() {
     first.session_id.reserve(4096);
     let cost = first.namespace.len() + first.session_id.len() + size_of::<(Scope, Session)>();
     board.state.lock().unwrap().history_bytes = HISTORY_BYTES - cost;
-    board.put(first).unwrap();
-    assert_eq!(board.state.lock().unwrap().history_bytes, HISTORY_BYTES);
     let other = Put {
         namespace: "x".into(),
         ..put("a")
     };
+    // Either contender fits alone. Preflight cannot reserve the last slot.
+    board.preflight(&other).unwrap();
+    board.preflight(&first).unwrap();
+    assert_eq!(
+        board.state.lock().unwrap().history_bytes,
+        HISTORY_BYTES - cost
+    );
+    assert_eq!(board.put(first).unwrap().session_cursor, 1);
+    assert_eq!(board.state.lock().unwrap().history_bytes, HISTORY_BYTES);
+    assert_eq!(
+        board.preflight(&other),
+        Err(BlackboardError::SessionCapacity)
+    );
     assert_eq!(
         board.put(other).unwrap_err(),
         BlackboardError::SessionCapacity
     );
     assert_eq!(board.sync(sync("x", "s")).next_cursor, 0);
+    board.preflight(&put("b")).unwrap();
     assert_eq!(board.put(put("b")).unwrap().session_cursor, 2);
 }
 
@@ -374,3 +387,51 @@ fn reading_another_session_does_not_sweep_unrelated_notes() {
 }
 
 mod consolidation;
+
+#[test]
+fn media_handles_charge_session_and_global_capacity() {
+    use tachikoma_core::media::Attachment;
+    // A second handle alone tips this otherwise tiny note over either budget.
+    let handle = Attachment::validated("n", "image/png", "blob:example".into(), 1024);
+    let exact = Capacity {
+        entries: 10,
+        bytes: handle.resident_bytes() + 6,
+    };
+    for global in [false, true] {
+        let mut limits = Limits::default();
+        if global {
+            limits.global = exact;
+        } else {
+            limits.per_session = exact;
+        }
+        let board = Blackboard::new(limits);
+        let note = |key: &str| Put {
+            attachments: vec![handle.clone()],
+            ..put(key)
+        };
+        board.put(note("a")).unwrap();
+        let too_big = Put {
+            attachments: vec![handle.clone(); 2],
+            expected_version: 1,
+            ..put("a")
+        };
+        assert!(matches!(
+            board.put(too_big),
+            Err(BlackboardError::EntryTooLarge)
+        ));
+        assert_eq!(keys(&board), ["a"]);
+        let mut second = note("b");
+        if global {
+            second.session_id = "x".into();
+        }
+        board.put(second).unwrap();
+        let page = board.sync(sync("n", "s"));
+        if global {
+            assert!(page.entries.is_empty());
+            assert_eq!(page.next_cursor, 1);
+        } else {
+            assert_eq!(keys(&board), ["b"]);
+            assert_eq!(page.next_cursor, 2);
+        }
+    }
+}

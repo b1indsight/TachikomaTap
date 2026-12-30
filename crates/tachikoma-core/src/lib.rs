@@ -10,11 +10,14 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub mod consolidation;
+pub mod media;
 
 /// Replace a live note at the expected version. Zero creates a new note.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Put {
+#[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
+pub struct Put<A = media::Attachment> {
+    #[serde(default)]
+    pub attachments: Vec<A>,
     pub namespace: String,
     pub session_id: String,
     pub topic: String,
@@ -65,12 +68,15 @@ pub enum BlackboardError {
     Conflict { expected: u64, actual: u64 },
     InvalidTtl { max_seconds: u32 },
     EntryTooLarge,
+    Media(media::MediaError),
     SessionCapacity,
 }
 
 /// The latest live revision of a note in the requested session.
 #[derive(Clone, Debug, Serialize)]
 pub struct Entry {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<media::Attachment>,
     pub entry_id: Uuid,
     pub topic: String,
     pub key: String,

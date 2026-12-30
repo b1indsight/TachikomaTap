@@ -122,3 +122,155 @@ async fn filtered_sync_and_conditional_delete() -> Result<()> {
     daemon.stop().await?;
     cluster.stop()
 }
+
+#[tokio::test]
+async fn media_round_trip_and_restart() -> Result<()> {
+    use std::{io::Cursor, sync::Arc};
+    use tachikoma_mcp::{LocalMedia, StorageLimits};
+    let cluster = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let open = || LocalMedia::open(root.path(), StorageLimits::default()).map(Arc::new);
+    let store = open()?;
+    let daemon = Daemon::with_media(&cluster.database(), store.clone()).await?;
+    let writer = Client::connect(&daemon.url).await?;
+    let reader = Client::connect(&daemon.url).await?;
+    let png = json!({"mime_type":"image/png","base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+    let poll = json!({"namespace":"team","session_id":"s","since_cursor":0});
+    let put = |namespace: &str, version: u64, attachments: serde_json::Value| {
+        json!({
+            "namespace":namespace,"session_id":"s","topic":"db","key":"diagram","agent_id":"a",
+            "content":"Layout","ttl_seconds":60,"expected_version":version,"attachments":attachments
+        })
+    };
+    let mut wrong = png.clone();
+    wrong["mime_type"] = json!("image/jpeg");
+    let error = writer
+        .rejection("blackboard_put", put("team", 0, json!([png, wrong])))
+        .await?;
+    assert_eq!(error["code"], "UNSUPPORTED_MEDIA_FORMAT");
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    let result = writer
+        .call("blackboard_put", put("team", 0, json!([png])))
+        .await?;
+    assert_eq!(result["version"], 1);
+    let first = reader.call("blackboard_sync", poll.clone()).await?;
+    let attachment = &first["entries"][0]["attachments"][0];
+    assert_eq!(attachment["mime_type"], "image/png");
+    assert_eq!(attachment["bytes"], 68);
+    assert!(attachment.get("base64").is_none());
+    let reference = json!({"mime_type":"image/png","uri":attachment["uri"]});
+    assert_eq!(
+        reader
+            .call("blackboard_put", put("team", 1, json!([reference])))
+            .await?["version"],
+        2
+    );
+    let page = writer.call("blackboard_sync", poll.clone()).await?;
+    assert_eq!(page["entries"][0]["attachments"][0], *attachment);
+    assert_eq!(page["next_cursor"], 2);
+    assert_eq!(page["entries"][0]["version"], 2);
+    let original = root.path().read_dir()?.next().unwrap()?.path();
+    let bytes = std::fs::read(&original)?;
+    // A stale write with new bytes must not consume even one blob slot.
+    let mut stale = put("team", 1, json!([tiny_clip()]));
+    stale["content"] = json!("Revised layout");
+    for (request, code) in [
+        (stale, "CONFLICT_VERSION_MISMATCH"),
+        (put("foreign", 0, json!([reference])), "INVALID_INPUT"),
+        (put("team", 2, json!([wrong])), "UNSUPPORTED_MEDIA_FORMAT"),
+        (
+            put(
+                "team",
+                2,
+                json!([{"mime_type":"image/png","uri":attachment["uri"],"base64":"AAAA"}]),
+            ),
+            "INVALID_INPUT",
+        ),
+        (
+            put("team", 2, json!([png, png, png, png, png])),
+            "MEDIA_PAYLOAD_TOO_LARGE",
+        ),
+    ] {
+        let error = reader.rejection("blackboard_put", request).await?;
+        assert_eq!(error["code"], code);
+        if code == "MEDIA_PAYLOAD_TOO_LARGE" {
+            assert_eq!(error, json!({"code":code,"limit":"attachments","max":4}));
+        }
+        assert_eq!(writer.call("blackboard_sync", poll.clone()).await?, page);
+    }
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    assert_eq!(std::fs::read(original)?, bytes);
+    let mut clip = b"YUV4MPEG2 W640 H480 F25:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+    clip.resize(clip.len() + 640 * 480 * 3 / 2, 128);
+    let item = store
+        .import("team", "video/x-yuv4mpeg", Cursor::new(clip))
+        .await
+        .unwrap();
+    writer.close().await?;
+    reader.close().await?;
+    daemon.stop().await?;
+    drop(store);
+
+    let daemon = Daemon::with_media(&cluster.database(), open()?).await?;
+    let reader = Client::connect(&daemon.url).await?;
+    assert_eq!(
+        reader.call("blackboard_sync", poll.clone()).await?["next_cursor"],
+        0
+    );
+    let video = json!({"mime_type":item.mime_type(),"uri":item.uri()});
+    reader
+        .call("blackboard_put", put("team", 0, json!([reference, video])))
+        .await?;
+    let page = reader.call("blackboard_sync", poll).await?;
+    assert_eq!(page["entries"][0]["attachments"][1]["uri"], item.uri());
+    reader.close().await?;
+    daemon.stop().await?;
+    cluster.stop()
+}
+
+// One 2x2 YUV420 frame, also used for the successful update at capacity.
+fn tiny_clip() -> serde_json::Value {
+    json!({"mime_type":"video/x-yuv4mpeg","base64":"WVVWNE1QRUcyIFcyIEgyIEYyNToxIElwIEExOjEgQzQyMGpwZWcKRlJBTUUKYWJjZGVm"})
+}
+
+#[tokio::test]
+async fn exhausted_history_leaves_no_unpublished_originals() -> Result<()> {
+    use tachikoma_mcp::{LocalMedia, StorageLimits};
+    let cluster = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let store = LocalMedia::open(root.path(), StorageLimits::default())?;
+    let daemon = Daemon::with_media(&cluster.database(), std::sync::Arc::new(store)).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let put = |session: &str, version: u64| {
+        json!({
+            "namespace":"team","session_id":session,"topic":"db","key":"k","agent_id":"a",
+            "content":"Layout","ttl_seconds":1800,"expected_version":version
+        })
+    };
+    // Leave less than 1 KiB in the 16 MiB cursor history, without relying on
+    // a specific descriptor size or filling the global live payload budget.
+    let large = "s".repeat((2 << 20) - 128);
+    for i in 0..8 {
+        client
+            .call("blackboard_put", put(&format!("{i}{large}"), 0))
+            .await?;
+    }
+    let mut rejected = put(&"r".repeat(1024), 0);
+    rejected["attachments"] = json!([tiny_clip()]);
+    assert_eq!(
+        client.rejection("blackboard_put", rejected).await?["code"],
+        "BLACKBOARD_SESSION_CAPACITY"
+    );
+    assert_eq!(root.path().read_dir()?.count(), 0);
+
+    let mut update = put(&format!("0{large}"), 1);
+    update["attachments"] = json!([tiny_clip()]);
+    assert_eq!(
+        client.call("blackboard_put", update).await?["session_cursor"],
+        2
+    );
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    client.close().await?;
+    daemon.stop().await?;
+    cluster.stop()
+}

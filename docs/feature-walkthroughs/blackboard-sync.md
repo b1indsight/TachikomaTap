@@ -33,3 +33,59 @@ use the shared in-process board without invoking the database or models.
 The [board tests](../../crates/tachikoma-blackboard/src/tests.rs) exercise
 racing clients, isolation and [resource limits](../architecture/memory-and-rag.md#eviction-and-attachment-bounds)
 without waiting on real TTLs.
+
+## Share original media
+
+Use a dedicated private local directory on macOS or Linux. Keep it under
+one operator's control. All writers must use the same quota and a filesystem
+that supports directory locks and atomic rename. The default constructors
+use a disposable directory. For persistent originals open the directory at
+startup and share the adapter with the daemon and any workers.
+
+```rust
+use std::sync::Arc;
+use tachikoma_mcp::{Daemon, LocalMedia, StorageLimits};
+
+let media = Arc::new(LocalMedia::open(root, StorageLimits::default())?);
+let daemon = Daemon::with_media(database, media.clone()).await?;
+```
+
+1. Run the [PNG put and sync](../feature-record/blackboard-media-and-local-blob-store.md#acceptance-demo)
+   on a fresh session. The reader gets a 68-byte PNG handle. Reuse its
+   `mime_type` and `uri` in another put with version 1. Expect version 2.
+   Retry the old write, change the MIME or use the URI in another namespace.
+   Each fails and the original session stays at cursor 2.
+2. Import a larger original through stdin. Here FFmpeg just generates a
+   sample. The server and importer run without FFmpeg.
+
+   ```sh
+   mkdir -m 700 ./assets
+   ffmpeg -loglevel error -f lavfi -i color=c=blue:s=320x240:r=25 -frames:v 5 \
+     -pix_fmt yuv420p -f yuv4mpegpipe - |
+     cargo run -q -p tachikoma-media --example import -- ./assets team video/x-yuv4mpeg
+   ```
+
+   Use the same directory as the daemon, creating it before startup.
+   Pass the printed URI with `mime_type` set to `video/x-yuv4mpeg`.
+   Restart with that directory. The live cursor returns to zero and both
+   URIs work in a new put. The [two-client test](../../crates/tachikoma-mcp/examples/shakespeare/blackboard_tests.rs)
+   exercises this sequence. See [formats and limits](../architecture/local-models-and-mcp.md#attachment-input-contract).
+3. Use [core media contracts](../../crates/tachikoma-core/src/media.rs)
+   from other Rust callers. Await `MediaStore::validate` with a namespace
+   and inputs. Inspect `batch.originals()` for a transient query, then drop
+   the batch, or await `batch.publish()` before passing handles to a writer.
+   For each snapshot entry, await `media.read(namespace, handle, max_bytes)`
+   with `MediaStore` in scope. The result contains the original bytes.
+   The [storage tests](../../crates/tachikoma-media/tests/media.rs) cover
+   quotas, simultaneous imports, corrupt files and directory identity.
+
+The directory holds up to 8,192 files and 1 GiB of payload by default.
+Identical bytes in one namespace reuse a file even at capacity. Each file
+appears atomically. A storage failure mid-publication, cancellation or a
+concurrent CAS loss after preflight can leave unreferenced originals.
+The board only changes after publication succeeds. Neither note eviction
+nor acknowledgment reclaims files. Stop writers and drain readers before
+maintenance. Back up the directory, remove abandoned `.stage-*` files
+and remove originals only after verifying that no retained URI needs them.
+Keep separate directories for separate trust domains. Namespaces scope
+lookups and do not authenticate clients.

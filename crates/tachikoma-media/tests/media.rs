@@ -1,0 +1,409 @@
+use base64::prelude::*;
+use image::{DynamicImage, ImageFormat};
+use std::{fs, io::Cursor, os::unix::fs::symlink};
+use tachikoma_core::media::{
+    AttachmentInput, MAX_BLOB_BYTES,
+    MediaError::{self, *},
+    MediaStore,
+};
+use tachikoma_media::{INLINE_BYTES, LocalMedia, StorageLimits};
+
+fn inline(mime: &str, data: &[u8]) -> AttachmentInput {
+    AttachmentInput {
+        mime_type: mime.into(),
+        base64: Some(BASE64_STANDARD.encode(data)),
+        uri: None,
+    }
+}
+
+fn reference(mime: &str, uri: &str) -> AttachmentInput {
+    AttachmentInput {
+        mime_type: mime.into(),
+        base64: None,
+        uri: Some(uri.into()),
+    }
+}
+
+fn video(frames: usize) -> Vec<u8> {
+    let mut data = b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+    data.extend(b"FRAME\nabcdef".repeat(frames));
+    data
+}
+
+fn wav(bytes: usize) -> Vec<u8> {
+    let mut data = b"RIFF".to_vec();
+    data.extend((bytes as u32 + 36).to_le_bytes());
+    data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    data.extend(8000u32.to_le_bytes());
+    data.extend(16000u32.to_le_bytes());
+    data.extend(b"\x02\0\x10\0data");
+    data.extend((bytes as u32).to_le_bytes());
+    data.resize(bytes + 44, 0);
+    data
+}
+
+const VIDEO: &str = "video/x-yuv4mpeg";
+
+#[tokio::test]
+async fn original_formats_and_corrupt_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut examples = vec![(VIDEO, video(120)), ("audio/wav", wav(INLINE_BYTES - 44))];
+    for (mime, format) in [
+        ("image/jpeg", ImageFormat::Jpeg),
+        ("image/png", ImageFormat::Png),
+        ("image/webp", ImageFormat::WebP),
+    ] {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut buf, format)
+            .unwrap();
+        examples.push((mime, buf.into_inner()));
+    }
+    for (mime, mut data) in examples {
+        let batch = store
+            .validate("team", vec![inline(mime, &data)])
+            .await
+            .unwrap();
+        assert_eq!(batch.originals()[0].data, data);
+        let published = batch.publish().await.unwrap();
+        let handle = &published[0];
+        assert_eq!(store.read("team", handle, data.len()).await.unwrap(), data);
+        assert!(matches!(
+            store.read("team", handle, data.len() - 1).await,
+            Err(TooLarge {
+                limit: "blob_bytes",
+                ..
+            })
+        ));
+        assert_eq!(
+            store.read("foreign", handle, data.len()).await,
+            Err(InvalidInput)
+        );
+        data.pop();
+        assert!(matches!(
+            store.validate("team", vec![inline(mime, &data)]).await,
+            Err(Unsupported)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn limits_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_luma8(4096, 2049)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    for (mime, data, limit) in [
+        ("image/png", png.into_inner(), "pixels"),
+        (VIDEO, video(121), "video_frames"),
+        ("audio/wav", wav(INLINE_BYTES - 42), "inline_bytes"),
+    ] {
+        assert!(
+            matches!(store.validate("team",vec![inline(VIDEO,&video(1)),inline(mime,&data)]).await,Err(TooLarge{limit:l,..}) if l==limit)
+        );
+    }
+    assert_eq!(
+        store
+            .import("team", "audio/wav", Cursor::new(wav(330 * 16000 + 2)))
+            .await,
+        Err(TooLarge {
+            limit: "audio_seconds",
+            max: 330
+        })
+    );
+    assert!(matches!(
+        store.import("team", "audio/wav", std::io::repeat(0)).await,
+        Err(TooLarge {
+            limit: "blob_bytes",
+            max: MAX_BLOB_BYTES
+        })
+    ));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let data = wav(330 * 16000);
+    let item = store
+        .import("team", "audio/wav", Cursor::new(data.clone()))
+        .await
+        .unwrap();
+    let batch = store
+        .validate("team", vec![reference("audio/wav", item.uri())])
+        .await
+        .unwrap();
+    assert_eq!(batch.originals()[0].data, data);
+}
+
+#[tokio::test]
+async fn quota_and_concurrent_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = video(1);
+    let open = || {
+        LocalMedia::open(
+            dir.path(),
+            StorageLimits {
+                files: 1,
+                bytes: data.len(),
+            },
+        )
+        .unwrap()
+    };
+    let import = |store: LocalMedia| async move {
+        store
+            .import("n", VIDEO, Cursor::new(video(1)))
+            .await
+            .unwrap()
+    };
+    let (a, b) = tokio::join!(import(open()), import(open()));
+    assert_eq!(a, b);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    assert_eq!(open().read("n", &a, data.len()).await.unwrap(), data);
+    assert!(matches!(
+        open().import("other", VIDEO, Cursor::new(data)).await,
+        Err(TooLarge {
+            limit: "store_files",
+            ..
+        })
+    ));
+    let store = LocalMedia::open(
+        dir.path(),
+        StorageLimits {
+            files: 2,
+            bytes: a.bytes(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        store.import("n", VIDEO, Cursor::new(video(2))).await,
+        Err(TooLarge {
+            limit: "store_bytes",
+            ..
+        })
+    ));
+    let first = store
+        .validate("n", vec![reference(VIDEO, a.uri())])
+        .await
+        .unwrap();
+    let second = store
+        .validate("n", vec![reference(VIDEO, a.uri())])
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.validate("n", vec![reference(VIDEO, a.uri())]).await,
+        Err(Busy)
+    ));
+    drop((first, second));
+    assert_eq!(store.read("n", &a, a.bytes()).await.unwrap(), video(1));
+}
+
+#[tokio::test]
+async fn restricted_addresses_and_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let handle = store
+        .import("n", VIDEO, Cursor::new(video(1)))
+        .await
+        .unwrap();
+    for uri in [
+        "file:///etc/hosts",
+        "../../other",
+        "https://example.org",
+        "blob:sha256:..",
+        &format!("{}/../bad", handle.uri()),
+    ] {
+        assert!(matches!(
+            store.validate("n", vec![reference(VIDEO, uri)]).await,
+            Err(InvalidInput)
+        ));
+    }
+    let target = dir
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut changed = video(1);
+    *changed.last_mut().unwrap() = 0;
+    fs::write(&target, changed).unwrap();
+    assert_eq!(store.read("n", &handle, handle.bytes()).await, Err(Storage));
+    assert_eq!(
+        store.import("n", VIDEO, Cursor::new(video(1))).await,
+        Err(Storage)
+    );
+    fs::remove_file(&target).unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), video(1)).unwrap();
+    symlink(outside.path(), target).unwrap();
+    assert_eq!(
+        store.read("n", &handle, handle.bytes()).await,
+        Err(MediaError::Storage)
+    );
+}
+
+#[tokio::test]
+async fn directory_identity_survives_path_replacement() {
+    // A renamed deployment directory cannot redirect an active daemon.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("assets");
+    let moved = dir.path().join("moved");
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(&root).unwrap();
+    let store = LocalMedia::open(&root, StorageLimits::default()).unwrap();
+    fs::rename(&root, &moved).unwrap();
+    symlink(outside.path(), &root).unwrap();
+    assert!(LocalMedia::open(&root, StorageLimits::default()).is_err());
+    let item = store
+        .import("n", VIDEO, Cursor::new(video(1)))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read("n", &item, item.bytes()).await.unwrap(),
+        video(1)
+    );
+    assert_eq!(outside.path().read_dir().unwrap().count(), 0);
+    assert_eq!(moved.read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn repeated_reference_counts_towards_batch_limit() {
+    // Deduplication on disk must not discount work for a repeated input.
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut clip = b"YUV4MPEG2 W640 H480 F30:1 Ip C420jpeg\n".to_vec();
+    for _ in 0..38 {
+        clip.extend(b"FRAME\n");
+        clip.resize(clip.len() + 640 * 480 * 3 / 2, 128);
+    }
+    let item = store.import("n", VIDEO, Cursor::new(clip)).await.unwrap();
+    let input = || reference(VIDEO, item.uri());
+    assert!(matches!(
+        store.validate("n", vec![input(), input()]).await,
+        Err(TooLarge {
+            limit: "batch_bytes",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_distinct_imports_cannot_overbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        LocalMedia::open(
+            dir.path(),
+            StorageLimits {
+                files: 1,
+                bytes: 1024,
+            },
+        )
+        .unwrap()
+    };
+    let (a, b) = (open(), open());
+    let (first, second) = tokio::join!(
+        a.import("team", VIDEO, Cursor::new(video(1))),
+        b.import("team", VIDEO, Cursor::new(video(2)))
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn import_reader_runs_off_reactor() {
+    struct LocalStream(std::thread::ThreadId, Cursor<Vec<u8>>);
+    impl std::io::Read for LocalStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert_ne!(self.0, std::thread::current().id());
+            self.1.read(buf)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let stream = LocalStream(std::thread::current().id(), Cursor::new(video(2)));
+    store.import("team", VIDEO, stream).await.unwrap();
+}
+
+#[tokio::test]
+async fn single_image_boundaries_ignore_marker_bytes_in_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut failures = Vec::new();
+    for (mime, format) in [
+        ("image/jpeg", ImageFormat::Jpeg),
+        ("image/png", ImageFormat::Png),
+    ] {
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut buf, format)
+            .unwrap();
+        let mut data = buf.into_inner();
+        // JPEG comments and private ancillary PNG chunks may contain arbitrary
+        // binary metadata, including bytes identical to an end marker.
+        if format == ImageFormat::Jpeg {
+            data.splice(2..2, b"\xff\xfe\0\x06\xff\xd9\xff\xd8".iter().copied());
+        } else {
+            let end = data.len() - 12;
+            data.splice(
+                end..end,
+                b"\0\0\0\x0cteSt\0\0\0\0IEND\xaeB\x60\x82\xb7\x53\x1f\x49"
+                    .iter()
+                    .copied(),
+            );
+        }
+        store
+            .validate("n", vec![inline(mime, &data)])
+            .await
+            .unwrap();
+        if !matches!(
+            store
+                .validate("n", vec![inline(mime, &data.repeat(2))])
+                .await,
+            Err(Unsupported)
+        ) {
+            failures.push(mime);
+        }
+        if format == ImageFormat::Png {
+            // Corrupt the ancillary CRC just before IEND, beyond the frame.
+            let last_crc_byte = data.len() - 13;
+            data[last_crc_byte] ^= 1;
+            assert!(matches!(
+                store.validate("n", vec![inline(mime, &data)]).await,
+                Err(Unsupported)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "accepted concatenated {failures:?}");
+}
+
+#[tokio::test]
+async fn video_aspect_ratio_is_optional_and_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let clip = |aspect: &str| {
+        inline(
+            VIDEO,
+            format!("YUV4MPEG2 W2 H2 F25:1 Ip {aspect} C420jpeg\nFRAME\nabcdef").as_bytes(),
+        )
+    };
+    for valid in ["", "A0:0", "A16:9"] {
+        store.validate("n", vec![clip(valid)]).await.unwrap();
+    }
+    for invalid in [
+        "Awrong",
+        "A1:1 A2:1",
+        "A0:1",
+        "A1:0",
+        "A1:1:1",
+        "A+1:2",
+        "A4294967296:1",
+    ] {
+        assert!(
+            matches!(
+                store.validate("n", vec![clip(invalid)]).await,
+                Err(Unsupported)
+            ),
+            "{invalid}"
+        );
+    }
+}

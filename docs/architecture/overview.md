@@ -12,7 +12,7 @@ blackboard and reconnects to the same temporary PostgreSQL cluster.
 Each demo run starts with a new schema. The example has no upgrade path
 for databases created by earlier versions.
 
-The six crates share contracts in `tachikoma-core`. The example owns the
+The workspace crates share contracts in `tachikoma-core`. The example owns the
 corpus, annotations and disposable cluster. `tachikoma-mcp` wires the
 blackboard, store and optional text models into `tachikoma-rag`. Clients
 can pass ordered `spans` to `memory_save`, each with an exclusive UTF-8 byte
@@ -70,8 +70,9 @@ the ranked lists by passage ID. The server receives ordinary requests and
 has no access to the question types or reference answers.
 
 The remaining sections describe the target architecture. The demo omits
-native vector and BM25 indexes, automatic summaries, media handling and
-capacity eviction. It expires notes on access.
+native vector and BM25 indexes and automatic summaries. The daemon supports
+[media on live notes](../feature-walkthroughs/blackboard-sync.md#share-original-media).
+Durable document ingestion and retrieval still use text.
 
 ## System Topology
 
@@ -81,6 +82,8 @@ flowchart LR
     A2["Agent B (MCP Client)"] -->|Streamable HTTP| MCP
     A3["Agent C (MCP Client)"] -->|Streamable HTTP| MCP
 
+    MCP --> MEDIA["tachikoma-media (local originals)"]
+    MEDIA -.-> CORE
     MCP --> BB["tachikoma-blackboard (In-Process RAM)"]
     MCP --> RAG["tachikoma-rag (Ingestion & Retrieval)"]
 
@@ -106,16 +109,17 @@ TachikomaTap runs as **one long-lived Rust server process** (`tachikoma-tap`) ex
 
 ## Module Map
 
-The Rust workspace is partitioned into six crates. Dependencies flow strictly downward toward `tachikoma-core`; lower crates never depend on higher orchestration or transport layers.
+The seven workspace crates share contracts in `tachikoma-core`. Lower layers have no dependency on orchestration or transport.
 
 | Module (crate) | Responsibility | Direct dependencies | Boundary inputs / outputs |
 | --- | --- | --- | --- |
 | `tachikoma-core` | Shared domain models, IDs, structured error codes, configuration types, and cross-module traits (`BlackboardStore`, `LongTermStore`, `Embedder`, `Reranker`, `Summarizer`, `Chunker`, `ContextFormatter`). | None | Typed domain structs, modality enums, trait interfaces, error taxonomy. |
+| `tachikoma-media` | Validate original bytes and publish immutable, namespace-scoped local blobs on bounded blocking workers. | `tachikoma-core` | `LocalMedia` implements `MediaStore`, including read-only validation and explicit batch publication. |
 | `tachikoma-blackboard` | Pure in-process concurrent short-term memory partitioned by `(namespace, session_id, topic, key)` with CAS versioning, monotonic `session_cursor`, TTL/capacity eviction, byte-capped media attachment handles, lightweight lexical matching, and [bounded consolidation claims](memory-and-rag.md#consolidation-triggers). | `tachikoma-core` | `BlackboardEntry`, `SyncPage`, `BlackboardQuery`, `ConsolidationSource`, `SummaryBatch`. |
 | `tachikoma-models` | In-process loading, input normalization, and priority-governed execution of full-modality `EmbeddingGemma 2` (740M), text-only `jina-reranker-v3.5` (Qwen3-0.6B + `projector.safetensors`), and a local multimodal summarization/captioning LLM. | `tachikoma-core` | `ModalityInput` -> normalized 768-dim vectors; `(query, candidates)` -> listwise scores; `SummarizationBatch` / `ModalityPart` -> `DistilledMemory` / `MediaDescription`. |
 | `tachikoma-rag` | End-to-end orchestration of direct ingestion, asynchronous blackboard auto-summarization (`ConsolidationWorker`), recursive Parent-Child chunking, agent-routed retrieval, RRF (`k=60`), listwise reranking, Parent-Child aggregation, overlap stitching, and tail-weighted `<memory_block>` formatting. | `tachikoma-core` (depends on stores and models via traits) | `MemorySaveRequest`, `SummaryBatch`, `MemoryQuery` -> `MemoryJobReceipt`, `QueryResponse`. |
 | `tachikoma-store-pg` | Transactional PostgreSQL persistence for documents, Parent-Child chunks, `media_assets` metadata, `memory_jobs`, `pgvector` HNSW inner-product search, CJK-aware BM25 lexical search, and metadata filtering. | `tachikoma-core` | SQL migrations, atomic document upsert/delete, ranked candidate lists, parent/neighbor chunk fetches, job state transitions. |
-| `tachikoma-mcp` | Daemon lifecycle, Streamable HTTP MCP transport (`rmcp` + `axum`), schema validation, attachment size gating, request routing, and graceful shutdown (bounded draining of in-flight consolidation jobs). | `tachikoma-core`, `tachikoma-blackboard`, `tachikoma-models`, `tachikoma-rag`, `tachikoma-store-pg` | MCP JSON-RPC tool requests/responses and structured error envelopes. |
+| `tachikoma-mcp` | Daemon lifecycle, Streamable HTTP MCP transport (`rmcp` + `axum`), schema validation, attachment size gating, request routing, and graceful shutdown (bounded draining of in-flight consolidation jobs). | `tachikoma-core`, `tachikoma-blackboard`, `tachikoma-media`, `tachikoma-models`, `tachikoma-rag`, `tachikoma-store-pg` | MCP JSON-RPC tool requests/responses and structured error envelopes. |
 
 ## Cross-Cutting Invariants
 

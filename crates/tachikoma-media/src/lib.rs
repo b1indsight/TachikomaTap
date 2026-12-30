@@ -1,0 +1,210 @@
+//! Local validation and content-addressed storage for original media.
+
+mod formats;
+mod storage;
+
+use async_trait::async_trait;
+use base64::prelude::*;
+use std::{fs::File, io::Read, path::Path, sync::Arc};
+use tachikoma_core::media::{
+    Attachment, AttachmentInput, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES,
+    MediaError::{self, Busy, InvalidInput, Storage, Unsupported},
+    MediaStore, ValidatedBatch, ValidatedMedia,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+type Result<T> = std::result::Result<T, MediaError>;
+pub const INLINE_BYTES: usize = 128 << 10;
+
+/// Directory-wide ceilings shared by all namespaces.
+#[derive(Clone, Copy)]
+pub struct StorageLimits {
+    pub files: usize,
+    pub bytes: usize,
+}
+
+impl Default for StorageLimits {
+    fn default() -> Self {
+        Self {
+            files: 8192,
+            bytes: 1 << 30,
+        }
+    }
+}
+
+/// Share one adapter across daemon callers. Each accepted batch holds a
+/// worker permit through publication, including after async cancellation.
+#[derive(Clone)]
+pub struct LocalMedia {
+    root: Arc<File>,
+    limits: StorageLimits,
+    workers: Arc<Semaphore>,
+}
+
+struct Batch {
+    store: LocalMedia,
+    namespace: String,
+    originals: Vec<ValidatedMedia>,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[async_trait]
+impl ValidatedBatch for Batch {
+    fn originals(&self) -> &[ValidatedMedia] {
+        &self.originals
+    }
+
+    async fn publish(self: Box<Self>) -> Result<Vec<Attachment>> {
+        blocking(move || {
+            storage::publish(
+                &self.store.root,
+                &self.namespace,
+                self.store.limits,
+                &self.originals,
+            )?;
+            Ok(self.originals.into_iter().map(|m| m.attachment).collect())
+        })
+        .await
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| Storage)?
+}
+
+fn checked(namespace: &str, mime: &'static str, data: Vec<u8>) -> Result<ValidatedMedia> {
+    formats::validate(mime, &data)?;
+    let attachment =
+        Attachment::validated(namespace, mime, storage::uri(namespace, &data), data.len());
+    Ok(ValidatedMedia { attachment, data })
+}
+
+impl LocalMedia {
+    /// Open an existing private, operator-owned directory at startup.
+    pub fn open(root: impl AsRef<Path>, limits: StorageLimits) -> std::io::Result<Self> {
+        let directory = storage::open(root.as_ref())?;
+        Ok(Self {
+            root: Arc::new(directory),
+            limits,
+            workers: Arc::new(Semaphore::new(2)),
+        })
+    }
+
+    fn permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.workers.clone().try_acquire_owned().map_err(|_| Busy)
+    }
+
+    fn batch(&self, namespace: &str) -> Result<Batch> {
+        if namespace.trim().is_empty() {
+            return Err(InvalidInput);
+        }
+        Ok(Batch {
+            store: self.clone(),
+            namespace: namespace.into(),
+            originals: Vec::new(),
+            _permit: self.permit()?,
+        })
+    }
+
+    /// Import a trusted local stream (for example stdin) above the inline cap.
+    /// The caller supplies bytes, never a path received over MCP.
+    pub async fn import(
+        &self,
+        namespace: &str,
+        mime: &str,
+        reader: impl Read + Send + 'static,
+    ) -> Result<Attachment> {
+        let mut batch = self.batch(namespace)?;
+        let mime = formats::mime(mime)?;
+        let batch = blocking(move || {
+            let data = storage::bounded(reader, MAX_BLOB_BYTES)?;
+            batch.originals.push(checked(&batch.namespace, mime, data)?);
+            Ok(batch)
+        })
+        .await?;
+        Ok(Box::new(batch).publish().await?.remove(0))
+    }
+}
+
+#[async_trait]
+impl MediaStore for LocalMedia {
+    async fn validate(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ValidatedBatch>> {
+        MediaError::check("attachments", inputs.len(), MAX_ATTACHMENTS)?;
+        let mut batch = self.batch(namespace)?;
+        blocking(move || {
+            let mut total = 0;
+            for input in inputs {
+                let mime = formats::mime(&input.mime_type)?;
+                let data = match (input.base64, input.uri) {
+                    (Some(encoded), None) => {
+                        if encoded.len() > INLINE_BYTES.div_ceil(3) * 4 {
+                            return Err(MediaError::TooLarge {
+                                limit: "inline_bytes",
+                                max: INLINE_BYTES,
+                            });
+                        }
+                        let data = BASE64_STANDARD.decode(encoded).map_err(|_| Unsupported)?;
+                        MediaError::check("inline_bytes", data.len(), INLINE_BYTES)?;
+                        data
+                    }
+                    (None, Some(uri)) => storage::read(
+                        &batch.store.root,
+                        &batch.namespace,
+                        &uri,
+                        MAX_BATCH_BYTES - total,
+                    )
+                    .map_err(|error| match error {
+                        MediaError::TooLarge { .. } if total > 0 => MediaError::TooLarge {
+                            limit: "batch_bytes",
+                            max: MAX_BATCH_BYTES,
+                        },
+                        other => other,
+                    })?,
+                    _ => return Err(InvalidInput),
+                };
+                total += data.len();
+                MediaError::check("batch_bytes", total, MAX_BATCH_BYTES)?;
+                batch.originals.push(checked(&batch.namespace, mime, data)?);
+            }
+            Ok(Box::new(batch) as Box<dyn ValidatedBatch>)
+        })
+        .await
+    }
+
+    async fn read(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        if !attachment.belongs_to(namespace) {
+            return Err(InvalidInput);
+        }
+        MediaError::check(
+            "blob_bytes",
+            attachment.bytes(),
+            max_bytes.min(MAX_BLOB_BYTES),
+        )?;
+        let permit = self.permit()?;
+        let root = self.root.clone();
+        let namespace = namespace.to_owned();
+        let attachment = attachment.clone();
+        blocking(move || {
+            let _permit = permit;
+            let data = storage::read(&root, &namespace, attachment.uri(), max_bytes)?;
+            if data.len() != attachment.bytes() {
+                return Err(Storage);
+            }
+            Ok(data)
+        })
+        .await
+    }
+}

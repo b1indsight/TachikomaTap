@@ -7,6 +7,7 @@ use std::{
     ops::{RangeBounds, RangeInclusive},
     sync::{Arc, Mutex},
 };
+use tachikoma_core::media::{MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES, MediaError};
 use tachikoma_core::{
     BlackboardError, BlackboardStore, Block, Delete, DeleteResult, Entry, Put, SyncPage,
     SyncRequest, Tier, words,
@@ -163,17 +164,22 @@ impl State {
         Ok(current.map(|(&position, _)| position))
     }
 
+    /// Check admission without reserving history while media is published.
+    fn new_session_cost(&self, scope: &Scope) -> Result<usize, BlackboardError> {
+        let cost = scope.0.len() + scope.1.len() + size_of::<(Scope, Session)>();
+        if self.history_bytes + cost > HISTORY_BYTES {
+            return Err(BlackboardError::SessionCapacity);
+        }
+        Ok(cost)
+    }
+
     /// Allocate a session only for a successful first put, then advance its cursor.
     fn advance(&mut self, scope: &Scope) -> Result<Session, BlackboardError> {
         if let Some(session) = self.sessions.get_mut(scope) {
             session.cursor += 1;
             return Ok(*session);
         }
-        let cost = scope.0.len() + scope.1.len() + size_of::<(Scope, Session)>();
-        if self.history_bytes + cost > HISTORY_BYTES {
-            return Err(BlackboardError::SessionCapacity);
-        }
-        self.history_bytes += cost;
+        self.history_bytes += self.new_session_cost(scope)?;
         let session = Session {
             id: self.sessions.len(),
             cursor: 1,
@@ -236,10 +242,30 @@ impl Blackboard {
     pub fn sweep_expired(&self) {
         self.state.lock().unwrap().expire(..);
     }
-}
 
-impl BlackboardStore for Blackboard {
-    fn put(&self, request: Put) -> Result<Entry, BlackboardError> {
+    /// Check a prospective write before publishing media. This reserves
+    /// nothing. The final put repeats CAS under the board lock.
+    pub fn preflight(&self, request: &Put) -> Result<(), BlackboardError> {
+        self.payload_bytes(request)?;
+        let scope = (
+            request.namespace.as_str().into(),
+            request.session_id.as_str().into(),
+        );
+        let mut state = self.state.lock().unwrap();
+        let session = state.live_session(&scope);
+        state.check_version(
+            &scope,
+            &request.topic,
+            &request.key,
+            Some(request.expected_version),
+        )?;
+        if session.is_none() {
+            state.new_session_cost(&scope)?;
+        }
+        Ok(())
+    }
+
+    fn payload_bytes(&self, request: &Put) -> Result<usize, BlackboardError> {
         let Limits {
             max_ttl_seconds,
             per_session,
@@ -251,7 +277,24 @@ impl BlackboardStore for Blackboard {
             });
         }
         let scope_bytes = request.namespace.len() + request.session_id.len();
+        MediaError::check("attachments", request.attachments.len(), MAX_ATTACHMENTS)
+            .map_err(BlackboardError::Media)?;
+        let mut handles = 0;
+        let mut originals = 0;
+        for attachment in &request.attachments {
+            if !attachment.belongs_to(&request.namespace) {
+                return Err(BlackboardError::Media(MediaError::InvalidInput));
+            }
+            MediaError::check("blob_bytes", attachment.bytes(), MAX_BLOB_BYTES)
+                .map_err(BlackboardError::Media)?;
+            originals += attachment.bytes();
+            handles += attachment.resident_bytes();
+        }
+        MediaError::check("batch_bytes", originals, MAX_BATCH_BYTES)
+            .map_err(BlackboardError::Media)?;
+        MediaError::check("attachment_memory", handles, 4096).map_err(BlackboardError::Media)?;
         let bytes = scope_bytes
+            + handles
             + request.topic.len()
             + request.key.len()
             + request.agent_id.len()
@@ -268,6 +311,18 @@ impl BlackboardStore for Blackboard {
             return Err(BlackboardError::EntryTooLarge);
         }
 
+        Ok(bytes)
+    }
+}
+
+impl BlackboardStore for Blackboard {
+    fn put(&self, request: Put) -> Result<Entry, BlackboardError> {
+        let bytes = self.payload_bytes(&request)?;
+        let Limits {
+            per_session,
+            global,
+            ..
+        } = self.limits;
         let scope = (request.namespace.into(), request.session_id.into());
         let mut state = self.state.lock().unwrap();
         // Global eviction must reclaim expired notes before considering live victims.
@@ -290,6 +345,7 @@ impl BlackboardStore for Blackboard {
             agent_id: request.agent_id,
             content: request.content,
             tags: request.tags,
+            attachments: request.attachments,
             // A delayed CAS must never match a replacement after delete, TTL or LRU.
             version: session.cursor,
             session_cursor: session.cursor,
