@@ -7,7 +7,7 @@ This walkthrough guides reviewers through TachikomaTap's five core user-facing f
 Follow the [setup instructions](../../README.md#run-the-shakespeare-demo)
 and run `cargo run --example shakespeare`. This executable subset of flows
 1, 2 and 4 starts its own PostgreSQL cluster and chooses a free loopback
-port. The full-system prerequisites below apply only to the planned flows.
+port. For all five flows use the [resident service](resident-mcp.md).
 
 1. The reader publishes a note. The editor sees it once via incremental
    sync. A stale write fails with `CONFLICT_VERSION_MISMATCH`, leaving the
@@ -143,10 +143,10 @@ without downloading models.
 
 ## Shared Starting Conditions
 
-- Start the runtime daemon in process and connect to the Streamable HTTP endpoint at `daemon.url`.
+- Start [tachikoma-tap](resident-mcp.md#start-and-connect) and connect to the printed Streamable HTTP endpoint. Embedded callers can use `daemon.url`.
 - All three local models are preloaded in server process memory:
   - Full-modality `EmbeddingGemma 2` (740M: text + vision + audio, BF16/FP32, L2-normalized 768-dim).
-  - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone + `projector.safetensors`).
+  - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone and projector in `model.safetensors`).
   - Local multimodal summarization and media-description LLM.
 - PostgreSQL is reachable with `pgvector` and a native BM25 index enabled; the local content-addressed blob directory is writable.
 - The pure in-process blackboard starts empty.
@@ -206,8 +206,8 @@ cargo test --locked --example shakespeare consolidation_tests -- --ignored
 
 The default demo keeps automatic work disabled. For a persistent service,
 prepare a dedicated indexed database, a persistent asset directory and the
-[offline runtime](local-omni-inference.md). The operator entry point can pass
-the same runtime used by text retrieval into the daemon.
+[offline runtime](local-omni-inference.md). For a stable address use the [binary](resident-mcp.md).
+The following embedded example uses a free port and shorter trigger windows.
 
 ```rust
 use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
@@ -375,6 +375,10 @@ cargo test --locked -p tachikoma-core --test summary_source
 ---
 
 ## Behavior Test Traceability
+
+The [process test](../../crates/tachikoma-mcp/tests/resident.rs) connects
+three clients to the same endpoint and exercises all five flows with
+the installed packages. The fixtures below cover controlled failures.
 
 | Walkthrough Flow | Implementation branch | Behavior tests |
 | --- | --- | --- |

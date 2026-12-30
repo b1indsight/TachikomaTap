@@ -64,8 +64,9 @@ the integrating caller.
 
 Enable `pyo3` and call [`FullModels::load`](../../crates/tachikoma-models/src/full.rs)
 once with trusted local Transformers directories. The [offline walkthrough](../feature-walkthroughs/local-omni-inference.md)
-covers dependencies, configuration and the runnable smoke test. The daemon
-and Shakespeare evaluation still use their existing paths. `LocalModels::load`
+covers dependencies, configuration and the runnable smoke test. The [resident process](../feature-walkthroughs/resident-mcp.md) uses this
+runtime for both writers and all clients. For Shakespeare evaluation,
+`LocalModels::load`
 keeps its synchronous `TextModels` interface and text cache identity. Both
 loaders share one process-wide reservation. A concurrent load returns `Busy`
 until initialization fails or the previous worker finishes releasing its
@@ -296,7 +297,7 @@ or cancelled first save returns two zeroes. Live notes are unaffected.
 
 Use `attachments` on `blackboard_put` and `memory_save`, or
 `query_attachments` on `memory_query`. Durable media operations require
-`Daemon::with_runtime` or `Daemon::production_with_runtime`.
+`Daemon::with_runtime`, `Daemon::production_with_runtime` or `Daemon::production_at`.
 Each object requires `mime_type` and exactly one string field, `base64`
 (standard padded alphabet) or `uri` (a store-issued
 `blob:sha256:<namespace-sha256>-<original-sha256>` in lowercase hex).

@@ -1,0 +1,184 @@
+# Run the resident MCP service
+
+Use one `tachikoma-tap` per shared blackboard. All local agents connect to
+the same Streamable HTTP URL. The server has no authentication or TLS.
+Any process that can reach the listener can select any namespace. Namespace
+filters isolate data by request, and job status uses only a job UUID.
+Use a trusted single-user host. Do not publish the port through a LAN
+proxy, tunnel or container port mapping.
+
+## Prepare the host
+
+Use a 64-bit macOS or Linux host, stable Rust, Python 3.12 and sufficient
+CPU memory for all three models plus PostgreSQL. Follow
+[offline model preparation](local-omni-inference.md#prepare-the-host) to
+install the pinned packages, configure the shared Python library and
+export `PYO3_PYTHON`, `PYTHONPATH`, `HF_HUB_OFFLINE=1` and these absolute
+paths in the build and service environment.
+
+| Required variable | Local package |
+| --- | --- |
+| `TACHIKOMA_EMBED` | EmbeddingGemma 2 with text, vision and audio weights |
+| `TACHIKOMA_RERANK` | Jina reranker v3.5 with projector and reviewed local model code |
+| `TACHIKOMA_INSTRUCT` | Audio-capable Gemma 4 instruct with processor, chat template and unquantized safetensors |
+
+Use trusted packages and check their licenses. For the pinned embedding
+and Jina directories under `models/`, run the following from the workspace
+root with the parent of `models/` in `MODEL_ROOT`. Verify the separate
+instruct package against its own trusted manifest.
+
+```sh
+manifest="$PWD/crates/tachikoma-mcp/examples/shakespeare/evaluation/models.sha256"
+(cd "$MODEL_ROOT" && shasum -a 256 -c "$manifest")
+export TACHIKOMA_MODEL_ID=embeddinggemma2-f9972ac2-omni-768
+export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+cargo build --locked -p tachikoma-mcp --features models --bin tachikoma-tap
+```
+
+`TACHIKOMA_MODEL_ID` is required. It names the embedding revision, framing
+and dimensionality recorded by PostgreSQL. The operator supplies the ID.
+Use a fresh database and re-index when the embedding identity changes.
+Do not reuse an ID to bypass the checkpoint check.
+
+## Initialize storage
+
+Use a dedicated database with schema creation rights, private Unix socket
+and the [native extensions](postgres-memory.md#connect-an-embedding-runtime)
+installed in the matching PostgreSQL distribution. The connector uses
+NoTls. Run as a regular OS user. This single-user example uses a new,
+private PostgreSQL 17 data directory and disables TCP. Keep the absolute
+socket path short enough for the OS. Reserve the directory for this
+service. Only its owner should have access.
+
+```sh
+umask 077
+state="$HOME/.local/share/tap"
+mkdir -p "$state"
+export TACHIKOMA_ASSETS="$state/assets"
+mkdir -m 700 "$TACHIKOMA_ASSETS"
+initdb -D "$state/pg" -U postgres -E UTF8 --no-locale --auth-local=trust --auth-host=reject
+pg_ctl -D "$state/pg" -w -l "$state/postgres.log" \
+  -o "-c listen_addresses='' -k . -p 5432 -c shared_preload_libraries=pg_textsearch" start
+export TACHIKOMA_DATABASE="host='$state/pg' port=5432 user=postgres dbname=postgres"
+psql -X -v ON_ERROR_STOP=1 -h "$state/pg" -U postgres -d postgres \
+  -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch'
+```
+
+For subsequent starts reuse the directory, start PostgreSQL if necessary
+and restore both required variables. Skip initialization and extension
+creation. Keep a credential-bearing connection string in a protected service
+environment. Avoid command arguments, shell tracing and environment dumps.
+
+For an existing deployment stop old writers, back up the database and
+asset tree together, then start against the same paths. The store checks
+extensions, index definitions and checkpoint identity and applies its
+[transactional migrations](../architecture/memory-and-rag.md#implemented-text-storage)
+through schema version 6 in `shakespeare_demo`. Follow the
+[upgrade procedure](postgres-memory.md#upgrade-and-verify) for older demo
+data. Failed migrations roll back. A later port conflict can occur after
+a successful upgrade. Restore the coordinated backup for a downgrade.
+
+## Start and connect
+
+From the workspace root, with the six required variables and Python
+environment above, run the built binary in the foreground.
+
+```sh
+"${CARGO_TARGET_DIR:-target}/debug/tachikoma-tap"
+```
+
+Expect `Listening on http://127.0.0.1:8787/mcp` after the asset directory
+opens for read and write, the shared model runtime loads and the indexed
+store opens. Configure every MCP client for Streamable HTTP at this URL.
+The binary uses the environment only. Missing optional settings use these
+defaults. Empty or malformed values fail startup.
+
+| Variable with `TACHIKOMA_` prefix omitted | Default | Meaning |
+| --- | --- | --- |
+| `LISTEN` | `127.0.0.1:8787` | Literal 127.0.0.1 or [::1] with a nonzero port |
+| `PATH` | `/mcp` | Absolute route with nonempty ASCII letters, digits, hyphen or underscore in each segment |
+| `PRECISION` | `bf16` | CPU BF16 or `fp32` with a larger budget |
+| `MEMORY_BYTES`, `WORKSPACE_BYTES` | 23622320128, 4294967296 | 22 GiB model budget including queue payloads and 4 GiB workspace reservation, at least 1 GiB workspace |
+| `QUEUE_CAPACITY` | 4 | 1–128 queued inference requests |
+| `IMAGE_TOKENS` | 280 | 70, 140, 280, 560 or 1120 |
+| `MAX_NEW_TOKENS`, `RERANK_TOKENS` | 256, 8192 | Generation 1–1024 and ranking 1–8192 |
+| `SUMMARY_COUNT`, `SUMMARY_TOKENS` | 32, 4096 | Session thresholds in notes and estimated tokens |
+| `IDLE_SECONDS`, `PRE_EXPIRY_SECONDS` | 300, 60 | Idle session or a tagged note nearing expiry |
+| `MAX_BATCHES` | 2 | Positive outstanding consolidation batch limit |
+| `PARENT`, `CHILD`, `OVERLAP` | 4096, 768, 64 | Unicode character budgets, strictly decreasing. Overlap can be zero |
+
+Zero disables each of the four automatic triggers independently. Manual
+flush remains available. The inference budget controls admission. Allow
+extra memory for PostgreSQL, live notes, media and process overhead.
+The [blackboard and storage limits](../architecture/memory-and-rag.md)
+are separate. LocalMedia defaults to 8192 files and 1 GiB.
+
+## Verify the endpoint
+
+Use the [three tool calls](../feature-record/resident-mcp-daemon-and-acceptance.md#acceptance-demo)
+from separate clients. Replay the first put with version zero and check for
+`CONFLICT_VERSION_MISMATCH`. Sync from cursor 1 and expect no new entries.
+Poll `memory_job_status` with the flush job ID until `succeeded`. Then run
+the [dual-tier query](../feature-record/dual-tier-integration.md#acceptance-demo).
+Look for a live note and a long-term summary with the original entry ID.
+Use another namespace and expect no matches.
+
+For reproducible acceptance, run these commands from the workspace root.
+Each test starts its own disposable cluster. Stop any resident service first
+to free model memory. The first command uses deterministic model doubles,
+including [retry and shutdown cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs).
+The second also needs native indexes and auto_explain. The last launches the
+[actual executable](../../crates/tachikoma-mcp/tests/resident.rs) twice with
+the local packages and a fresh private asset directory. Allow several minutes.
+
+```sh
+cargo test --locked --example shakespeare
+cargo test --locked --example shakespeare -- --ignored --test-threads=2
+cargo test --locked -p tachikoma-mcp --features models --test resident -- --include-ignored --nocapture
+```
+
+The process test lowers the automatic threshold to two, checks the captured
+sources, saves a PNG with metadata and retrieves the original by URI after
+restart. A pure image query skips text reranking. Replacing the document
+removes its media hits and deleting it empties the filtered result.
+For audio and video see the separate [multimodal exercise](postgres-memory.md#save-and-query-original-media).
+
+### Local validation scope
+
+The macOS CPU run used PostgreSQL 17.7 with both extensions, Python 3.12,
+the manifest-checked embedding and Jina packages and an installed BF16
+Gemma 4 instruct package. The process test passed with manual and automatic
+summaries, hybrid text search, PNG upload and URI reuse. It held an
+unfinished HTTP body across SIGTERM, checked an empty board and the
+completed flush receipt on restart, then stopped the second process with
+SIGINT. A separate launch used the default URL. Invalid queue capacity,
+invalid database settings and an occupied port each failed before readiness.
+
+The [lifecycle fixture](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
+used controlled inference to hold a running job during PostgreSQL session
+loss and verified failure on reopen. Retry exhaustion also used a model
+double. The real process run did not measure latency or exercise audio,
+video, FP32 or multiple hosts. The [historical rankings](shakespeare/evidence.md)
+were replayed without new inference or timing measurements.
+
+## Stop and recover
+
+Send SIGINT or SIGTERM directly to the binary. The listener closes and
+[shutdown](../architecture/local-models-and-mcp.md) allows five seconds to
+drain and two more to cancel, settle receipts and release the database.
+Tokio shutdown waits up to one additional second for blocking tasks.
+An unconfirmed drain or lost PostgreSQL session exits nonzero. Restart
+after restoring database access. The next open fails unfinished jobs
+whose owning backend has disappeared. Live notes and cursors reset.
+Committed documents and originals survive. Poll old receipts before
+resubmitting. To keep live decisions, flush and wait for success before
+signalling. To stop the private cluster afterwards, run
+`pg_ctl -D "$state/pg" -m fast -w stop`.
+
+| Symptom | Action |
+| --- | --- |
+| No readiness line | Check the named variable, the writable asset root and port usage. The final directory must not be a symlink. |
+| Local model startup failed | Check Python linkage, trusted package layout and budget. Run the [model-only test](local-omni-inference.md#prepare-the-host) for diagnostics. |
+| PostgreSQL startup failed | Check the socket, role, preloaded pg_textsearch, both extensions, schema rights, checkpoint ID and old sessions. |
+| `retry_pending` | Poll the same receipt through bounded backoff. On terminal failure fix inference or capacity and flush surviving notes again. |
+| Missing media | Restore the matching asset tree. A database backup alone cannot restore original bytes. |

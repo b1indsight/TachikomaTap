@@ -1,5 +1,6 @@
 //! Loopback Streamable HTTP MCP server for dual-tier memory and the text demo.
 
+use anyhow::Context;
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -10,13 +11,13 @@ use rmcp::{
     },
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tachikoma_blackboard::Blackboard;
 pub use tachikoma_blackboard::Policy;
 use tachikoma_core::media::{AttachmentInput, MediaError, MediaStore};
 use tachikoma_core::{
-    BlackboardError, BlackboardStore, Delete, JobRequest, MemoryDelete, Put, Query, Save,
-    SyncRequest, TextModels,
+    BlackboardError, BlackboardStore, Delete, JobRequest, LongTermStore, MemoryDelete, Put, Query,
+    Save, SyncRequest, TextModels,
 };
 use tachikoma_core::{consolidation::Flush, media::ModelMedia, models::ModelRuntime};
 pub use tachikoma_media::{LocalMedia, StorageLimits};
@@ -345,6 +346,40 @@ enum Mode {
     Runtime(Arc<dyn ModelRuntime>, Arc<dyn ModelMedia>, Policy),
 }
 
+/// A literal route on a local MCP listener. Embedded demos use an ephemeral port.
+pub struct Endpoint {
+    listen: SocketAddr,
+    path: String,
+}
+
+impl Endpoint {
+    /// Require a stable port and a static path without Axum route parameters.
+    pub fn new(listen: SocketAddr, path: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            listen.port() != 0
+                && (listen.ip() == std::net::Ipv4Addr::LOCALHOST
+                    || listen.ip() == std::net::Ipv6Addr::LOCALHOST),
+            "TACHIKOMA_LISTEN requires 127.0.0.1 or [::1] with a nonzero port"
+        );
+        anyhow::ensure!(
+            path.strip_prefix('/')
+                .is_some_and(|route| route.split('/').all(|part| !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))),
+            "TACHIKOMA_PATH requires a literal absolute path such as /mcp"
+        );
+        Ok(Self { listen, path })
+    }
+
+    fn ephemeral() -> Self {
+        Self {
+            listen: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            path: "/mcp".into(),
+        }
+    }
+}
+
 impl Daemon {
     /// Start the full service with native indexes and persistent originals.
     pub async fn production_with_runtime(
@@ -354,8 +389,36 @@ impl Daemon {
         chunks: Chunking,
         policy: Policy,
     ) -> anyhow::Result<Self> {
-        let store = PgStore::production(database, models.model_id()).await?;
-        Self::serve(store, chunks, Mode::Runtime(models, media, policy)).await
+        Self::production_at(
+            Endpoint::ephemeral(),
+            database,
+            models,
+            media,
+            chunks,
+            policy,
+        )
+        .await
+    }
+
+    /// Open the indexed store before binding the requested loopback endpoint.
+    pub async fn production_at(
+        endpoint: Endpoint,
+        database: &str,
+        models: Arc<dyn ModelRuntime>,
+        media: Arc<dyn ModelMedia>,
+        chunks: Chunking,
+        policy: Policy,
+    ) -> anyhow::Result<Self> {
+        let store = PgStore::production(database, models.model_id())
+            .await
+            .context("PostgreSQL startup failed (connection, migration, indexes or checkpoint)")?;
+        Self::serve(
+            endpoint,
+            store,
+            chunks,
+            Mode::Runtime(models, media, policy),
+        )
+        .await
     }
 
     /// Exercise the same worker on a private, exact-search PostgreSQL database.
@@ -367,6 +430,7 @@ impl Daemon {
         policy: Policy,
     ) -> anyhow::Result<Self> {
         Self::serve(
+            Endpoint::ephemeral(),
             PgStore::connect(database).await?,
             chunks,
             Mode::Runtime(models, media, policy),
@@ -385,6 +449,7 @@ impl Daemon {
         models: Option<Arc<dyn TextModels>>,
     ) -> anyhow::Result<Self> {
         Self::serve(
+            Endpoint::ephemeral(),
             PgStore::connect(database).await?,
             Chunking::default(),
             Mode::Text(models, None),
@@ -399,12 +464,19 @@ impl Daemon {
         chunking: Chunking,
     ) -> anyhow::Result<Self> {
         let store = PgStore::production(database, models.model_id()).await?;
-        Self::serve(store, chunking, Mode::Text(Some(models), None)).await
+        Self::serve(
+            Endpoint::ephemeral(),
+            store,
+            chunking,
+            Mode::Text(Some(models), None),
+        )
+        .await
     }
 
     /// Run the model-free daemon with a caller-owned persistent media store.
     pub async fn with_media(database: &str, media: Arc<dyn MediaStore>) -> anyhow::Result<Self> {
         Self::serve(
+            Endpoint::ephemeral(),
             PgStore::connect(database).await?,
             Chunking::default(),
             Mode::Text(None, Some(media)),
@@ -412,7 +484,12 @@ impl Daemon {
         .await
     }
 
-    async fn serve(store: PgStore, chunking: Chunking, mode: Mode) -> anyhow::Result<Self> {
+    async fn serve(
+        endpoint: Endpoint,
+        store: PgStore,
+        chunking: Chunking,
+        mode: Mode,
+    ) -> anyhow::Result<Self> {
         let (media, temporary): (Arc<dyn MediaStore>, _) = match &mode {
             Mode::Text(_, Some(media)) => (media.clone(), None),
             Mode::Runtime(_, media, _) => (media.clone(), None),
@@ -425,8 +502,10 @@ impl Daemon {
                 .await??
             }
         };
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let listener = TcpListener::bind(endpoint.listen)
+            .await
+            .context("Cannot bind MCP listener")?;
+        let url = format!("http://{}{}", listener.local_addr()?, endpoint.path);
         let store = Arc::new(store);
         let (handlers, shutdown) = watch::channel(false);
         let (board, memory, consolidation, writer, scanner, blocking) = match mode {
@@ -489,7 +568,7 @@ impl Daemon {
                 .with_legacy_session_mode(false)
                 .with_json_response(true),
         );
-        let app = axum::Router::new().route_service("/mcp", service);
+        let app = axum::Router::new().route_service(&endpoint.path, service);
         let (stop, shutdown) = oneshot::channel();
         let server = tokio::spawn(async move {
             let _tools = tools;
@@ -510,6 +589,18 @@ impl Daemon {
             store,
             temporary,
         })
+    }
+
+    /// A lost PostgreSQL session also ends ownership of this process's jobs.
+    /// Let a supervisor restart with a fresh connection and an empty board.
+    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
+        let lost = tokio::select! {
+            () = shutdown => false,
+            () = self.store.owner_lost() => true,
+        };
+        let stopped = self.stop().await;
+        anyhow::ensure!(!lost, "PostgreSQL session lost, shutdown unconfirmed");
+        stopped.context("MCP shutdown incomplete")
     }
 
     /// Close the listener and drain accepted writes before restarting.

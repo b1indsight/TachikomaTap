@@ -1,6 +1,6 @@
 # TachikomaTap Architecture Overview
 
-TachikomaTap is a single-daemon Rust MCP server providing shared external memory for multi-agent systems. It combines a volatile, sub-millisecond **pure in-process memory blackboard** for live context synchronization with a durable **PostgreSQL + `pgvector` + BM25** long-term knowledge store modeled on the hybrid RAG architecture in [2026的RAG](https://blog.b1indsight.dev/posts/2026_rag/). All machine learning inference—embeddings, listwise reranking, and multimodal summarization/captioning—runs locally inside the server process.
+TachikomaTap is a single-daemon Rust MCP server providing shared external memory for multi-agent systems. It combines a volatile **pure in-process memory blackboard** for live context synchronization with a durable **PostgreSQL + `pgvector` + BM25** long-term knowledge store modeled on the hybrid RAG architecture in [2026的RAG](https://blog.b1indsight.dev/posts/2026_rag/). All machine learning inference—embeddings, listwise reranking, and multimodal summarization/captioning—runs locally inside the server process.
 
 ## Runnable text demo
 
@@ -72,10 +72,10 @@ The client sends separate hybrid requests for two search targets, then merges
 the ranked lists by passage ID. The server receives ordinary requests and
 has no access to the question types or reference answers.
 
-The remaining sections describe the target architecture. The demo omits
+The demo omits
 native vector and BM25 indexes and automatic summaries. The daemon supports
 [media on live notes](../feature-walkthroughs/blackboard-sync.md#share-original-media).
-Both runtime constructors support [durable originals and cross-modal search](../feature-walkthroughs/postgres-memory.md#save-and-query-original-media).
+The runtime constructors support [durable originals and cross-modal search](../feature-walkthroughs/postgres-memory.md#save-and-query-original-media).
 MCP passes the same media store and model scheduler to both writers and
 interactive retrieval. RAG depends on core traits for all three adapters.
 
@@ -107,7 +107,14 @@ flowchart LR
 
 ## Single-Daemon Deployment Model
 
-TachikomaTap runs as **one long-lived Rust server process** (`tachikoma-tap`) exposing **Streamable HTTP MCP** rather than spawning an isolated stdio subprocess per agent:
+The [resident binary](../../crates/tachikoma-mcp/src/bin/tachikoma-tap/main.rs)
+in `tachikoma-mcp` reads the [operator settings](../feature-walkthroughs/resident-mcp.md),
+opens one persistent LocalMedia and loads one FullModels. It calls
+`Daemon::production_at`, which opens PgStore in indexed mode and binds a
+validated loopback route. Existing embedded constructors keep ephemeral
+ports. SIGINT, SIGTERM or permanent store session loss lead through
+`Daemon::run_until` to the [shared drain](local-models-and-mcp.md).
+The process exits on session loss so a supervisor can restart it.
 
 1. **Shared pure in-process blackboard:** Multiple concurrent agents read and write the same live short-term state in process memory with optimistic concurrency control. Per-client stdio processes cannot share in-process memory.
 2. **Single resident model footprint:** Full-modality `EmbeddingGemma 2` (740M), `jina-reranker-v3.5` (0.6B + MLP projector), and the local multimodal summarization LLM are loaded once at daemon startup and shared across all connected agents behind an internal compute governor.
@@ -130,19 +137,19 @@ The seven workspace crates share contracts in `tachikoma-core`. Lower layers hav
 ## Cross-Cutting Invariants
 
 - **Durability boundary:** Short-term blackboard state lives strictly in process RAM and resets to empty on daemon restart. Long-term knowledge commits atomically in PostgreSQL, while raw binary media payloads reside in a local content-addressed blob directory referenced by `media_assets.storage_uri`.
-- **Inference priority governance:** Interactive agent queries (`embed_query`, `rerank`) preempt background internalization work (`summarize_blackboard`, `describe_media`, `embed_documents`) so live agent reads remain low-latency during consolidation bursts.
+- **Inference priority governance:** The scheduler selects interactive queries ahead of queued background work at dispatch boundaries. An active native call runs to completion.
 - **Modality bridging:** Full-modality `EmbeddingGemma 2` encodes text, images, audio, and video into one 768-dim space, while `jina-reranker-v3.5` is strictly text-only. Multimodal long-term chunks store both a native cross-modal vector and an LLM-generated `media_caption` text surrogate so they participate in BM25 and text reranking while returning original media references to calling agents.
 - **Licensing isolation:** `EmbeddingGemma 2` is licensed under Apache 2.0, whereas `jina-reranker-v3.5` carries a `CC-BY-NC-4.0` (non-commercial) license. Isolating reranking behind `tachikoma_core::Reranker` enables commercial deployments to swap in an Apache-2.0 reranker (such as `Qwen3-Reranker-4B`) without modifying storage, RAG orchestration, or MCP contracts.
 - **Explicit v1 non-goals:** No knowledge graph or entity-relation tables (GraphRAG / Graphiti) are built in v1. Temporal and provenance fields (`valid_from`, `valid_until`, `recorded_at`, `source_id`) are reserved in PostgreSQL so a bitemporal graph layer can be added later without schema breakage.
 
-## Planned Implementation Breakdown
+## Implementation status
 
-Each subsystem will be implemented in a dedicated follow-up feature record and PR against this architecture baseline:
-
-1. `feat/blackboard-and-mcp-core`: Rust workspace scaffolding, `tachikoma-core` domain contracts, `tachikoma-blackboard`, and the Streamable HTTP `tachikoma-mcp` shell.
-2. `feat/local-model-runtime`: `tachikoma-models` in-process full-modality loading (`EmbeddingGemma 2` 740M, `jina-reranker-v3.5` + projector, local multimodal LLM) and the Inference Resource Governor.
-3. `feat/postgres-hybrid-rag`: `tachikoma-store-pg` migrations/indexes, local content-addressed blob storage, `tachikoma-rag` ingestion, `ConsolidationWorker`, hybrid retrieval, Parent-Child stitching, and tail-weighted formatting.
-4. `feat/rag-eval-and-extensions`: Optional prefix-cached Contextual Retrieval stage and automated RAG evaluation suite (statement-level recall, rank-aware precision, answer relevance).
+The [resident service](../feature-walkthroughs/resident-mcp.md) includes live
+sync, automatic and manual consolidation, transactional ingestion, native
+indexes, multimodal retrieval and parent context. The
+[Shakespeare evaluation](../feature-walkthroughs/shakespeare/README.md)
+remains an optional, separate text workflow. Contextual retrieval with
+prefix caching, graph retrieval and a stdio bridge remain future work.
 
 ## Related Documents
 

@@ -458,3 +458,54 @@ async fn closing_one_store_releases_only_its_own_advisory_lock() -> Result<()> {
     assert!(exclusive_available().await?);
     db.stop()
 }
+
+/// A supervisor must be able to reuse the same endpoint after the database
+/// drops its owner while the model is still processing a live revision.
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
+async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> {
+    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
+    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let database = db.database();
+    let root = tempfile::tempdir()?;
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let models = Arc::new(Models::default());
+    let start = async || {
+        Daemon::production_at(
+            tachikoma_mcp::Endpoint::new(addr, "/agent/mcp".into())?,
+            &database,
+            models.clone(),
+            Arc::new(LocalMedia::open(root.path(), Default::default())?),
+            Default::default(),
+            manual(),
+        )
+        .await
+    };
+    let daemon = start().await?;
+    let url = format!("http://{addr}/agent/mcp");
+    assert_eq!(daemon.url, url);
+    let client = Client::connect(&url).await?;
+    client.call("blackboard_put", put("pause metric")).await?;
+    let receipt = client.call("blackboard_flush", flush()).await?;
+    timeout(Duration::from_secs(2), models.started.notified()).await?;
+    wait(&client, &receipt, "running").await?;
+    db.sql("SELECT pg_terminate_backend(owner_pid, 3000) FROM shakespeare_demo.jobs")?;
+    let error = timeout(
+        Duration::from_secs(8),
+        daemon.run_until(std::future::pending()),
+    )
+    .await?
+    .unwrap_err();
+    assert!(error.to_string().contains("PostgreSQL session lost"));
+    assert!(std::net::TcpStream::connect(addr).is_err());
+    let daemon = start().await?;
+    let reader = Client::connect(&url).await?;
+    assert_eq!(reader.sync("s", 0).await?["entries"], json!([]));
+    assert_eq!(
+        wait(&reader, &receipt, "failed").await?["error"],
+        "daemon restarted during ingestion"
+    );
+    reader.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
