@@ -1623,7 +1623,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1685,7 +1687,6 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
- "sha2",
  "tachikoma-core",
  "tokio",
  "uuid",

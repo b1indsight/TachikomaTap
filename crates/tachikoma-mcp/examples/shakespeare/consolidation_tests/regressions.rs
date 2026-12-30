@@ -336,7 +336,7 @@ async fn preexisting_unrepresentable_note_stays_manual() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
-async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
+async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
     use tachikoma_core::{JobRequest, LongTermStore, Passage, Save};
     use tachikoma_store_pg::PgStore;
     let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
@@ -356,8 +356,7 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
     let receipt = client.call("blackboard_flush", flush()).await?;
     timeout(Duration::from_secs(3), models.started.notified()).await?;
     let job = wait(&client, &receipt, "running").await?;
-    // Commit the exact job from another connection while the worker has
-    // no success response. Its late commit and retry will both be rejected.
+    // A different backend may inspect the job but cannot publish it.
     let writer = PgStore::production(&db.database(), "fixture").await?;
     let source: String = connect(&db.database())
         .await?
@@ -383,9 +382,18 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
         vector: Some(vector()),
     };
     let JobRequest { job_id } = serde_json::from_value(json!({"job_id":receipt["job_id"]}))?;
-    writer
-        .commit(job_id, request, vec![passage], Some("fixture"))
-        .await?;
+    assert!(
+        writer
+            .commit(
+                tachikoma_core::Attempt::first(job_id),
+                request,
+                vec![passage],
+                Some("fixture")
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(wait(&client, &receipt, "running").await?, job);
     models.resume.notify_one();
     assert_eq!(flush_after_release(&client).await?["entries_captured"], 0);
     assert_eq!(
@@ -393,9 +401,9 @@ async fn durable_success_wins_over_a_late_publication_error() -> Result<()> {
         1
     );
     let hit = durable(&client, 1).await?[0].clone();
-    assert_eq!(hit["content"], "metric");
+    assert_eq!(hit["content"], "pause metric");
     assert_eq!(hit["metadata"]["sources"], job["sources"]);
-    assert_eq!(hit["metadata"]["other"], "allowed");
+    assert!(hit["metadata"].get("other").is_none());
     assert_eq!(
         job["sources"]["entries"][0]["entry_id"],
         revision["entry_id"]

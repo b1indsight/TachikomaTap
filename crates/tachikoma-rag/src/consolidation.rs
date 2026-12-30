@@ -8,12 +8,13 @@ use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use std::{sync::Arc, time::Duration};
 use tachikoma_core::{
-    LongTermStore,
+    Attempt, LongTermStore,
     consolidation::{
         Capture, CaptureError, ConsolidationSource, Flush, RejectedSource, SummaryBatch,
+        SummarySource,
     },
     media::ModelMedia,
-    models::{DocumentSource, ModelRuntime},
+    models::{DocumentSource, ModelError, ModelRuntime},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -136,13 +137,14 @@ impl ConsolidationWorker {
 impl Pipeline {
     async fn run(self: Arc<Self>, Work { batch, reply }: Work) {
         let snapshot = batch.snapshot();
-        let (source, sources) = summary::provenance(snapshot);
-        let job = match self
-            .store
-            .enqueue_summary(&snapshot.namespace, &source, &sources)
-            .await
-        {
-            Ok(job) => job,
+        let reservation = async {
+            let source = snapshot.source()?;
+            let id = self.store.enqueue_summary(&source).await?;
+            Ok::<_, anyhow::Error>((source, id))
+        }
+        .await;
+        let (source, id) = match reservation {
+            Ok(reserved) => reserved,
             Err(error) => {
                 eprintln!("Cannot reserve consolidation: {error:#}");
                 if let Some(rejection) = error.downcast_ref::<RejectedSource>() {
@@ -161,60 +163,75 @@ impl Pipeline {
                 return;
             }
         };
-        let id = job.job_id;
         if let Some(reply) = reply {
             let _ = reply.send(Ok(FlushReceipt {
                 job_id: Some(id),
                 entries_captured: snapshot.entries.len(),
             }));
         }
-        let delays = [Duration::from_millis(250), Duration::from_millis(500)];
-        let mut retries = delays.into_iter();
-        let failure = loop {
-            if let Err(error) = self.store.begin(id).await {
-                break error;
+        let mut attempt = Attempt::first(id);
+        loop {
+            match self.attempt(attempt, &source).await {
+                jobs::Outcome::Committed => return batch.acknowledge(),
+                jobs::Outcome::Failed => return batch.fail_permanently(),
+                jobs::Outcome::Retry => attempt.number += 1,
             }
-            // A panicking runtime must consume an attempt. Unwinding through
-            // the claim would release it for unlimited automatic recapture.
-            let result = AssertUnwindSafe(async {
-                let request = timeout(
-                    super::inference::BACKGROUND_TIMEOUT,
-                    summary::distill(snapshot, &source, self.models.as_ref(), self.media.as_ref()),
-                )
-                .await
-                .context("Summary timed out")??;
-                let encoder = Inference::Runtime(self.models.clone());
-                ingest::ingest(
-                    self.store.as_ref(),
-                    Some(&encoder),
-                    id,
-                    request,
-                    self.chunks,
-                    DocumentSource::Consolidation,
-                )
-                .await
-            })
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Consolidation attempt panicked")));
-            let Err(error) = result else {
-                batch.acknowledge();
-                return;
-            };
-            let Some(delay) = retries
-                .next()
-                .filter(|_| !error.is::<super::inference::OversizedText>())
-            else {
-                break error;
-            };
-            if let Err(error) = self.store.retry(id, &jobs::diagnostic(&error), delay).await {
-                break error;
-            }
-            sleep(delay).await;
-        };
-        match jobs::settle(self.store.as_ref(), id, jobs::diagnostic(&failure)).await {
-            jobs::Outcome::Committed => batch.acknowledge(),
-            jobs::Outcome::Failed => batch.fail_permanently(),
         }
+    }
+
+    async fn attempt(&self, attempt: Attempt, source: &SummarySource<'_>) -> jobs::Outcome {
+        let store = self.store.as_ref();
+        match jobs::begin(store, attempt).await {
+            Ok(true) => {}
+            Ok(false) => return jobs::settle(store, attempt, None).await,
+            Err(error) => {
+                return jobs::settle(store, attempt, Some(jobs::diagnostic(&error))).await;
+            }
+        }
+        // A panicking runtime must consume an attempt. Unwinding through
+        // the claim would release it for unlimited automatic recapture.
+        let result = AssertUnwindSafe(async {
+            let request = timeout(
+                super::inference::BACKGROUND_TIMEOUT,
+                summary::distill(source, self.models.as_ref(), self.media.as_ref()),
+            )
+            .await
+            .context("Summary timed out")??;
+            let encoder = Inference::Runtime(self.models.clone());
+            ingest::ingest(
+                self.store.as_ref(),
+                Some(&encoder),
+                attempt,
+                request,
+                self.chunks,
+                DocumentSource::Consolidation,
+            )
+            .await
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Consolidation attempt panicked")));
+        let Err(error) = result else {
+            return jobs::Outcome::Committed;
+        };
+        let permanent = error.is::<super::inference::OversizedText>()
+            || matches!(
+                error.downcast_ref::<ModelError>(),
+                Some(ModelError::ContextLimit(_) | ModelError::Invalid(_))
+            );
+        let reason = jobs::diagnostic(&error);
+        let backoff = match attempt.number {
+            1 => Duration::from_millis(250),
+            2 => Duration::from_millis(500),
+            _ => return jobs::settle(store, attempt, Some(reason)).await,
+        };
+        if permanent {
+            return jobs::settle(store, attempt, Some(reason)).await;
+        }
+        if let Err(write) = store.retry(attempt, &reason, backoff).await {
+            return jobs::settle(store, attempt, Some(jobs::diagnostic(&write))).await;
+        }
+        sleep(backoff).await;
+        jobs::Outcome::Retry
     }
 }

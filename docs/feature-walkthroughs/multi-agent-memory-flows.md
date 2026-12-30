@@ -261,16 +261,22 @@ receipt at zero attempts and a successful independent edit. Keeping that
 lock through shutdown instead produces a cleanup error and startup recovery.
 Another case stalls a query through the grace period and acquires the
 private store lock from a separate connection before restarting the daemon.
-The indexed tests also commit a job from another connection and check that
-a late error cannot overwrite success. The competing writer supplies false
-citations in both the document and passage. Compare the retrieved
-`metadata.sources` to the job and original put revision.
+The [ownership cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/ownership.rs)
+try to publish from another connection, start a retry early, claim it from
+the wrong backend after its deadline and submit stale work after the owner
+starts the next attempt. Check that only the owner changes the receipt.
+Even when that writer supplies incorrect document and passage citations,
+the hit must match the reserved revisions. Repeating a successful reservation
+returns the same job UUID. A forced key collision must leave the binding
+intact. Restart after owner loss and check recovery without affecting live
+owners.
 
 Run the [lifecycle cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
 with the same PostgreSQL prerequisites.
 
 ```sh
-cargo test --locked --example shakespeare -- --include-ignored lifecycle:: blocked_text_inference
+cargo test --locked --example shakespeare -- --include-ignored lifecycle:: ownership:: blocked_text_inference
+cargo test --locked -p tachikoma-models --features pyo3 native_completion
 ```
 
 - Keep a v3 writer connected. The upgrade must roll back, old SQL must
@@ -282,6 +288,11 @@ cargo test --locked --example shakespeare -- --include-ignored lifecycle:: block
   allows a new session to acquire the private lock.
 - Block synchronous embedding past the shutdown deadline. Expect an
   incomplete-shutdown error, then release the call and reuse the model.
+- Cancel queued and dispatched work on the real scheduler. Only dispatched
+  work retains its guard until completion. Release the controlled panic
+  and check shared runtime reuse and final slot release.
+- Force formatted summary overflow. Check ordered entry splits within one
+  attempt, one publication, and a terminal error for a single oversized note.
 - Rank 50 long UTF-8 passages with `top_k=1`. Check one model call, scores
   for all original trace IDs and an unabridged winning block.
 

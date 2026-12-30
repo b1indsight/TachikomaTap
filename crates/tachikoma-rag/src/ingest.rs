@@ -1,8 +1,8 @@
 use super::Inference;
 use anyhow::{Result, ensure};
+use tachikoma_core::Attempt;
 use tachikoma_core::models::DocumentSource;
 use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
-use uuid::Uuid;
 
 fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     let mut start = 0;
@@ -81,7 +81,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
 pub async fn ingest(
     store: &dyn LongTermStore,
     models: Option<&Inference>,
-    id: Uuid,
+    attempt: Attempt,
     mut request: Save,
     config: super::Chunking,
     source: DocumentSource,
@@ -99,6 +99,6 @@ pub async fn ingest(
         };
     }
     store
-        .commit(id, request, passages, models.map(Inference::model_id))
+        .commit(attempt, request, passages, models.map(Inference::model_id))
         .await
 }

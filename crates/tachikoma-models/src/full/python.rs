@@ -10,6 +10,7 @@ type ImageAllowance = (usize, usize);
 pub(super) struct Runtime {
     model: Py<PyAny>,
     invalid_input: Py<PyAny>,
+    context_limit: Py<PyAny>,
 }
 
 impl Drop for Runtime {
@@ -80,6 +81,7 @@ impl Runtime {
             )?;
             Ok(Self {
                 invalid_input: module.getattr("InvalidInput")?.unbind(),
+                context_limit: module.getattr("ContextLimit")?.unbind(),
                 model: module
                     .getattr("OmniRuntime")?
                     .call1((
@@ -103,7 +105,9 @@ impl Runtime {
     ) -> Result<T, ModelError> {
         Python::attach(|py| {
             operation(self.model.bind(py)).map_err(|e| {
-                if e.is_instance(py, self.invalid_input.bind(py)) {
+                if e.is_instance(py, self.context_limit.bind(py)) {
+                    ModelError::ContextLimit(e.to_string())
+                } else if e.is_instance(py, self.invalid_input.bind(py)) {
                     ModelError::Invalid(e.to_string())
                 } else {
                     ModelError::Inference(e.to_string())
@@ -176,6 +180,9 @@ mod tests {
 class InvalidInput(ValueError):
     pass
 
+class ContextLimit(InvalidInput):
+    pass
+
 class Recorder:
     InvalidInput = InvalidInput
 
@@ -230,6 +237,7 @@ class Recorder:
                             .unwrap();
                     Ok(Runtime {
                         invalid_input: module.getattr("InvalidInput").unwrap().unbind(),
+                        context_limit: module.getattr("ContextLimit").unwrap().unbind(),
                         model: module
                             .getattr("Recorder")
                             .unwrap()

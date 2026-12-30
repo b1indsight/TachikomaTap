@@ -145,8 +145,12 @@ entries per inference request. Both summary and document embedding requests
 have a 32-item and 32,768-byte text limit. Count allocated string capacity,
 including namespace and session on every summary batch, topic, key, author,
 content and tags on each note, and heading and body on every passage.
-A single item over budget fails the job immediately. Match the returned UUIDs in order and use the
-snapshot's immutable versions. Join the generated sections into one document.
+The model processor measures the formatted chat input, media and completion
+allowance. On a typed context overflow, bisect text groups at entry boundaries
+and process the left branch first under the same job and attempt. A single
+oversized revision fails the job without replay or partial publication.
+Other invalid inputs never trigger splitting. Match the returned UUIDs in
+order and use the snapshot's immutable versions. Join the generated sections into one document.
 Both writers share recursive splitting, vector checks and atomic publication.
 The runtime schedules summary generation and its document batches at background
 priority. Each of the two model stages has a ten-minute deadline. No board
@@ -154,6 +158,11 @@ lock or database transaction spans inference.
 
 A failed attempt records a diagnostic and `retry_at` in `retry_pending`.
 Back off for 250 ms and then 500 ms, retaining the same claim and job.
+PostgreSQL checks the owning backend PID and start time, expected attempt
+number and current job state on each transition. A retry can start only
+when the database clock reaches `retry_at`. An early owner waits for the
+remaining interval. An inactive start cannot authorize a failure update.
+A late result from an older attempt cannot publish or stop a newer one.
 A third failure ends automatic retries. Both writers contain model panics
 within the affected job. If an update fails or publication is uncertain,
 [reconcile the same receipt](../../crates/tachikoma-rag/src/jobs.rs).
@@ -192,8 +201,15 @@ page rolls back the entire upgrade.
 `source_kind`, job kind, source descriptors and retry time. Existing rows
 default to `direct_save` and `direct_ingest`. A summary source uses
 `blackboard:summary:` followed by a SHA-256 digest of the namespace,
-session and ordered revision descriptors. Repeated attempts target one
-document. The store rejects a collision across source kinds. Job receipts
+session and ordered revision descriptors. A [read-only source](../../crates/tachikoma-core/src/consolidation.rs)
+borrows one snapshot, checks order and unique entry IDs, and includes a
+digest of all revision fields, including the volatile body, tags and expiry.
+The trigger does not affect identity. The [reservation](../../crates/tachikoma-store-pg/src/reserve_summary.sql)
+compares the complete citation object on conflict and returns only a job
+UUID. A manual retry after failure reserves a new job on the same document.
+Before first publication, competing reservations can have separate receipts.
+Only one can publish. A subsequent identical capture returns the successful
+receipt. The store rejects a collision across source kinds or revisions. Job receipts
 and searchable document metadata retain the exact entry UUIDs, versions,
 topics, keys, authors and attachment descriptors. Inside the publication
 transaction, `jobs.sources` replaces caller-supplied summary citations.
@@ -426,9 +442,12 @@ hybrid or reranked queries and limits these requests to 50 results.
 The shared runtime ranks the whole candidate pool in one listwise call.
 Charge the query and candidate string capacities against 32,768 bytes.
 Copy exact text into compact strings when only spare capacity exceeds the
-limit. On text overflow, remove leading whitespace, limit the query to half
-the budget and divide the remaining bytes among candidates, shortest first.
-Each UTF-8 prefix ends at a character boundary. Only the model sees excerpts.
+limit. Check reserved markers before shortening. Preserve the complete
+query and reserve one nonblank character per candidate before sharing the
+remaining bytes, shortest first. Each UTF-8 prefix ends at a character
+boundary. The [runtime](local-models-and-mcp.md#b-text-only-jina-reranking)
+can shorten the excerpts further to fit the formatted token budget.
+Only the model sees excerpts.
 Original passages and trace IDs stay aligned with the returned scores.
 Model errors or invalid scores preserve the previous ranking and report
 `reranker_unavailable`. The synchronous evaluation fixture keeps full inputs.

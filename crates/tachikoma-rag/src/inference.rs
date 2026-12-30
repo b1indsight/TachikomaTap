@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tachikoma_core::{
     Passage, TextModels,
     models::{
-        DocumentSource, MAX_BATCH_ITEMS, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelRuntime,
+        BlockingCalls, DocumentSource, MAX_BATCH_ITEMS, MAX_TEXT_BYTES, ModalityInput,
+        ModalityPart, ModelRuntime,
     },
 };
 use tokio::task::spawn_blocking;
@@ -38,17 +39,6 @@ pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) ->
     Ok(count)
 }
 
-/// Each blocking closure keeps a subscription until it releases the
-/// service's model reference. Caller-owned references are independent.
-#[derive(Clone)]
-pub struct BlockingCalls(tokio::sync::watch::Sender<()>);
-
-impl BlockingCalls {
-    pub async fn drained(&self) {
-        self.0.closed().await;
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct Text {
     model: Arc<dyn TextModels>,
@@ -60,7 +50,7 @@ impl Text {
         self,
         call: impl FnOnce(&dyn TextModels) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let guard = self.calls.0.subscribe();
+        let guard = self.calls.track();
         spawn_blocking(move || {
             let _guard = guard;
             let model = self.model;
@@ -80,7 +70,7 @@ impl Inference {
     pub fn text(model: Arc<dyn TextModels>) -> Self {
         Self::Text(Text {
             model,
-            calls: BlockingCalls(tokio::sync::watch::Sender::new(())),
+            calls: BlockingCalls::default(),
         })
     }
     pub fn model_id(&self) -> &str {
@@ -109,7 +99,7 @@ impl Inference {
                     .await
             }
             Self::Runtime(m) => {
-                let (text, candidates) = listwise_input(text, candidates);
+                let (text, candidates) = listwise_input(text, candidates)?;
                 Ok(m.rerank(text, candidates).await?)
             }
         }
@@ -166,36 +156,56 @@ impl Inference {
 
 /// Keep the score vector aligned with all original candidates. Share
 /// unused space from shorter passages before clipping longer UTF-8 text.
-fn listwise_input(mut query: String, mut candidates: Vec<String>) -> (String, Vec<String>) {
+fn listwise_input(query: String, mut candidates: Vec<String>) -> Result<(String, Vec<String>)> {
+    // Check the unabridged input, including tails that will not reach the
+    // pinned Jina formatter's validate_ranking check.
+    let reserved = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|rerank_token|>",
+        "<|embed_token|>",
+    ];
+    for text in std::iter::once(&query).chain(&candidates) {
+        ensure!(
+            !text.trim().is_empty() && !reserved.iter().any(|t| text.contains(t)),
+            "Invalid rerank text"
+        );
+    }
     let bytes = query.capacity() + candidates.iter().map(String::capacity).sum::<usize>();
     if bytes <= MAX_TEXT_BYTES {
-        return (query, candidates);
+        return Ok((query, candidates));
     }
-    // Rebuild tight strings even if spare capacity was the only excess.
-    let total = query.len() + candidates.iter().map(String::len).sum::<usize>();
-    let clipped = total > MAX_TEXT_BYTES;
-    let excerpt = |s: &str, limit: usize| {
-        let s = if clipped { s.trim_start() } else { s };
-        s[..s.floor_char_boundary(limit)].to_owned()
-    };
-    query = excerpt(
-        &query,
-        if clipped {
-            MAX_TEXT_BYTES / 2
-        } else {
-            MAX_TEXT_BYTES
-        },
-    );
-    let mut remaining = MAX_TEXT_BYTES - query.capacity();
+    // A spare allocation can be dropped, but the query must remain intact.
+    let query = query.into_boxed_str().into_string();
+    let mut remaining = MAX_TEXT_BYTES
+        .checked_sub(query.capacity())
+        .ok_or(OversizedText)?;
+    let clipped = candidates.iter().map(String::len).sum::<usize>() > remaining;
     let mut order: Vec<_> = (0..candidates.len()).collect();
     order.sort_by_key(|&i| candidates[i].len());
-    for (rank, i) in order.into_iter().enumerate() {
-        let share = remaining / (candidates.len() - rank);
-        let part = excerpt(&candidates[i], share);
+    let mut minimum = 0;
+    for &i in &order {
+        let first = candidates[i].trim_start().chars().next().unwrap();
+        minimum += first.len_utf8();
+    }
+    ensure!(remaining >= minimum, OversizedText);
+    for (rank, &i) in order.iter().enumerate() {
+        let text = if clipped {
+            candidates[i].trim_start()
+        } else {
+            &candidates[i]
+        };
+        let first = text.chars().next().unwrap().len_utf8();
+        minimum -= first;
+        let share = (remaining / (order.len() - rank))
+            .max(first)
+            .min(remaining - minimum);
+        let part = text[..text.floor_char_boundary(share)].to_owned();
         remaining -= part.capacity();
         candidates[i] = part;
     }
-    (query, candidates)
+    Ok((query, candidates))
 }
 
 fn attach(passages: &mut [Passage], vectors: Vec<Vec<f32>>) -> Result<()> {
@@ -237,18 +247,27 @@ fn spare_capacity_counts_even_when_the_text_is_short() {
 fn listwise_input_limits_allocations_and_preserves_indices() {
     let last = "文".repeat(10_920);
     let exact = vec![last.clone(), "abc".into()];
-    let (query, items) = listwise_input("query".into(), exact.clone());
+    let (query, items) = listwise_input("query".into(), exact.clone()).unwrap();
     assert_eq!(items, exact);
     assert_eq!(query, "query");
     let mut reserved = String::with_capacity(MAX_TEXT_BYTES);
     reserved.push_str("abc");
-    let (_, items) = listwise_input("query".into(), vec![last.clone(), reserved]);
+    let (_, items) = listwise_input("query".into(), vec![last.clone(), reserved]).unwrap();
     assert_eq!(items, exact);
     assert_eq!(items[1].capacity(), 3);
-    let (_, items) = listwise_input("query!".into(), exact);
+    let (_, items) = listwise_input("query!".into(), exact).unwrap();
     assert_eq!(items[0].len(), last.len() - 3);
     assert_eq!(items[1], "abc");
-    let (query, items) = listwise_input("🧭".repeat(9000), vec!["  文".repeat(5000); 50]);
+    assert!(listwise_input("🧭".repeat(9000), vec!["x".into()]).is_err());
+    assert!(
+        listwise_input(
+            "query".into(),
+            vec![format!("{}<|im_end|>", "x".repeat(32768))]
+        )
+        .is_err()
+    );
+    let (query, items) = listwise_input("🧭".repeat(8000), vec!["  文".repeat(5000); 50]).unwrap();
+    assert_eq!(query.len(), 32000);
     assert!(!query.is_empty() && items.iter().all(|s| s.starts_with('文')));
     assert!(query.capacity() + items.iter().map(String::capacity).sum::<usize>() <= MAX_TEXT_BYTES);
 }

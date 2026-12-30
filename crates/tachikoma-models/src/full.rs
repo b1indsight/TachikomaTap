@@ -144,6 +144,13 @@ fn parse_caption(raw: &str) -> Result<MediaDescription, ModelError> {
 
 #[async_trait]
 impl ModelRuntime for FullModels {
+    fn tracked(&self, calls: BlockingCalls) -> Option<std::sync::Arc<dyn ModelRuntime>> {
+        Some(std::sync::Arc::new(Self {
+            model_id: self.model_id.clone(),
+            scheduler: self.scheduler.tracked(calls),
+        }))
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }

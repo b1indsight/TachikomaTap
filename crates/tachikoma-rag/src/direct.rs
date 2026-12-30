@@ -3,7 +3,7 @@ use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use futures_util::{FutureExt, StreamExt, stream};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
-    Job, LongTermStore, Save, consolidation::RejectedSource, models::DocumentSource,
+    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, models::DocumentSource,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -32,7 +32,7 @@ impl Queue {
     ) -> (Self, JoinHandle<()>) {
         let (reservations, mut pending) = mpsc::channel::<Reservation>(CAPACITY);
         let (writes, mut work) = mpsc::channel::<Work>(CAPACITY);
-        let (failed, mut failures) = mpsc::channel::<(Uuid, String)>(1);
+        let (failed, mut failures) = mpsc::channel::<(Attempt, String)>(1);
         let worker = tokio::spawn(async move {
             let reserve = async {
                 while let Some(Reservation {
@@ -56,12 +56,15 @@ impl Queue {
             };
             let write = async {
                 while let Some((id, request)) = work.recv().await {
+                    let attempt = Attempt::first(id);
                     let result = AssertUnwindSafe(async {
-                        store.begin(id).await?;
+                        if !jobs::begin(store.as_ref(), attempt).await? {
+                            return Ok(());
+                        }
                         ingest::ingest(
                             store.as_ref(),
                             encoder.as_ref(),
-                            id,
+                            attempt,
                             request,
                             chunking,
                             DocumentSource::DirectSave,
@@ -72,7 +75,7 @@ impl Queue {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Direct ingestion panicked")));
                     if let Err(error) = result {
-                        let _ = failed.send((id, jobs::diagnostic(&error))).await;
+                        let _ = failed.send((attempt, jobs::diagnostic(&error))).await;
                     }
                 }
                 drop(failed);
@@ -83,8 +86,8 @@ impl Queue {
                     tokio::select! {
                         _ = active.next(), if !active.is_empty() => {},
                         job = failures.recv(), if active.len() < CAPACITY => {
-                            let Some((id, reason)) = job else { break };
-                            active.push(jobs::settle(store.as_ref(), id, reason));
+                            let Some((attempt, reason)) = job else { break };
+                            active.push(jobs::settle(store.as_ref(), attempt, Some(reason)));
                         }
                     }
                 }

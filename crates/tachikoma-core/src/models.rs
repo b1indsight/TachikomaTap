@@ -23,6 +23,9 @@ impl Entry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
+    /// The complete formatted request exceeds the model's context.
+    #[error("model context exceeded: {0}")]
+    ContextLimit(String),
     #[error("invalid model input: {0}")]
     Invalid(String),
     #[error("model initialization failed: {0}")]
@@ -104,9 +107,35 @@ pub struct MediaDescription {
     pub extracted_tags: Vec<String>,
 }
 
+/// A daemon waits for the last native work guard after stopping submissions.
+/// A guard belongs to the work itself, including unwinding and model teardown.
+#[derive(Clone)]
+pub struct BlockingCalls(tokio::sync::watch::Sender<()>);
+
+impl Default for BlockingCalls {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(()))
+    }
+}
+
+impl BlockingCalls {
+    pub fn track(&self) -> tokio::sync::watch::Receiver<()> {
+        self.0.subscribe()
+    }
+    pub async fn drained(&self) {
+        self.0.closed().await;
+    }
+}
+
 /// Share one runtime across clients. Retry policy belongs to the owning job.
 #[async_trait]
 pub trait ModelRuntime: Send + Sync {
+    /// Native schedulers return a view of the same runtime whose work outlives
+    /// dropped futures. Purely asynchronous implementations need no view.
+    fn tracked(&self, _calls: BlockingCalls) -> Option<std::sync::Arc<dyn ModelRuntime>> {
+        None
+    }
+
     /// Stable vector-space identity for persistence and retrieval.
     fn model_id(&self) -> &str;
     async fn embed_query(&self, input: ModalityInput) -> Result<Vec<f32>, ModelError>;

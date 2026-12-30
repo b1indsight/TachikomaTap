@@ -210,7 +210,8 @@ async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
         vector: Some(direction(0)),
     };
     let pending = store.enqueue(&request()).await?;
-    store.begin(pending.job_id).await?;
+    let attempt = tachikoma_core::Attempt::first(pending.job_id);
+    assert_eq!(store.begin(attempt).await?, tachikoma_core::Start::Started);
     // Starting another worker while the first is encoding must leave it live.
     let server = Daemon::production(
         &db.database(),
@@ -223,7 +224,7 @@ async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
     let job = client.save_document(scene("current", "revision")).await?;
     ensure!(
         store
-            .commit(pending.job_id, request(), vec![passage()], Some("test"))
+            .commit(attempt, request(), vec![passage()], Some("test"))
             .await
             .is_err()
     );
@@ -232,14 +233,15 @@ async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
             == job["document_id"]
     );
     let pending = store.enqueue(&request()).await?;
-    store.begin(pending.job_id).await?;
+    let attempt = tachikoma_core::Attempt::first(pending.job_id);
+    assert_eq!(store.begin(attempt).await?, tachikoma_core::Start::Started);
     let key = json!({"namespace":"shakespeare","source_id":"scene"});
     ensure!(client.call("memory_delete", key).await?["deleted_chunks"] == 2);
     let new = client.save_document(scene("fresh", "start")).await?;
     ensure!(new["document_id"] != job["document_id"]);
     ensure!(
         store
-            .commit(pending.job_id, request(), vec![passage()], Some("test"))
+            .commit(attempt, request(), vec![passage()], Some("test"))
             .await
             .is_err()
     );

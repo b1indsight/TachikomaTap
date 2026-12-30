@@ -3,10 +3,10 @@
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use tachikoma_core::consolidation::RejectedSource;
+use tachikoma_core::consolidation::{RejectedSource, SummarySource};
 use tachikoma_core::{
-    Block, Deleted, FailureUpdate, Filters, Job, LongTermStore, MemoryDelete, Parent, Passage,
-    Provenance, Save, Search, Tier,
+    Attempt, Block, Deleted, FailureUpdate, Filters, Job, LongTermStore, MemoryDelete, Parent,
+    Passage, Provenance, Save, Search, Start, Tier,
 };
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls, Row, types::Json};
@@ -49,49 +49,6 @@ impl PgStore {
              WHERE owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
              AND status IN ('queued','running','retry_pending')", &[]).await?;
         Ok(())
-    }
-
-    /// A direct save may replace a direct save, never a generated summary.
-    async fn reserve(
-        &self,
-        namespace: &str,
-        source: &str,
-        sources: Option<&serde_json::Value>,
-    ) -> Result<Job> {
-        let state = self.0.lock().await;
-        ensure!(!state.closing, "Daemon shutting down");
-        let row = state.client.query_opt(
-            "WITH reserved AS (
-                INSERT INTO documents (namespace, source_id, source_kind)
-                VALUES ($1, $2, CASE WHEN $3::jsonb IS NULL THEN 'direct_save' ELSE 'blackboard_summary' END)
-                ON CONFLICT (namespace, source_id) DO UPDATE SET source_id = excluded.source_id
-                  WHERE documents.source_kind = excluded.source_kind
-                RETURNING document_id, source_kind
-            )
-            INSERT INTO jobs (document_id, owner_pid, owner_start, job_kind, sources)
-            SELECT document_id, pid, backend_start,
-                CASE WHEN source_kind='direct_save' THEN 'direct_ingest' ELSE 'blackboard_consolidate' END, $3
-            FROM reserved, pg_stat_activity WHERE pid=pg_backend_pid() RETURNING *",
-            &[&namespace, &source, &sources],
-        ).await;
-        match row {
-            Ok(Some(row)) => Ok(job(row)),
-            Ok(None) => {
-                Err(RejectedSource("Source already belongs to another document kind").into())
-            }
-            // Class 22 includes unrepresentable JSONB and text (e.g. NUL).
-            // 54000 includes sources too large for the unique index.
-            Err(error)
-                if sources.is_some()
-                    && error.code().is_some_and(|state| {
-                        state.code().starts_with("22") || state.code() == "54000"
-                    }) =>
-            {
-                Err(anyhow::Error::new(error)
-                    .context(RejectedSource("PostgreSQL cannot store this source")))
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     /// Initialize an isolated schema in the demo's private database.
@@ -177,60 +134,112 @@ fn block(row: Row) -> Block {
 #[async_trait]
 impl LongTermStore for PgStore {
     async fn enqueue(&self, request: &Save) -> Result<Job> {
-        self.reserve(&request.namespace, &request.source_id, None)
-            .await
-    }
-
-    async fn enqueue_summary(
-        &self,
-        namespace: &str,
-        source_id: &str,
-        sources: &serde_json::Value,
-    ) -> Result<Job> {
-        self.reserve(namespace, source_id, Some(sources)).await
-    }
-
-    async fn retry(&self, id: Uuid, reason: &str, delay: std::time::Duration) -> Result<()> {
-        let updated = self
-            .0
-            .lock()
-            .await
-            .client
-            .execute(
-                "UPDATE jobs SET status='retry_pending', error=$2,
-                retry_at=clock_timestamp()+$3 * interval '1 second'
-             WHERE job_id=$1 AND status='running' AND job_kind='blackboard_consolidate'",
-                &[&id, &reason, &delay.as_secs_f64()],
-            )
-            .await?;
-        ensure!(updated == 1, "Job no longer running");
-        Ok(())
-    }
-
-    async fn begin(&self, id: Uuid) -> Result<()> {
-        let updated = self.0
-            .lock()
-            .await
-            .client
-            .execute(
-                "UPDATE jobs SET status = 'running', attempt_count = attempt_count + 1, retry_at=NULL WHERE job_id = $1 AND status IN ('queued','retry_pending')",
-                &[&id],
-            )
-            .await?;
-        ensure!(updated == 1, "Job no longer queued");
-        Ok(())
-    }
-
-    async fn fail(&self, id: Uuid, reason: &str) -> Result<FailureUpdate> {
-        let row=self.0
-            .lock()
-            .await
+        let state = self.0.lock().await;
+        ensure!(!state.closing, "Daemon shutting down");
+        let row = state
             .client
             .query_opt(
-                "UPDATE jobs SET status = 'failed', retry_at=NULL, error = $2 WHERE job_id = $1 AND status IN ('queued','running','retry_pending') RETURNING status",
-                &[&id, &reason],
+                "WITH reserved AS (
+                INSERT INTO documents (namespace,source_id) VALUES ($1,$2)
+                ON CONFLICT (namespace,source_id) DO UPDATE SET source_id=excluded.source_id
+                WHERE documents.source_kind='direct_save' RETURNING document_id
+             )
+             INSERT INTO jobs (document_id,owner_pid,owner_start)
+             SELECT document_id,pid,backend_start FROM reserved,pg_stat_activity
+             WHERE pid=pg_backend_pid() RETURNING *",
+                &[&request.namespace, &request.source_id],
             )
             .await?;
+        Ok(job(row.ok_or(RejectedSource(
+            "Source already belongs to a summary",
+        ))?))
+    }
+
+    async fn enqueue_summary(&self, source: &SummarySource<'_>) -> Result<Uuid> {
+        let state = self.0.lock().await;
+        ensure!(!state.closing, "Daemon shutting down");
+        let row = state
+            .client
+            .query_opt(
+                include_str!("reserve_summary.sql"),
+                &[
+                    &source.snapshot().namespace,
+                    &source.id(),
+                    source.citations(),
+                ],
+            )
+            .await;
+        match row {
+            Ok(Some(row)) => Ok(row.get(0)),
+            Ok(None) => {
+                Err(RejectedSource("Source already belongs to another kind or snapshot").into())
+            }
+            // Class 22 includes unrepresentable JSONB and text (e.g. NUL).
+            // 54000 includes sources too large for the unique index.
+            Err(error)
+                if error.code().is_some_and(|state| {
+                    state.code().starts_with("22") || state.code() == "54000"
+                }) =>
+            {
+                Err(anyhow::Error::new(error)
+                    .context(RejectedSource("PostgreSQL cannot store this source")))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn retry(
+        &self,
+        attempt: Attempt,
+        reason: &str,
+        delay: std::time::Duration,
+    ) -> Result<()> {
+        let changed = self.0.lock().await.client.execute(
+            "UPDATE jobs SET status='retry_pending',error=$3,
+                retry_at=clock_timestamp()+$4 * interval '1 second'
+             WHERE job_id=$1 AND attempt_count=$2 AND status='running' AND job_kind='blackboard_consolidate'
+               AND owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())",
+             &[&attempt.job_id,&attempt.number,&reason,&delay.as_secs_f64()]).await?;
+        ensure!(changed == 1, "Attempt no longer running");
+        Ok(())
+    }
+
+    async fn begin(&self, attempt: Attempt) -> Result<Start> {
+        let state = self.0.lock().await;
+        let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+            &[&attempt.job_id, &attempt.number];
+        let changed = state.client.execute(
+            "UPDATE jobs SET status='running',attempt_count=$2,retry_at=NULL
+             WHERE job_id=$1 AND attempt_count=$2-1
+               AND owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
+               AND ((status='queued' AND attempt_count=0) OR
+                    (status='retry_pending' AND retry_at<=clock_timestamp()))",args).await?;
+        if changed == 1 {
+            return Ok(Start::Started);
+        }
+        // Never infer that zero rows means failure. Only this owner may wait
+        // for a matching future retry. Use the database clock for that too.
+        let pending = state.client.query_opt(
+            "SELECT GREATEST(0.001,extract(epoch FROM retry_at-clock_timestamp()))::float8
+             FROM jobs WHERE job_id=$1 AND attempt_count=$2-1 AND status='retry_pending'
+               AND owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())",args).await?;
+        Ok(match pending {
+            Some(row) => Start::Wait(std::time::Duration::from_secs_f64(row.get(0))),
+            None => Start::Inactive,
+        })
+    }
+
+    async fn fail(&self, attempt: Attempt, reason: &str) -> Result<FailureUpdate> {
+        // A timed-out begin can leave either side of the transition durable.
+        // An old attempt can never cancel its successor or its backoff.
+        let row = self.0.lock().await.client.query_opt(
+            "UPDATE jobs SET status='failed',retry_at=NULL,error=$3
+             WHERE job_id=$1 AND owner_pid=pg_backend_pid()
+               AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
+               AND ((status='running' AND attempt_count=$2) OR
+                    (attempt_count=$2-1 AND (status='queued' OR
+                        (status='retry_pending' AND retry_at<=clock_timestamp()))))
+             RETURNING status",&[&attempt.job_id,&attempt.number,&reason]).await?;
         Ok(match row {
             Some(row) if row.get::<_, &str>(0) == "failed" => FailureUpdate::Failed,
             _ => FailureUpdate::Unchanged,
@@ -239,11 +248,12 @@ impl LongTermStore for PgStore {
 
     async fn commit(
         &self,
-        id: Uuid,
+        attempt: Attempt,
         request: Save,
         mut passages: Vec<Passage>,
         model: Option<&str>,
     ) -> Result<()> {
+        let id = attempt.job_id;
         let mut state = self.0.lock().await;
         ensure!(!passages.is_empty(), "Empty replacement");
         if let Some(checkpoint) = &state.checkpoint {
@@ -263,11 +273,13 @@ impl LongTermStore for PgStore {
                     ELSE $4::jsonb END, revision=$1,
                     tags=$5, valid_from=coalesce($6, now()), valid_until=$7,
                     recorded_at=now(), generation=j.generation
-                 FROM jobs j WHERE j.job_id=$1 AND j.status='running'
+                 FROM jobs j WHERE j.job_id=$1 AND j.status='running' AND j.attempt_count=$10
+                   AND j.owner_pid=pg_backend_pid() AND j.owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
                    AND d.document_id=j.document_id AND d.namespace=$8 AND d.source_id=$9
                    AND d.generation < j.generation
                    AND ((j.job_kind='direct_ingest' AND d.source_kind='direct_save')
-                     OR (j.job_kind='blackboard_consolidate' AND d.source_kind='blackboard_summary' AND j.sources IS NOT NULL))
+                     OR (j.job_kind='blackboard_consolidate' AND d.source_kind='blackboard_summary'
+                        AND d.revision IS NULL AND d.metadata->'sources'=j.sources))
                  RETURNING d.document_id, d.source_kind",
                 &[
                     &id,
@@ -279,6 +291,7 @@ impl LongTermStore for PgStore {
                     &request.valid_until,
                     &request.namespace,
                     &request.source_id,
+                    &attempt.number,
                 ],
             )
             .await?;
@@ -303,8 +316,9 @@ impl LongTermStore for PgStore {
                 passage_ids = (SELECT array_agg($2::text || ':' || position ORDER BY position)
                                FROM passages WHERE document_id = $3),
                 embedding_count = (SELECT count(embedding) FROM passages WHERE document_id = $3)
-             WHERE job_id = $1 AND status='running'",
-                &[&id, &request.source_id, &parent],
+             WHERE job_id = $1 AND status='running' AND attempt_count=$4
+               AND owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())",
+                &[&id, &request.source_id, &parent,&attempt.number],
             )
             .await?;
         ensure!(updated == 1, "Job cancelled before commit");

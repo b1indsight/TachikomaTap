@@ -38,7 +38,7 @@ async fn local_packages() -> anyhow::Result<()> {
         queue_capacity: 4,
         image_tokens: 280,
         max_new_tokens: 256,
-        rerank_tokens: 8192,
+        rerank_tokens: 256,
     })
     .await?;
     // The synchronous evaluation adapter must not create a second model set.
@@ -92,6 +92,29 @@ async fn local_packages() -> anyhow::Result<()> {
             frames: vec![vec![0; 96 * 96 * 3]; 4],
         },
     ];
+    // The real processor expands media placeholders and chat markers before
+    // reserving completion tokens. This input is below the byte ceiling.
+    let mut oversized = batch(vec![image.clone()]);
+    oversized.entries[0].0.content = "1 ".repeat(14_000);
+    assert!(matches!(
+        models.summarize_blackboard(oversized).await,
+        Err(ModelError::ContextLimit(_))
+    ));
+    let dense = "文🧭".repeat(900);
+    assert_eq!(
+        models
+            .rerank("diagram".into(), vec![dense.clone(), dense])
+            .await?
+            .len(),
+        2
+    );
+    assert!(matches!(
+        models.rerank("query ".repeat(500), vec!["x".into()]).await,
+        Err(ModelError::ContextLimit(_))
+    ));
+    eprintln!(
+        "Tokenizer boundaries passed for multimodal summary and 256-token listwise reranking"
+    );
     let mut batch = batch(media[1..].to_vec());
     let vector = models
         .embed_query(ModalityInput {

@@ -312,6 +312,28 @@ pub enum Search<'a> {
     Vector(&'a [f32], &'a str),
 }
 
+/// Compare the expected ordinal as well as the durable job ID on every write.
+#[derive(Debug, Clone, Copy)]
+pub struct Attempt {
+    pub job_id: Uuid,
+    pub number: i32,
+}
+
+impl Attempt {
+    pub fn first(job_id: Uuid) -> Self {
+        Self { job_id, number: 1 }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    Started,
+    /// PostgreSQL's clock still has time left on the previous backoff.
+    Wait(std::time::Duration),
+    /// Nothing was claimed. Never fail another running attempt on this path.
+    Inactive,
+}
+
 /// Only a confirmed transition allows the worker to skip reconciliation.
 pub enum FailureUpdate {
     Failed,
@@ -326,22 +348,24 @@ pub trait LongTermStore: Send + Sync {
     /// Reserve a scoped summary and record its immutable source revisions.
     async fn enqueue_summary(
         &self,
-        namespace: &str,
-        source_id: &str,
-        sources: &Value,
-    ) -> anyhow::Result<Job>;
+        source: &consolidation::SummarySource<'_>,
+    ) -> anyhow::Result<Uuid>;
     /// Schedule a new attempt only while the current attempt is running.
-    async fn retry(&self, id: Uuid, reason: &str, delay: std::time::Duration)
-    -> anyhow::Result<()>;
-    async fn begin(&self, id: Uuid) -> anyhow::Result<()>;
+    async fn retry(
+        &self,
+        attempt: Attempt,
+        reason: &str,
+        delay: std::time::Duration,
+    ) -> anyhow::Result<()>;
+    async fn begin(&self, attempt: Attempt) -> anyhow::Result<Start>;
     async fn commit(
         &self,
-        id: Uuid,
+        attempt: Attempt,
         request: Save,
         passages: Vec<Passage>,
         model: Option<&str>,
     ) -> anyhow::Result<()>;
-    async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<FailureUpdate>;
+    async fn fail(&self, attempt: Attempt, reason: &str) -> anyhow::Result<FailureUpdate>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
     /// Cancel pending writes and delete exactly one scoped source or document.
     async fn delete(&self, request: MemoryDelete) -> anyhow::Result<Deleted>;

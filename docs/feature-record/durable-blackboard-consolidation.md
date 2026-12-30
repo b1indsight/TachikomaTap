@@ -45,12 +45,18 @@ token thresholds, have the first client put a decision and the second flush it.
 - Exercise exact and one-byte-over text budgets with UTF-8 and allocated
   capacity. A single oversized item fails once. Check unrepresentable source
   fields, panic isolation, permit release, PCM samples and both video ranges.
-- Publish from a second connection with conflicting citations and compare
-  the retrieved block to the reserved revisions. Reject a v4 upgrade while
+- Reject publication and retry takeover from a second connection. Fence
+  attempt transitions by backend identity, ordinal and database time.
+  Compare the retrieved block to the reserved revisions even when the
+  owner supplies conflicting metadata. Reject inconsistent bindings and
+  reuse a successful receipt for the same immutable snapshot. Reject a v4 upgrade while
   a v3 writer is active. Verify rollback, retry and concurrent v4 opens.
 - Block a direct reservation, a receipt and a synchronous model call
   independently. Check cancellation, continued ingestion, bounded shutdown
-  and recovery. Confirm a long listwise pool preserves every trace ID.
+  and recovery. Track dispatched work through native completion. Verify
+  formatted context limits with local tokenizers. Split oversized summary
+  groups at entry boundaries. Keep the whole query and every trace ID
+  when shortening candidate excerpts for one listwise pass.
 
 ### Cross-module interface and behavior
 

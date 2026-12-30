@@ -105,8 +105,11 @@ paths pin the local modeling code and config hashes and reject a local
 Qwen turn delimiters, end-of-text tokens and Jina embedding markers in the
 query or any candidate before formatting the prompt. The full path uses
 that revision's prompt and marker positions, checks the formatted token
-count and obtains cosine scores from one listwise forward pass. Split
-oversized batches at the caller or narrow the candidate set.
+count against `rerank_tokens` and obtains cosine scores from one listwise
+forward pass. On overflow, halve Unicode candidate prefixes and measure
+the new prompt with the same tokenizer. Keep the full query, list order
+and markers. Stop when the prompt fits or each candidate is down to one
+nonblank character. Report a context error if that minimum cannot fit.
 
 ### C. Local instruct generation
 
@@ -114,7 +117,9 @@ A configured Transformers Gemma 4 instruct checkpoint with vision, audio
 and a chat template processes attachments directly. The runtime rejects
 tokenizer control strings in user-supplied text before rendering the chat
 template, including in entry fields and caption hints. It reserves
-space for the configured completion in the context window, requests greedy
+space for the configured completion after counting the formatted prompt
+with expanded media placeholders. Overflow raises `ContextLimit` across
+the Python and Rust boundary. A fitting request uses greedy
 generation, decodes only new tokens and validates a single JSON object
 (optionally fenced as JSON). Unknown fields, blank required text and invalid
 tags fail the operation. For summaries, the model supplies only the title,
@@ -215,7 +220,12 @@ before marking pending jobs failed. Startup checks owner liveness again.
 
 Synchronous text embedding and reranking can continue inside a blocking
 thread after cancellation. Each call retains its model reference until it
-exits. Shutdown uses the remaining cleanup time to wait for these calls.
+exits. FullModels creates a daemon view on the same scheduler and weights.
+A queued cancellation drops its guard immediately. A dispatched operation
+holds the guard through native return or panic even when the reply is
+abandoned. The last scheduler handle also tracks model destruction and
+release of the process slot. Other users can keep their own handles open.
+Shutdown uses the remaining cleanup time to wait for the daemon's work.
 It reports incomplete shutdown if inference is still running or database
 cleanup failed. Callers keep ownership of any shared model handles.
 A new local model load can remain busy until the old call and all other

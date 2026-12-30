@@ -1,5 +1,6 @@
 //! Real PostgreSQL and independent Streamable HTTP clients, with controlled inference.
 mod lifecycle;
+mod ownership;
 mod regressions;
 use super::{Client, Cluster, Daemon};
 use anyhow::Result;
@@ -137,6 +138,14 @@ impl ModelRuntime for Models {
             return Err(ModelError::Invalid("fixture summary overflow".into()));
         }
         let (entry, parts) = &batch.entries[0];
+        if batch
+            .entries
+            .iter()
+            .any(|(e, _)| e.content == "single overflow")
+            || (batch.entries.len() > 1 && entry.content.starts_with("split "))
+        {
+            return Err(ModelError::ContextLimit("fixture formatted input".into()));
+        }
         match entry.content.as_str() {
             "pause metric" => {
                 self.started.notify_one();

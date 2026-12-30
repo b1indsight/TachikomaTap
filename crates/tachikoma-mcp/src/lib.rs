@@ -320,7 +320,7 @@ pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
     handlers: watch::Sender<bool>,
-    blocking: Option<tachikoma_rag::BlockingCalls>,
+    blocking: tachikoma_core::models::BlockingCalls,
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
     store: Arc<PgStore>,
@@ -415,14 +415,17 @@ impl Daemon {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let store = Arc::new(store);
-        let (board, memory, consolidation, workers) = match mode {
+        let (board, memory, consolidation, workers, blocking) = match mode {
             Mode::Text(models, _) => {
                 let board = Arc::new(Blackboard::default());
                 let (memory, writer) =
                     Memory::with_chunking(board.clone(), store.clone(), models, chunking);
-                (board, memory, None, vec![writer])
+                let calls = memory.blocking_calls().unwrap_or_default();
+                (board, memory, None, vec![writer], calls)
             }
             Mode::Runtime(models, originals, policy) => {
+                let calls = tachikoma_core::models::BlockingCalls::default();
+                let models = models.tracked(calls.clone()).unwrap_or(models);
                 let (board, wakes) = Blackboard::with_consolidation(Default::default(), policy);
                 let board = Arc::new(board);
                 let (memory, writer) =
@@ -435,10 +438,9 @@ impl Daemon {
                     originals,
                     chunking,
                 );
-                (board, memory, Some(worker), vec![writer, scanner])
+                (board, memory, Some(worker), vec![writer, scanner], calls)
             }
         };
-        let blocking = memory.blocking_calls();
         let (handlers, shutdown) = watch::channel(false);
         let tools = Arc::new(Tools {
             shutdown,
@@ -521,13 +523,11 @@ impl Daemon {
                 error?;
             }
         }
-        if let Some(calls) = self.blocking {
-            tokio::time::timeout_at(deadline, calls.drained())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("Shutdown incomplete: blocking inference still running")
-                })?;
-        }
+        tokio::time::timeout_at(deadline, self.blocking.drained())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Shutdown incomplete: blocking inference still running")
+            })?;
         if let Some(directory) = self.temporary {
             tokio::task::spawn_blocking(move || directory.close()).await??;
         }
