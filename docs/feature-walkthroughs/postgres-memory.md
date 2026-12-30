@@ -160,8 +160,12 @@ for the exact calls and failure cases.
 Try the same save with a 1,025-byte title, an explicit span ending beyond
 the content, or a past `valid_until` without a start. Each returns
 `INVALID_INPUT` with no new job or original. Supplying an earlier explicit
-`valid_from` allows the historical interval. If the document fits until
-generated captions arrive, a later budget failure appears on the job.
+`valid_from` allows a historical interval if the timestamps remain distinct
+in PostgreSQL. Try `1999-12-31T23:59:59.999999900Z` through
+`2000-01-01T00:00:00.000000100Z`. Expect rejection because both map to
+the same microsecond. Moving the start to `1999-12-31T23:59:59.999999Z`
+allows the save. If a deadline passes after admission or the generated
+captions exhaust the preparation budget, the job reports the failure.
 The previously committed revision stays searchable.
 
 Restart with the same database, model ID and blob root. The media child

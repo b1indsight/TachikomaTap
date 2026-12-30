@@ -156,30 +156,60 @@ async fn png_and_invalid_save_fields_never_reach_the_worker() -> Result<()> {
     title["title"] = json!("x".repeat(1025));
     let mut heading = save(vec![image()]);
     heading["content"] = json!(format!("# {}", "x".repeat(1025)));
-    let mut invalid = vec![expired.clone(), title, heading];
-    for spans in [
-        json!([{"end":999,"metadata":{}}]),
-        json!([{"end":1,"metadata":{}}]),
-        json!([{"end":3,"metadata":{}}]),
-        json!([{"end":7,"metadata":{}}]),
-        json!([{"end":3,"metadata":{}},{"end":4,"metadata":{}}]),
-        json!([{"end":4,"metadata":{}},{"end":8,"metadata":{}}]),
-        json!([{"end":8,"metadata":{},"heading_path":" "}]),
-        json!([{"end":8,"metadata":{},"heading_path":"x".repeat(4097)}]),
-        json!([{"end":8,"metadata":{},"overlap_prefix_len":1}]),
-        json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":1}]),
-        json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":2}]),
+    let mut invalid = vec![
+        (expired.clone(), "Invalid validity interval"),
+        (title, "Title exceeds 1024-byte budget"),
+        (heading, "Markdown heading exceeds 1024-byte budget"),
+    ];
+    for (spans, reason) in [
+        (
+            json!([{"end":999,"metadata":{}}]),
+            "Invalid speech boundary",
+        ),
+        (json!([{"end":1,"metadata":{}}]), "Invalid speech boundary"),
+        (json!([{"end":3,"metadata":{}}]), "Unindexed trailing text"),
+        (
+            json!([{"end":7,"metadata":{}}]),
+            "Expected newline between passages",
+        ),
+        (
+            json!([{"end":3,"metadata":{}},{"end":4,"metadata":{}}]),
+            "Empty passage",
+        ),
+        (
+            json!([{"end":4,"metadata":{}},{"end":8,"metadata":{}}]),
+            "Expected newline between passages",
+        ),
+        (
+            json!([{"end":8,"metadata":{},"heading_path":" "}]),
+            "Empty heading path",
+        ),
+        (
+            json!([{"end":8,"metadata":{},"heading_path":"x".repeat(4097)}]),
+            "Heading path exceeds 4096-byte budget",
+        ),
+        (
+            json!([{"end":8,"metadata":{},"overlap_prefix_len":1}]),
+            "Overlap must match the previous passage",
+        ),
+        (
+            json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":1}]),
+            "Overlap must match the previous passage",
+        ),
+        (
+            json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":2}]),
+            "Overlap must leave new text",
+        ),
     ] {
         let mut req = save(vec![image()]);
         req["content"] = json!("月\n星a");
         req["spans"] = spans;
-        invalid.push(req);
+        invalid.push((req, reason));
     }
-    for request in invalid {
-        assert_eq!(
-            client.rejection("memory_save", request).await?["code"],
-            "INVALID_INPUT"
-        );
+    for (request, reason) in invalid {
+        let error = client.rejection("memory_save", request).await?;
+        assert_eq!(error["code"], "INVALID_INPUT");
+        assert_eq!(error["message"], reason);
     }
     assert_eq!(models.calls.load(SeqCst), before);
     assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
@@ -262,10 +292,9 @@ async fn combined_document_budget() -> Result<()> {
         // the shortest possible captions, so no job should be created.
         let mut impossible = document(false);
         impossible["attachments"] = json!([image(), image(), image()]);
-        assert_eq!(
-            client.rejection("memory_save", impossible).await?["code"],
-            "INVALID_INPUT"
-        );
+        let rejected = client.rejection("memory_save", impossible).await?;
+        assert_eq!(rejected["code"], "INVALID_INPUT");
+        assert_eq!(rejected["message"], "Passage allocation budget exceeded");
         assert_eq!(models.calls.load(SeqCst), 0);
         assert_eq!(root.path().read_dir()?.count(), 0);
         let job = client.save_document(document(false)).await?;
@@ -391,6 +420,179 @@ async fn passive_png_round_trip_and_model_rejection() -> Result<()> {
     assert_eq!(models.calls.load(SeqCst), 0);
     assert_eq!(root.path().read_dir()?.count(), 1);
     db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.jobs) THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn typed_intervals_and_model_text_boundaries() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        tachikoma_mcp::Chunking::new(50000, 40000, 0)?,
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let interval = |start: &str, end: &str| {
+        let mut request = save(vec![image()]);
+        request["valid_from"] = json!(start);
+        request["valid_until"] = json!(end);
+        request
+    };
+    // postgres-types truncates signed microseconds relative to 2000.
+    let before = "1999-12-31T23:59:59.999999900Z";
+    let after = "2000-01-01T00:00:00.000000100Z";
+    for request in [
+        interval(before, after),
+        interval(after, "2000-01-01T00:00:00.000000999Z"),
+    ] {
+        assert_eq!(
+            client.rejection("memory_save", request).await?["code"],
+            "INVALID_INPUT"
+        );
+    }
+    let text = |explicit: bool, extra: bool| {
+        let mut request = save(vec![image()]);
+        let body = format!("{}{}", "月".repeat(10922), if extra { "xy" } else { "x" });
+        request["title"] = json!("A");
+        if explicit {
+            request["title"] = json!("Longer");
+            request["spans"] = json!([{"end":body.len(),"heading_path":"B","metadata":{}}]);
+        }
+        request["content"] = json!(body);
+        request
+    };
+    for explicit in [true, false] {
+        let error = client
+            .rejection("memory_save", text(explicit, true))
+            .await?;
+        assert_eq!(error["code"], "INVALID_INPUT");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("model text byte limit"),
+            "{error}"
+        );
+    }
+    assert_eq!(models.calls.load(SeqCst), 0);
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.jobs) THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
+    client
+        .save_document(interval("1999-12-31T23:59:59.999999000Z", before))
+        .await?;
+    for explicit in [true, false] {
+        client.save_document(text(explicit, false)).await?;
+    }
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn recording_clock_before_publication_and_at_replacement() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    // Change name resolution only in this daemon's private test session.
+    // A seed reservation installs the clock for subsequent statements.
+    db.sql("CREATE FUNCTION shakespeare_demo.set_path() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM set_config('search_path','shakespeare_demo,pg_catalog',false); RETURN NEW; END $$;
+            CREATE TRIGGER install_clock AFTER INSERT ON shakespeare_demo.jobs
+                FOR EACH ROW EXECUTE FUNCTION shakespeare_demo.set_path()")?;
+    let old = client.save_document(save(vec![])).await?;
+    let before = models.calls.load(SeqCst);
+    let clock = |time: &str| {
+        db.sql(&format!("CREATE OR REPLACE FUNCTION shakespeare_demo.now() RETURNS timestamptz LANGUAGE SQL AS $$ SELECT '{time}T00:00:00Z'::timestamptz $$"))
+    };
+    clock("2200-01-01")?;
+    let mut request = save(vec![image()]);
+    request["valid_until"] = json!("2100-01-01T00:00:00Z");
+    assert_eq!(
+        client.rejection("memory_save", request.clone()).await?["code"],
+        "INVALID_INPUT"
+    );
+    db.sql("CREATE OR REPLACE FUNCTION shakespeare_demo.now() RETURNS timestamptz LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'clock unavailable'; END $$")?;
+    assert_eq!(
+        client.rejection("memory_save", request.clone()).await?["code"],
+        "STORAGE_ERROR"
+    );
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    assert_eq!(models.calls.load(SeqCst), before);
+    db.sql("DO $$ BEGIN IF (SELECT count(*) FROM shakespeare_demo.jobs)<>1 THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
+
+    clock("1990-01-01")?;
+    request["valid_until"] = json!("2000-01-01T00:00:00Z");
+    models.pause.store(true, SeqCst);
+    let receipt = client.call("memory_save", request).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), models.started.notified()).await?;
+    clock("2000-01-01")?;
+    models.resume.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let job = client
+                .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
+                .await?;
+            if job["status"] == "failed" {
+                break;
+            }
+            assert_eq!(job["status"], "running");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    db.sql(&format!("DO $$ BEGIN IF (SELECT revision FROM shakespeare_demo.documents) IS DISTINCT FROM '{}'::uuid THEN RAISE EXCEPTION 'replaced old revision'; END IF; END $$",old["job_id"].as_str().unwrap()))?;
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+// A blocked caption pins the writer while sixteen waiting saves fill its
+// queue. A bad layout must never enter a blocking worker in this state.
+#[tokio::test]
+async fn writer_saturation_precedes_layout() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    models.pause.store(true, SeqCst);
+    client.call("memory_save", save(vec![image()])).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), models.started.notified()).await?;
+    for _ in 0..16 {
+        client.call("memory_save", save(vec![])).await?;
+    }
+    let mut request = save(vec![image()]);
+    request["spans"] = json!([{"end":999,"metadata":{}}]);
+    assert_eq!(
+        client.rejection("memory_save", request).await?["code"],
+        "JOB_QUEUE_SATURATED"
+    );
+    models.resume.notify_one();
     client.close().await?;
     daemon.stop().await?;
     db.stop()

@@ -148,7 +148,7 @@ source (unrepresentable data, index size or source kind conflict) leaves
 the captured versions available only for manual flush. This also covers
 boards populated outside MCP. No job exists until reservation commits.
 
-Each attempt resolves originals through `ModelMedia`. Images retain their
+Each attempt resolves originals through `MediaResolver`. Images retain their
 encoded bytes. The media adapter reuses its WAV and YUV4MPEG parsers for
 normalized interleaved PCM and RGB8 frames. Model limits can reject a
 valid original. Process one media-bearing entry or up to 32 adjacent text
@@ -167,7 +167,12 @@ The runtime schedules summary generation and its document batches at background
 priority. Each of the two model stages has a ten-minute deadline. No board
 lock or database transaction spans inference.
 
-A failed attempt records a diagnostic and `retry_at` in `retry_pending`.
+Invalid, unsupported or oversized originals fail the job on the first
+resolution error. The captured revision stays readable and eligible for
+manual flush. A new revision can trigger consolidation automatically.
+Busy workers and storage errors remain retryable.
+
+A retryable failure records a diagnostic and `retry_at` in `retry_pending`.
 Back off for 250 ms and then 500 ms, retaining the same claim and job.
 PostgreSQL checks the owning backend PID and start time, expected attempt
 number and current job state on each transition. A retry can start only
@@ -254,8 +259,12 @@ shorter configured limits.
 
 The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
 ordered ingestion and reconciliation. Each save takes one of 16 write slots
-before reserving the document by namespace and source. Disconnecting the
-caller leaves the handoff with the worker. Up to 16 receipts can reconcile
+after basic field checks. Attachment saves validate the batch and run the
+full layout on a blocking worker before publishing originals. The layout
+holds the slot and media permit even if the caller disconnects. Shutdown
+waits for outstanding blocking work within its drain deadline.
+After handoff the worker owns the database reservation by namespace and
+source and completes accepted work even if the client disconnects. Up to 16 receipts can reconcile
 concurrently without replaying inference. A filled reconciliation stage
 eventually applies backpressure to the same write queue. The payload stays
 in memory. Startup fails abandoned jobs by checking the owning
@@ -314,7 +323,9 @@ It excludes request metadata, allocator overhead and model workspace.
 Before publishing an attachment or reserving a job, the
 [save path](../../crates/tachikoma-rag/src/ingest.rs) runs the same layout
 checks on the input text and charges the minimum possible media cost
-including a one-byte caption per original. The queue stores only the request
+including a one-byte caption per original. Each text child must fit the
+32,768-byte encoder limit with its actual heading path and overlapping text.
+Native inputs carry no heading or caption. The queue stores only the request
 and original handles. The worker rebuilds the layout and charges actual
 caption lengths. A budget failure that depends on model output fails the
 job before replacement. Text-only layout failures keep their existing

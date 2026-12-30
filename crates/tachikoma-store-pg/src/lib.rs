@@ -162,6 +162,23 @@ fn block(row: Row) -> Block {
 
 #[async_trait]
 impl LongTermStore for PgStore {
+    async fn valid_interval(
+        &self,
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let state = self.state.lock().await;
+        ensure!(!state.closing, "Daemon shutting down");
+        let row = state
+            .client
+            .query_one(
+                "SELECT coalesce($1::timestamptz, now()) < $2::timestamptz",
+                &[&start, &end],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     async fn owner_lost(&self) {
         self.connection.closed().await;
     }

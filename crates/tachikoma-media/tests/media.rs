@@ -4,7 +4,7 @@ use std::{fs, io::Cursor, os::unix::fs::symlink};
 use tachikoma_core::media::{
     AttachmentInput, MAX_BLOB_BYTES,
     MediaError::{self, *},
-    MediaStore, ModelMedia,
+    MediaResolver, MediaStore, ModelMedia,
 };
 use tachikoma_media::{INLINE_BYTES, LocalMedia, StorageLimits};
 

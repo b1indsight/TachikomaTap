@@ -58,16 +58,8 @@ pub(super) fn document(request: &Save) -> Result<(), MemoryError> {
     {
         return Err(InvalidInput("Document fields cannot contain U+0000"));
     }
-    // For attachment saves reject a known expired default before publication.
-    // SQL still checks deadlines that expire during processing. Text-only
-    // saves keep their existing default-start check at commit.
-    let invalid_interval = match (request.valid_from, request.valid_until) {
-        (Some(start), Some(end)) => start >= end,
-        (None, Some(end)) if !request.attachments.is_empty() => end <= chrono::Utc::now(),
-        _ => false,
-    };
-    if request.tags.iter().any(|tag| tag.trim().is_empty()) || invalid_interval {
-        return Err(InvalidInput("Invalid tags or validity interval"));
+    if request.tags.iter().any(|tag| tag.trim().is_empty()) {
+        return Err(InvalidInput("Invalid tags"));
     }
     Ok(())
 }

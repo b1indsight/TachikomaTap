@@ -259,8 +259,13 @@ holders have released the model.
 The start defaults to recording time. An explicit start must precede the
 end, including for historical intervals. When a save has attachments but
 no explicit start, an already expired end returns `INVALID_INPUT` before
-publication. PostgreSQL checks the actual recording time at commit, so
-a deadline can still expire while a job is queued. Validity is provenance
+publication. `LongTermStore::valid_interval` uses the same typed timestamp
+parameters and PostgreSQL clock as replacement. The driver converts each
+instant to whole microseconds relative to 2000-01-01 UTC. Two endpoints
+that coincide at this precision fail the strict comparison. Omitting the
+end skips the interval query. The statement releases the connection before
+blob publication. PostgreSQL checks the actual recording time again at
+commit, so a deadline can still expire during inference. Validity is provenance
 for future temporal retrieval and does not exclude results. Long-term hits expose
 `agent_id`, `source`, `tags`, validity and `recorded_at` separately from
 merged document and passage metadata. They also report parent ID, parent

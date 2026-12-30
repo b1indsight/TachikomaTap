@@ -13,7 +13,7 @@ use tachikoma_core::{
         Capture, CaptureError, ConsolidationSource, Flush, RejectedSource, SummaryBatch,
         SummarySource,
     },
-    media::ModelMedia,
+    media::{MediaError, MediaResolver},
     models::{DocumentSource, ModelError, ModelRuntime},
 };
 use tokio::{
@@ -46,7 +46,7 @@ pub struct ConsolidationWorker {
 struct Pipeline {
     store: Arc<dyn LongTermStore>,
     models: Arc<dyn ModelRuntime>,
-    media: Arc<dyn ModelMedia>,
+    media: Arc<dyn MediaResolver>,
     chunks: Chunking,
 }
 
@@ -57,7 +57,7 @@ impl ConsolidationWorker {
         wakes: mpsc::Receiver<()>,
         store: Arc<dyn LongTermStore>,
         models: Arc<dyn ModelRuntime>,
-        media: Arc<dyn ModelMedia>,
+        media: Arc<dyn MediaResolver>,
         chunks: Chunking,
     ) -> (Self, JoinHandle<()>) {
         Self::start_until(
@@ -78,7 +78,7 @@ impl ConsolidationWorker {
         mut wakes: mpsc::Receiver<()>,
         store: Arc<dyn LongTermStore>,
         models: Arc<dyn ModelRuntime>,
-        media: Arc<dyn ModelMedia>,
+        media: Arc<dyn MediaResolver>,
         chunks: Chunking,
         force_stop: impl Future<Output = ()> + Send + 'static,
     ) -> (Self, JoinHandle<()>) {
@@ -246,7 +246,7 @@ impl Pipeline {
             )
             .await
             .context("Summary timed out")??;
-            let encoder = Inference::Runtime(self.models.clone(), self.media.clone());
+            let encoder = Inference::Runtime(self.models.clone(), None);
             ingest::ingest(
                 self.store.as_ref(),
                 Some(&encoder),
@@ -267,6 +267,14 @@ impl Pipeline {
             return jobs::Outcome::Committed;
         };
         let permanent = error.is::<super::inference::OversizedText>()
+            || matches!(
+                error.downcast_ref::<MediaError>(),
+                Some(
+                    MediaError::InvalidInput
+                        | MediaError::TooLarge { .. }
+                        | MediaError::Unsupported
+                )
+            )
             || matches!(
                 error.downcast_ref::<ModelError>(),
                 Some(ModelError::ContextLimit(_) | ModelError::Invalid(_))

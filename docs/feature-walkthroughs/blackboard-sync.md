@@ -74,10 +74,18 @@ let daemon = Daemon::with_media(database, media.clone()).await?;
    from other Rust callers. Await `MediaStore::validate` with a namespace
    and inputs. Inspect `batch.originals()` and await `batch.publish()` before
    passing handles to a writer. Storage-only adapters implement just these
-   operations on `ValidatedBatch`. For inference, use `ModelMedia::validate_model`
-   and then `ModelBatch::into_query` or `ModelBatch::publish_documents`.
+   operations on `ValidatedBatch`. Use a `MediaResolver` with
+   `ConsolidationWorker::start` to resolve live handles. The full
+   `Daemon::with_runtime` constructor requires a `ModelMedia` adapter such
+   as `LocalMedia`. It must also implement `ModelMedia::validate_model`
+   to admit inputs for `ModelBatch::into_query` or `ModelBatch::publish_documents`.
    A PNG with a comment that expands to 2 MiB can round-trip as a live note
-   while its URI exceeds the 1 MiB model metadata budget.
+   while its URI exceeds the 1 MiB model metadata budget. Flush the note
+   and poll the job. Expect one failed attempt with `png_metadata`.
+   Sync still shows the original. A manual flush can retry the same version.
+   Replace the attachment to let a new revision succeed. The
+   [retry test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/regressions.rs)
+   also holds both media workers to exercise recovery from `Busy`.
    For each snapshot entry, await `media.read(namespace, handle, max_bytes)`
    with `MediaStore` in scope. The result contains the original bytes.
    The [storage tests](../../crates/tachikoma-media/tests/media.rs) cover

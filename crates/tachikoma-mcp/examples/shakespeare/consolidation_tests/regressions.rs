@@ -392,3 +392,65 @@ async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
     daemon.stop().await?;
     db.stop()
 }
+
+#[tokio::test]
+async fn summary_media_retry_classification() -> Result<()> {
+    use tachikoma_core::media::MediaStore;
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
+    let models = Arc::new(Models::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        media.clone(),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/png-metadata.json"))?;
+    let mut note = put("metric");
+    note["attachments"] = json!([{"mime_type":"image/png","base64":fixtures["large"]["one_over"]}]);
+    client.call("blackboard_put", note.clone()).await?;
+    for _ in 0..2 {
+        let receipt = client.call("blackboard_flush", flush()).await?;
+        let job = wait(&client, &receipt, "failed").await?;
+        assert_eq!(job["attempt_count"], 1);
+        assert!(
+            job["error"].as_str().unwrap().contains("png_metadata"),
+            "{job}"
+        );
+        assert_eq!(
+            client.sync("s", 0).await?["entries"][0]["content"],
+            "metric"
+        );
+    }
+    assert_eq!(models.calls.load(Ordering::SeqCst), 0);
+    note["expected_version"] = json!(1);
+    note["attachments"][0]["base64"] = fixtures["valid"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    client.call("blackboard_put", note.clone()).await?;
+    let hold = || {
+        media.validate(
+            "shakespeare",
+            serde_json::from_value(note["attachments"].clone()).unwrap(),
+        )
+    };
+    let permits = [hold().await.unwrap(), hold().await.unwrap()];
+    let receipt = client.call("blackboard_flush", flush()).await?;
+    let retry = wait(&client, &receipt, "retry_pending").await?;
+    assert!(retry["error"].as_str().unwrap().contains("Busy"), "{retry}");
+    drop(permits);
+    let job = wait(&client, &receipt, "succeeded").await?;
+    assert_eq!(job["attempt_count"], 2);
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}

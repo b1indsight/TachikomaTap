@@ -55,8 +55,10 @@ the last owner releases them.
 [RAG](../architecture/memory-and-rag.md) preserves text chunking, adds one
 separate parent and child per original and calls the runtime for unprefixed
 native embeddings and Markdown descriptions. All children share one document
-preparation budget. Attachment saves check the text layout and minimum
-media cost before publication. The worker charges actual caption sizes.
+preparation budget. Attachment saves use bounded blocking work to check
+the text layout, each encoder input and minimum media cost before
+publication. The recording backend checks bounded validity intervals
+using its own clock and precision. The worker charges actual caption sizes.
 Media headings and captions feed BM25. Captions also
 support reranking. Query media supplies the dense input even with companion text.
 Only a usable surrogate enables lexical search and text reranking. A failed

@@ -360,6 +360,14 @@ pub enum FailureUpdate {
 /// and its terminal job state atomically.
 #[async_trait]
 pub trait LongTermStore: Send + Sync {
+    /// Compare at write precision using the recording backend's default start.
+    /// Replacement must still validate the interval at commit.
+    async fn valid_interval(
+        &self,
+        start: Option<DateTime<Utc>>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<bool>;
+
     /// Resolves only when this owner can never again read or advance its jobs.
     /// Transient write errors and unknown commit outcomes do not signal loss.
     async fn owner_lost(&self) {

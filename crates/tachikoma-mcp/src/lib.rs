@@ -332,7 +332,7 @@ pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
     handlers: watch::Sender<bool>,
-    blocking: tachikoma_core::models::BlockingCalls,
+    blocking: [tachikoma_core::models::BlockingCalls; 2],
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
     abort_writer: tokio::task::AbortHandle,
@@ -434,7 +434,7 @@ impl Daemon {
                 let board = Arc::new(Blackboard::default());
                 let (memory, writer) =
                     Memory::with_chunking(board.clone(), store.clone(), models, chunking);
-                let calls = memory.blocking_calls().unwrap_or_default();
+                let calls = Default::default();
                 (board, memory, None, writer, None, calls)
             }
             Mode::Runtime(models, originals, policy) => {
@@ -461,6 +461,7 @@ impl Daemon {
                 (board, memory, Some(worker), writer, Some(scanner), calls)
             }
         };
+        let blocking = [blocking, memory.blocking_calls().unwrap_or_default()];
         let abort_writer = writer.abort_handle();
         let workers = std::iter::once(writer).chain(scanner).collect();
         let tools = Arc::new(Tools {
@@ -565,11 +566,15 @@ impl Daemon {
                     "Shutdown incomplete: database connection close or unlock unconfirmed"
                 )
             })??;
-        tokio::time::timeout_at(deadline, self.blocking.drained())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Shutdown incomplete: blocking inference still running")
-            })?;
+        for calls in self.blocking {
+            tokio::time::timeout_at(deadline, calls.drained())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Shutdown incomplete: blocking inference or document layout still running"
+                    )
+                })?;
+        }
         if let Some(directory) = self.temporary {
             tokio::task::spawn_blocking(move || directory.close()).await??;
         }

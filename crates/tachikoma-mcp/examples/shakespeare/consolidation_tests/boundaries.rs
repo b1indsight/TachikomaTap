@@ -4,7 +4,7 @@ use tachikoma_blackboard::Blackboard;
 use tachikoma_core::{
     BlackboardStore, LongTermStore, Put,
     consolidation::{Capture, CaptureError, ConsolidationSource, Snapshot, SummaryBatch},
-    media::{Attachment, AttachmentInput, MediaError, MediaStore, ModelMedia, ValidatedBatch},
+    media::{Attachment, MediaError, MediaResolver},
 };
 use tachikoma_rag::{ConsolidationWorker, Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
@@ -14,21 +14,7 @@ use tokio::sync::mpsc;
 struct Reads(AtomicUsize);
 
 #[async_trait::async_trait]
-impl MediaStore for Reads {
-    async fn validate(
-        &self,
-        _: &str,
-        _: Vec<AttachmentInput>,
-    ) -> Result<Box<dyn ValidatedBatch>, MediaError> {
-        unreachable!()
-    }
-    async fn read(&self, _: &str, _: &Attachment, _: usize) -> Result<Vec<u8>, MediaError> {
-        unreachable!()
-    }
-}
-
-#[async_trait::async_trait]
-impl ModelMedia for Reads {
+impl MediaResolver for Reads {
     async fn resolve(
         &self,
         namespace: &str,
@@ -205,11 +191,12 @@ async fn lost_owner_releases_claim_and_standalone_workers_drain() -> Result<()> 
     let board = Arc::new(board);
     let direct_models = Arc::new(Models::default());
     let summary_models = Arc::new(Models::default());
+    let root = tempfile::tempdir()?;
     let (memory, writer) = Memory::with_runtime(
         board.clone(),
         store.clone(),
         direct_models.clone(),
-        Arc::new(Reads::default()),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
         Default::default(),
     );
     let (worker, scanner) = ConsolidationWorker::start(

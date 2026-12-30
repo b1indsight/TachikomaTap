@@ -3,7 +3,7 @@ use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use futures_util::{FutureExt, StreamExt, stream};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
-    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, media::ModelBatch,
+    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, models::BlockingCalls,
     models::DocumentSource,
 };
 use tokio::{
@@ -110,20 +110,76 @@ impl Queue {
             worker,
         )
     }
+}
 
-    pub async fn save(
-        &self,
-        request: Save,
-        batch: Option<Box<dyn ModelBatch>>,
-    ) -> Result<Job, MemoryError> {
-        // Every reservation owns a write slot before it reaches the database.
+/// Keep the slot and shutdown guard inside the blocking task. Aborting the
+/// HTTP future cannot return either while a layout is still being built.
+async fn preflight<T: Send + 'static>(
+    calls: &BlockingCalls,
+    slot: mpsc::OwnedPermit<Work>,
+    check: impl FnOnce() -> Result<T, MemoryError> + Send + 'static,
+) -> Result<(mpsc::OwnedPermit<Work>, T), MemoryError> {
+    let guard = calls.track();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        Ok((slot, check()?))
+    })
+    .await
+    .map_err(|error| MemoryError::Inference(error.into()))?
+}
+
+impl super::Memory {
+    /// Hold one writer slot from admission through durable reservation.
+    pub async fn save(&self, mut request: Save) -> Result<Job, MemoryError> {
+        super::validation::document(&request)?;
         let slot = self
+            .queue
             .writes
             .clone()
             .try_reserve_owned()
             .map_err(MemoryError::admission)?;
-        // Admission cannot strand files on queue saturation. The adapter checks
-        // the whole batch against model limits before writing any original.
+        let (slot, request, batch) = if request.attachments.is_empty() {
+            (slot, request, None)
+        } else {
+            let Some(Inference::Runtime(_, Some(media))) = self.models.as_ref() else {
+                return Err(MemoryError::InvalidInput(
+                    "Attachments require a full local runtime",
+                ));
+            };
+            let batch = media
+                .validate_model(&request.namespace, std::mem::take(&mut request.attachments))
+                .await
+                .map_err(MemoryError::Media)?;
+            let config = self.chunking;
+            let (slot, (request, batch)) = preflight(&self.preflights, slot, move || {
+                batch.check_documents().map_err(MemoryError::Media)?;
+                ingest::preflight(&request, config, batch.originals().len()).map_err(|error| {
+                    // Expose only literal layout diagnostics, never input or adapter data.
+                    MemoryError::InvalidInput(
+                        error
+                            .downcast_ref::<&'static str>()
+                            .copied()
+                            .unwrap_or("Invalid document layout"),
+                    )
+                })?;
+                Ok((request, batch))
+            })
+            .await?;
+            (slot, request, Some(batch))
+        };
+
+        // The database clock can differ from this process's. Preserve the
+        // text-only default-start contract, which checks at commit.
+        if let Some(end) = request.valid_until
+            && (batch.is_some() || request.valid_from.is_some())
+            && !self
+                .store
+                .valid_interval(request.valid_from, end)
+                .await
+                .map_err(MemoryError::Store)?
+        {
+            return Err(MemoryError::InvalidInput("Invalid validity interval"));
+        }
         let originals = match batch {
             Some(batch) => batch
                 .publish_documents()
@@ -133,7 +189,8 @@ impl Queue {
         };
         let document = ingest::Document { request, originals };
         let (reply, receipt) = oneshot::channel();
-        self.reservations
+        self.queue
+            .reservations
             .try_send(Reservation {
                 document,
                 slot,
@@ -142,4 +199,43 @@ impl Queue {
             .map_err(MemoryError::admission)?;
         receipt.await.map_err(|e| MemoryError::Store(e.into()))?
     }
+}
+
+#[tokio::test]
+async fn cancelled_layout_stays_admitted_until_it_exits() {
+    use tokio::time::{Duration, timeout};
+    let calls = BlockingCalls::default();
+    let (writes, _reader) = mpsc::channel(1);
+    let slot = writes.clone().try_reserve_owned().unwrap();
+    let (started, running) = oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let worker_calls = calls.clone();
+    let request = tokio::spawn(async move {
+        preflight(&worker_calls, slot, move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    running.await.unwrap();
+    request.abort();
+    assert!(matches!(request.await, Err(e) if e.is_cancelled()));
+    assert!(matches!(
+        writes.try_reserve(),
+        Err(mpsc::error::TrySendError::Full(_))
+    ));
+    assert!(
+        timeout(Duration::from_millis(20), calls.drained())
+            .await
+            .is_err()
+    );
+    resume.send(()).unwrap();
+    timeout(Duration::from_secs(2), calls.drained())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), writes.reserve())
+        .await
+        .unwrap()
+        .unwrap();
 }

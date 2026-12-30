@@ -76,7 +76,7 @@ pub(super) async fn prepare(
     query: &mut Query,
 ) -> Result<Vec<ModalityPart>, MemoryError> {
     use MemoryError::{InvalidRoute, Media};
-    let Some(Inference::Runtime(runtime, media)) = models else {
+    let Some(Inference::Runtime(runtime, Some(media))) = models else {
         return Err(InvalidRoute("Media queries require a full local runtime"));
     };
     if !matches!(

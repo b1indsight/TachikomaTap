@@ -12,7 +12,10 @@ const TOKEN_BYTES_PER_INPUT_BYTE: usize = 32;
 /// Preflight both layouts before copying child text, tokenizing or embedding.
 /// Reserve space for gaps, then charge each repeated heading and body byte
 /// for a possible token descriptor and normalized text, plus a vector per hit.
-pub(super) struct Budget(usize);
+pub(super) struct Budget {
+    remaining: usize,
+    check_text: bool,
+}
 
 impl Budget {
     pub fn new(request: &Save) -> Result<Self> {
@@ -24,11 +27,21 @@ impl Budget {
             request.content.len() <= MAX_PREPARED,
             "Passage allocation budget exceeded"
         );
-        Ok(Self(MAX_PREPARED - request.content.len()))
+        Ok(Self {
+            remaining: MAX_PREPARED - request.content.len(),
+            check_text: false,
+        })
+    }
+
+    pub fn for_runtime(request: &Save) -> Result<Self> {
+        Ok(Self {
+            check_text: true,
+            ..Self::new(request)?
+        })
     }
 
     pub fn media(&mut self, title: &str, caption_bytes: usize) -> Result<()> {
-        self.charge(title, title, caption_bytes)
+        self.allocate(title, title, caption_bytes)
     }
 
     pub fn charge(&mut self, heading: &str, parent: &str, bytes: usize) -> Result<()> {
@@ -36,10 +49,21 @@ impl Budget {
             heading.len() <= MAX_PATH,
             "Heading path exceeds 4096-byte budget"
         );
+        if self.check_text {
+            let cost = super::inference::passage_bytes(heading, bytes);
+            ensure!(
+                cost <= tachikoma_core::models::MAX_TEXT_BYTES,
+                "Heading and body exceed model text byte limit"
+            );
+        }
+        self.allocate(heading, parent, bytes)
+    }
+
+    fn allocate(&mut self, heading: &str, parent: &str, bytes: usize) -> Result<()> {
         let cost =
             CHILD_OVERHEAD + parent.len() + TOKEN_BYTES_PER_INPUT_BYTE * (heading.len() + bytes);
-        self.0 = self
-            .0
+        self.remaining = self
+            .remaining
             .checked_sub(cost)
             .ok_or_else(|| anyhow::anyhow!("Passage allocation budget exceeded"))?;
         Ok(())

@@ -16,7 +16,7 @@ mod validation;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Scope,
     Search, TextModels, words,
 };
 use tokio::task::JoinHandle;
@@ -47,6 +47,7 @@ pub struct Memory {
     models: Option<Inference>,
     queue: direct::Queue,
     chunking: Chunking,
+    preflights: BlockingCalls,
 }
 
 impl Memory {
@@ -54,7 +55,7 @@ impl Memory {
     pub fn blocking_calls(&self) -> Option<BlockingCalls> {
         match self.models.as_ref()? {
             Inference::Text(text) => Some(text.calls.clone()),
-            Inference::Runtime(_, _) => None,
+            Inference::Runtime(_, _) => Some(self.preflights.clone()),
         }
     }
 
@@ -88,7 +89,7 @@ impl Memory {
         Self::start_writer(
             board,
             store,
-            Some(Inference::Runtime(models, media)),
+            Some(Inference::Runtime(models, Some(media))),
             chunking,
         )
     }
@@ -105,35 +106,12 @@ impl Memory {
                 board,
                 store,
                 queue,
+                preflights: BlockingCalls::default(),
                 chunking,
                 models,
             },
             worker,
         )
-    }
-
-    /// Reserve capacity before creating a durable job to avoid orphaning rejected requests.
-    pub async fn save(&self, mut request: Save) -> Result<Job, MemoryError> {
-        validation::document(&request)?;
-        let batch = if request.attachments.is_empty() {
-            None
-        } else {
-            let Some(Inference::Runtime(_, media)) = self.models.as_ref() else {
-                return Err(MemoryError::InvalidInput(
-                    "Attachments require a full local runtime",
-                ));
-            };
-            ingest::preflight(&request, self.chunking).map_err(|_| {
-                MemoryError::InvalidInput("Invalid document layout or passage budget")
-            })?;
-            Some(
-                media
-                    .validate_model(&request.namespace, std::mem::take(&mut request.attachments))
-                    .await
-                    .map_err(MemoryError::Media)?,
-            )
-        };
-        self.queue.save(request, batch).await
     }
 
     /// Fail closed on missing, ambiguous or empty deletion selectors.

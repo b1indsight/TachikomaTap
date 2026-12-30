@@ -24,6 +24,11 @@ impl std::fmt::Display for OversizedText {
 }
 impl std::error::Error for OversizedText {}
 
+/// Runtime requests clone both strings into compact buffers.
+pub(super) fn passage_bytes(heading: &str, body_bytes: usize) -> usize {
+    heading.len() + body_bytes
+}
+
 /// Return a nonempty prefix within both limits. An oversized first item
 /// cannot succeed by repeating the same request or advancing by zero.
 pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) -> Result<usize> {
@@ -65,7 +70,7 @@ pub(super) enum Inference {
     Text(Text),
     Runtime(
         Arc<dyn ModelRuntime>,
-        Arc<dyn tachikoma_core::media::ModelMedia>,
+        Option<Arc<dyn tachikoma_core::media::ModelMedia>>,
     ),
 }
 
@@ -146,7 +151,7 @@ impl Inference {
                         0,
                         remaining
                             .iter()
-                            .map(|p| p.heading_path.capacity() + p.content.capacity()),
+                            .map(|p| passage_bytes(&p.heading_path, p.content.len())),
                     )?;
                     let (batch, tail) = remaining.split_at_mut(count);
                     remaining = tail;

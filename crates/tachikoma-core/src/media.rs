@@ -62,12 +62,17 @@ impl Attachment {
 }
 
 /// Media errors expose the failed limit without leaking paths or original bytes.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MediaError {
+    #[error("Invalid media input")]
     InvalidInput,
+    #[error("Unsupported media")]
     Unsupported,
+    #[error("Media exceeds {limit} limit of {max}")]
     TooLarge { limit: &'static str, max: usize },
+    #[error("Media storage error")]
     Storage,
+    #[error("Busy media worker")]
     Busy,
 }
 
@@ -98,6 +103,13 @@ pub trait ValidatedBatch: Send {
 /// Only a model-aware adapter can produce an inference-ready batch.
 #[async_trait]
 pub trait ModelBatch: ValidatedBatch {
+    /// Each saved original has its own native encoder request.
+    fn check_documents(&self) -> Result<(), MediaError> {
+        for item in self.originals() {
+            MediaBudget::default().original(item)?;
+        }
+        Ok(())
+    }
     /// Enforce the model budget per original before publishing the batch.
     async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>, MediaError>;
     /// Check the combined model budget and convert transient query bytes without creating a persistent handle.
@@ -123,22 +135,22 @@ pub trait MediaStore: Send + Sync {
 
 /// Resolve a verified original to the runtime's encoded image, PCM or RGB input.
 #[async_trait]
-pub trait ModelMedia: MediaStore {
-    /// Validate incoming originals under model limits. Adapters that only
-    /// resolve existing references for summaries cannot admit new requests.
-    async fn validate_model(
-        &self,
-        _namespace: &str,
-        _inputs: Vec<AttachmentInput>,
-    ) -> Result<Box<dyn ModelBatch>, MediaError> {
-        Err(MediaError::Unsupported)
-    }
-
+pub trait MediaResolver: Send + Sync {
     async fn resolve(
         &self,
         namespace: &str,
         attachment: &Attachment,
     ) -> Result<crate::models::ModalityPart, MediaError>;
+}
+
+/// Full runtimes must also check incoming originals before model admission.
+#[async_trait]
+pub trait ModelMedia: MediaStore + MediaResolver {
+    async fn validate_model(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ModelBatch>, MediaError>;
 }
 
 /// Decoded geometry from the validated container. Save encodes each original

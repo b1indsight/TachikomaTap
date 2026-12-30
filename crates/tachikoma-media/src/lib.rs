@@ -79,9 +79,7 @@ impl ValidatedBatch for Batch {
 impl ModelBatch for Batch {
     async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>> {
         blocking(move || {
-            for item in &self.originals {
-                preflight(std::slice::from_ref(item))?;
-            }
+            self.check_documents()?;
             self.publish_all()?;
             Ok(self
                 .originals
@@ -316,7 +314,10 @@ impl tachikoma_core::media::ModelMedia for LocalMedia {
             .validate_batch(namespace, inputs, PNG_METADATA_BYTES)
             .await?)
     }
+}
 
+#[async_trait]
+impl tachikoma_core::media::MediaResolver for LocalMedia {
     async fn resolve(
         &self,
         namespace: &str,
