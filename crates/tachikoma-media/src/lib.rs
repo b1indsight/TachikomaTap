@@ -165,6 +165,12 @@ impl LocalMedia {
         })
     }
 
+    /// Probe this open directory under the same lock as quota admission.
+    /// Call from a blocking worker during startup, before serving clients.
+    pub fn check_writable(&self) -> std::io::Result<()> {
+        storage::check_writable(&self.root)
+    }
+
     fn permit(&self) -> Result<OwnedSemaphorePermit> {
         self.workers.clone().try_acquire_owned().map_err(|_| Busy)
     }

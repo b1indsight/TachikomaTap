@@ -260,8 +260,11 @@ shorter configured limits.
 The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
 ordered ingestion and reconciliation. After basic field checks, `Memory`
 asks the queue for an admission handle backed by one of 16 write slots.
-Saturation rejects the save before any file work. Attachment saves check the
-text layout on a blocking worker, then ask PostgreSQL to check any bounded
+Saturation rejects the save before any file work. The full runtime path
+rejects more than four attachments with `MEDIA_PAYLOAD_TOO_LARGE` before
+charging per-attachment layout costs or checking the database clock.
+Remaining saves with attachments check the text layout on a blocking
+worker, then ask PostgreSQL to check any bounded
 validity interval. Neither step holds a media permit. This leaves both
 media workers available to resolve originals for previously accepted jobs.
 

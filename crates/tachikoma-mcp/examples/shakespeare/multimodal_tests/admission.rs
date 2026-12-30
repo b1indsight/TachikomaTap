@@ -532,6 +532,17 @@ async fn recording_clock_before_publication_and_at_replacement() -> Result<()> {
         client.rejection("memory_save", request.clone()).await?["code"],
         "STORAGE_ERROR"
     );
+    // Repeated title charges can exhaust the layout budget. Neither that
+    // nor a broken database clock should mask the attachment count limit.
+    for count in [1800, 5] {
+        let mut oversized = request.clone();
+        oversized["title"] = json!("x".repeat(1024));
+        oversized["attachments"] = json!(vec![image(); count]);
+        assert_eq!(
+            client.rejection("memory_save", oversized).await?,
+            json!({"code":"MEDIA_PAYLOAD_TOO_LARGE","limit":"attachments","max":4})
+        );
+    }
     assert_eq!(root.path().read_dir()?.count(), 0);
     assert_eq!(models.calls.load(SeqCst), before);
     db.sql("DO $$ BEGIN IF (SELECT count(*) FROM shakespeare_demo.jobs)<>1 THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
@@ -595,7 +606,7 @@ async fn writer_saturation_precedes_layout() -> Result<()> {
     for _ in 0..16 {
         client.call("memory_save", save(vec![])).await?;
     }
-    for request in [invalid, other] {
+    for request in [invalid, other, save(vec![image(); 5])] {
         assert_eq!(
             client.rejection("memory_save", request).await?["code"],
             "JOB_QUEUE_SATURATED"

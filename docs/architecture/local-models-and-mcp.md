@@ -64,8 +64,9 @@ the integrating caller.
 
 Enable `pyo3` and call [`FullModels::load`](../../crates/tachikoma-models/src/full.rs)
 once with trusted local Transformers directories. The [offline walkthrough](../feature-walkthroughs/local-omni-inference.md)
-covers dependencies, configuration and the runnable smoke test. The daemon
-and Shakespeare evaluation still use their existing paths. `LocalModels::load`
+covers dependencies, configuration and the runnable smoke test. The [resident process](../feature-walkthroughs/resident-mcp.md) uses this
+runtime for both writers and all clients. For Shakespeare evaluation,
+`LocalModels::load`
 keeps its synchronous `TextModels` interface and text cache identity. Both
 loaders share one process-wide reservation. A concurrent load returns `Busy`
 until initialization fails or the previous worker finishes releasing its
@@ -180,6 +181,11 @@ Python exceptions during inference stay `Inference`. Callers own backoff and ret
 ## 3. Streamable HTTP MCP Server Contract (`tachikoma-mcp`)
 
 `tachikoma-mcp` uses the official Rust MCP SDK (`rmcp`) mounted over `axum` Streamable HTTP so multiple concurrent agents connect to the single daemon process.
+
+All constructors keep rmcp's Host checks and allow one HTTP origin derived
+from the actual listener address, including the assigned port. The path is
+independent of this policy. Native clients can omit `Origin`. See the
+[connection examples](../feature-walkthroughs/resident-mcp.md#start-and-connect).
 
 ### MCP Tool Surface
 
@@ -296,7 +302,7 @@ or cancelled first save returns two zeroes. Live notes are unaffected.
 
 Use `attachments` on `blackboard_put` and `memory_save`, or
 `query_attachments` on `memory_query`. Durable media operations require
-`Daemon::with_runtime` or `Daemon::production_with_runtime`.
+`Daemon::with_runtime`, `Daemon::production_with_runtime` or `Daemon::production_at`.
 Each object requires `mime_type` and exactly one string field, `base64`
 (standard padded alphabet) or `uri` (a store-issued
 `blob:sha256:<namespace-sha256>-<original-sha256>` in lowercase hex).
@@ -379,6 +385,12 @@ entry containing `doc_id`, `passage_id`, `asset_id`, `modality`, `mime_type`,
 Resolution holds one media worker permit from the namespace and identity
 checked read through conversion. It decodes signed little-endian PCM and
 uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
+
+Before loading models, the binary runs `LocalMedia::check_writable` on
+a blocking worker. Both the probe and publication open a separate lock
+handle relative to the same pinned directory and hold its exclusive
+lock through staging and cleanup. The quota scan counts all files,
+including any abandoned stages.
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its

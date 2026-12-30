@@ -94,6 +94,31 @@ pub fn read(root: &File, namespace: &str, address: &str, limit: usize) -> Result
     Ok(bytes)
 }
 
+// Each writer needs a separate open file description for the lock.
+fn lock_writer(root: &File) -> io::Result<File> {
+    let directory = File::from(fs::openat(root, ".", DIRECTORY, Mode::empty())?);
+    directory.lock()?;
+    Ok(directory)
+}
+
+fn create_stage(root: &File) -> io::Result<(String, File)> {
+    let stage = format!(".stage-{}", uuid::Uuid::new_v4());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let file = fs::openat(root, &stage, flags, Mode::RUSR | Mode::WUSR)?;
+    Ok((stage, File::from(file)))
+}
+
+pub fn check_writable(root: &File) -> io::Result<()> {
+    let directory = lock_writer(root)?;
+    let (stage, mut file) = create_stage(&directory)?;
+    // Unlink even on a short write or failed sync. A concurrent quota scan
+    // must never see this file, so retain the lock through cleanup.
+    let written = file.write_all(b"x").and_then(|_| file.sync_all());
+    fs::unlinkat(&directory, &stage, AtFlags::empty())?;
+    written?;
+    directory.sync_all()
+}
+
 /// Serialize quota admission across independent daemons and importers.
 /// Count leftover staging files too. Atomic rename exposes only complete files.
 pub fn publish(
@@ -102,10 +127,7 @@ pub fn publish(
     limits: StorageLimits,
     originals: &[ValidatedMedia],
 ) -> Result<()> {
-    // Each writer needs a separate open file description for the lock.
-    let directory =
-        File::from(fs::openat(root, ".", DIRECTORY, Mode::empty()).map_err(|_| Storage)?);
-    directory.lock().map_err(|_| Storage)?;
+    let directory = lock_writer(root).map_err(|_| Storage)?;
     let mut pending = BTreeMap::new();
     for original in originals {
         let address = original.attachment.uri();
@@ -145,11 +167,7 @@ pub fn publish(
         MediaError::check("store_bytes", bytes, limits.bytes)?;
     }
     for (target, data) in pending {
-        let stage = format!(".stage-{}", uuid::Uuid::new_v4());
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-        let mut file = File::from(
-            fs::openat(root, &stage, flags, Mode::RUSR | Mode::WUSR).map_err(|_| Storage)?,
-        );
+        let (stage, mut file) = create_stage(root).map_err(|_| Storage)?;
         if file.write_all(data).and_then(|_| file.sync_all()).is_err()
             || fs::renameat(root, &stage, root, target).is_err()
         {

@@ -630,7 +630,7 @@ async fn delete_during_retry_and_stop_during_inference() -> Result<()> {
     );
     writer.close().await?;
     reader.close().await?;
-    timeout(Duration::from_secs(8), daemon.stop()).await??;
+    timeout(Duration::from_secs(8), daemon.run_until(async {})).await??;
     // Simulate a lost backend during backoff, without a clean stop callback.
     db.sql("INSERT INTO shakespeare_demo.jobs(job_id, document_id, status, job_kind, attempt_count)
         VALUES ('00000000-0000-4000-8000-000000000001',gen_random_uuid(),'retry_pending','blackboard_consolidate',1)")?;
