@@ -2,9 +2,9 @@ use super::{Inference, MemoryError};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use tachikoma_core::{Block, LongTermStore, Query, Search, Tier};
+use tachikoma_core::{Block, LongTermStore, Query, Search, Tier, models::ModalityPart};
 
-const POOL: usize = 50;
+pub(super) const POOL: usize = 50;
 
 #[derive(Default, Serialize)]
 pub struct Trace {
@@ -23,6 +23,7 @@ pub struct Trace {
 #[derive(Default)]
 pub struct Response {
     pub blocks: Vec<Block>,
+    pub rerank_skipped_reason: Option<&'static str>,
     /// Parent context is assembled only after ranking the individual child blocks.
     pub formatted_context: String,
     pub trace: BTreeMap<String, Trace>,
@@ -121,8 +122,8 @@ fn fuse(lexical: Vec<Block>, dense: Vec<Block>, hybrid: bool) -> Result<Response
 }
 
 /// Keep encoder, worker and output validation errors on the inference path.
-async fn embed(models: Inference, text: String) -> Result<Vec<f32>> {
-    let vector = models.query(text).await?;
+async fn embed(models: Inference, text: String, parts: Vec<ModalityPart>) -> Result<Vec<f32>> {
+    let vector = models.query(text, parts).await?;
     super::inference::validate(&vector)?;
     Ok(vector)
 }
@@ -133,6 +134,7 @@ pub(super) async fn ranked(
     models: Option<Inference>,
     query: &Query,
     terms: &[String],
+    parts: Vec<ModalityPart>,
 ) -> Result<Response, MemoryError> {
     use MemoryError::{Inference, InvalidRoute, Store};
     if query.lexical_only() && (models.is_none() || query.top_k > POOL) {
@@ -155,18 +157,33 @@ pub(super) async fn ranked(
     }
     let models = models.ok_or(InvalidRoute("Start with local models enabled"))?;
     let text = query.query.clone().unwrap_or_default();
-    let lexical = if query.mode != "vector" {
+    let lexical = async {
+        if query.mode == "vector" {
+            return Ok(vec![]);
+        }
         store
             .search(&query.namespace, &query.filters, Search::Bm25(terms), POOL)
             .await
-            .map_err(Store)?
+            .map_err(Store)
+    };
+    // Only overlap independent work. The store releases its connection
+    // after BM25, and vector SQL starts after both futures finish.
+    let (native, lexical) = if parts.is_empty() {
+        (None, lexical.await?)
     } else {
-        vec![]
+        // A store error cancels the encoder. An encoder error still allows
+        // hybrid fallback, so preserve its result until BM25 completes.
+        let encode = async { Ok(Some(embed(models.clone(), String::new(), parts).await)) };
+        tokio::try_join!(biased; encode, lexical)?
     };
     let mut result = if query.mode == "lexical_bm25" {
         fuse(lexical, vec![], false).map_err(Store)?
     } else {
-        match embed(models.clone(), text.clone()).await {
+        let embedding = match native {
+            Some(result) => result,
+            None => embed(models.clone(), text.clone(), vec![]).await,
+        };
+        match embedding {
             Ok(vector) => {
                 let dense = store
                     .search(

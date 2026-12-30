@@ -3,7 +3,8 @@ use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use futures_util::{FutureExt, StreamExt, stream};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
-    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, models::DocumentSource,
+    Attempt, Job, LongTermStore, consolidation::RejectedSource, models::BlockingCalls,
+    models::DocumentSource,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -12,9 +13,9 @@ use tokio::{
 use uuid::Uuid;
 
 const CAPACITY: usize = 16;
-type Work = (Uuid, Save);
+type Work = (Uuid, ingest::Document);
 struct Reservation {
-    request: Save,
+    document: ingest::Document,
     slot: mpsc::OwnedPermit<Work>,
     reply: oneshot::Sender<Result<Job, MemoryError>>,
 }
@@ -36,14 +37,14 @@ impl Queue {
         let worker = tokio::spawn(async move {
             let reserve = async {
                 while let Some(Reservation {
-                    request,
+                    document,
                     slot,
                     reply,
                 }) = pending.recv().await
                 {
-                    let result = match store.enqueue(&request).await {
+                    let result = match store.enqueue(&document.request).await {
                         Ok(job) => {
-                            slot.send((job.job_id, request));
+                            slot.send((job.job_id, document));
                             Ok(job)
                         }
                         Err(error) => Err(match error.downcast_ref::<RejectedSource>() {
@@ -110,21 +111,104 @@ impl Queue {
         )
     }
 
-    pub async fn save(&self, request: Save) -> Result<Job, MemoryError> {
-        // Every reservation owns a write slot before it reaches the database.
+    /// Reject saturation before starting any blocking work. Holding an
+    /// admission keeps both stages of the worker alive until handoff.
+    pub(super) fn admit(&self) -> Result<Admission, MemoryError> {
         let slot = self
             .writes
             .clone()
             .try_reserve_owned()
             .map_err(MemoryError::admission)?;
+        Ok(Admission {
+            slot,
+            reservations: self.reservations.clone(),
+        })
+    }
+}
+
+/// The only way to request a reservation is to surrender a write slot.
+pub(super) struct Admission {
+    slot: mpsc::OwnedPermit<Work>,
+    reservations: mpsc::Sender<Reservation>,
+}
+
+impl Admission {
+    /// Cancellation must leave the admission and shutdown guard with
+    /// the underlying work until it exits, including file publication.
+    pub(super) async fn blocking<T: Send + 'static>(
+        self,
+        calls: &BlockingCalls,
+        work: impl FnOnce() -> Result<T, MemoryError> + Send + 'static,
+    ) -> Result<(Self, T), MemoryError> {
+        let guard = calls.track();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            Ok((self, work()?))
+        })
+        .await
+        // A JoinError can carry the adapter's panic payload.
+        .map_err(|_| MemoryError::Store(anyhow::anyhow!("Document preparation worker failed")))?
+    }
+
+    /// After this handoff the worker finishes even if the reply is dropped.
+    pub(super) async fn submit(self, document: ingest::Document) -> Result<Job, MemoryError> {
         let (reply, receipt) = oneshot::channel();
         self.reservations
             .try_send(Reservation {
-                request,
-                slot,
+                document,
+                slot: self.slot,
                 reply,
             })
             .map_err(MemoryError::admission)?;
         receipt.await.map_err(|e| MemoryError::Store(e.into()))?
     }
+}
+
+#[tokio::test]
+async fn cancelled_layout_stays_admitted_until_it_exits() {
+    use tokio::time::{Duration, timeout};
+    let calls = BlockingCalls::default();
+    let (writes, _reader) = mpsc::channel(1);
+    let (reservations, mut pending) = mpsc::channel(1);
+    let queue = Queue {
+        writes,
+        reservations,
+    };
+    let admission = queue.admit().ok().unwrap();
+    let (started, running) = oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let worker_calls = calls.clone();
+    let request = tokio::spawn(async move {
+        admission
+            .blocking(&worker_calls, move || {
+                started.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .await
+    });
+    running.await.unwrap();
+    request.abort();
+    assert!(matches!(request.await, Err(e) if e.is_cancelled()));
+    assert!(matches!(queue.admit(), Err(MemoryError::Saturated)));
+    assert!(
+        timeout(Duration::from_millis(20), calls.drained())
+            .await
+            .is_err()
+    );
+    drop(queue);
+    assert!(matches!(
+        pending.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    resume.send(()).unwrap();
+    timeout(Duration::from_secs(2), calls.drained())
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(2), pending.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

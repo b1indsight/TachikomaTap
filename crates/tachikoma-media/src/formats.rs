@@ -3,13 +3,19 @@
 use image::{ImageDecoder, codecs::webp::WebPDecoder};
 use std::io::Cursor;
 use tachikoma_core::media::MediaError::{self, Unsupported};
-use tachikoma_core::models::ModalityPart;
+use tachikoma_core::{
+    media::Layout,
+    models::{MediaBuffer, ModalityPart},
+};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, options::DecoderOptions},
 };
 
 type Result<T> = std::result::Result<T, MediaError>;
+
+/// Passive storage uses the decoder ceiling for streaming metadata checks.
+pub(super) const PNG_DECODE_BYTES: usize = 64 << 20;
 
 pub fn mime(value: &str) -> Result<&'static str> {
     [
@@ -83,19 +89,30 @@ fn check_indices(frame: &png::OutputInfo, data: &[u8], entries: usize) -> Result
 
 /// Consume ancillary chunks after IDAT as well as the frame. Only the
 /// decoder can distinguish a real IEND from the same bytes in metadata.
-fn png(data: &[u8]) -> Result<()> {
+fn png(data: &[u8], png_limit: usize) -> Result<Layout> {
+    let metadata_bytes = crate::png_metadata::check(data, png_limit)?;
     let mut source = Cursor::new(data);
     let mut options = png::DecodeOptions::default();
+    // Profiles and text have already been checked, including after IDAT.
+    options.set_ignore_iccp_chunk(true);
+    options.set_ignore_text_chunk(true);
     options.set_ignore_adler32(false);
     options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::Decoder::new_with_options(&mut source, options);
-    decoder.set_limits(png::Limits { bytes: 64 << 20 });
+    decoder.set_limits(png::Limits {
+        bytes: PNG_DECODE_BYTES,
+    });
     decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info().map_err(|_| Unsupported)?;
     let info = reader.info();
     if info.animation_control.is_some() {
         return Err(Unsupported);
     }
+    let layout = Layout::Image {
+        metadata_bytes,
+        width: info.width,
+        height: info.height,
+    };
     pixels(info.width as usize, info.height as usize)?;
     let entries = if info.color_type == png::ColorType::Indexed {
         Some(indexed_palette_len(data, info)?)
@@ -111,14 +128,14 @@ fn png(data: &[u8]) -> Result<()> {
     if source.position() != data.len() as u64 {
         return Err(Unsupported);
     }
-    Ok(())
+    Ok(layout)
 }
 
 /// Check geometry before decoding a still image. Raw audio and video allow
 /// exact duration/frame accounting without codecs or trusting container hints.
-pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
+pub fn validate(mime: &str, data: &[u8], png_limit: usize) -> Result<Layout> {
     match mime {
-        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data),
+        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data, png_limit),
         "image/jpeg" if data.ends_with(&[0xff, 0xd9]) => {
             let options = DecoderOptions::default()
                 .set_strict_mode(true)
@@ -132,7 +149,11 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             if jpeg.inner_reader().position().map_err(|_| Unsupported)? != data.len() as u64 {
                 return Err(Unsupported);
             }
-            Ok(())
+            Ok(Layout::Image {
+                metadata_bytes: 0,
+                width: w as u32,
+                height: h as u32,
+            })
         }
         "image/webp" => {
             // A simple bitstream has one geometry. Extended canvases can
@@ -148,10 +169,24 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             let (width, height) = decoder.dimensions();
             pixels(width as usize, height as usize)?;
             let mut buffer = vec![0; decoder.total_bytes() as usize];
-            decoder.read_image(&mut buffer).map_err(|_| Unsupported)
+            decoder.read_image(&mut buffer).map_err(|_| Unsupported)?;
+            Ok(Layout::Image {
+                width,
+                height,
+                metadata_bytes: 0,
+            })
         }
-        "audio/wav" => wav(riff(data, b"WAVE")?).map(drop),
-        "video/x-yuv4mpeg" => video(data).map(drop),
+        "audio/wav" => wav(riff(data, b"WAVE")?).map(|(rate, channels, pcm)| Layout::Audio {
+            rate,
+            channels,
+            samples: pcm.len() / 2,
+        }),
+        "video/x-yuv4mpeg" => video(data).map(|v| Layout::Video {
+            width: v.w as u32,
+            height: v.h as u32,
+            fps: v.fps,
+            frames: v.frames.len() / (6 + v.w * v.h * 3 / 2),
+        }),
         _ => Err(Unsupported),
     }
 }
@@ -311,7 +346,11 @@ fn video(data: &[u8]) -> Result<Video<'_>> {
 
 /// Keep the model's narrower duration and rate checks in the runtime.
 /// A validated original can expand at most twofold to PCM or RGB.
-pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
+pub fn validated_part(
+    mime: &str,
+    data: Vec<u8>,
+    permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+) -> Result<ModalityPart> {
     match mime {
         "audio/wav" => {
             let (sample_rate, channels, bytes) = wav(riff(&data, b"WAVE")?)?;
@@ -322,7 +361,7 @@ pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
             Ok(ModalityPart::Audio {
                 sample_rate,
                 channels,
-                pcm,
+                pcm: MediaBuffer::new(pcm, permit),
             })
         }
         "video/x-yuv4mpeg" => {
@@ -363,15 +402,12 @@ pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
                 width: w as u32,
                 height: h as u32,
                 fps,
-                frames,
+                frames: MediaBuffer::new(frames, permit),
             })
         }
-        _ => {
-            validate(mime, &data)?;
-            Ok(ModalityPart::Image {
-                mime_type: mime.into(),
-                bytes: data,
-            })
-        }
+        _ => Ok(ModalityPart::Image {
+            mime_type: mime.into(),
+            bytes: MediaBuffer::new(data, permit),
+        }),
     }
 }

@@ -264,7 +264,7 @@ class Recorder:
             width: 8,
             height: 8,
             fps: 120.,
-            frames,
+            frames: frames.into(),
         };
         crate::full::Budget::default().media(&video).unwrap();
         Python::attach(|py| {
@@ -451,7 +451,7 @@ class Recorder:
             title: None,
             parts: vec![ModalityPart::Image {
                 mime_type: "image/png".into(),
-                bytes: b"png".to_vec(),
+                bytes: b"png".to_vec().into(),
             }],
         };
         // Each image fits alone. A second dispatch must see the first charge.
@@ -474,7 +474,7 @@ class Recorder:
         let models = recording_models().await;
         let image = ModalityPart::Image {
             mime_type: "image/png".into(),
-            bytes: b"png".to_vec(),
+            bytes: b"png".to_vec().into(),
         };
         let text = ModalityPart::Text("chart".into());
         let input = |parts| ModalityInput {
@@ -554,7 +554,7 @@ class Recorder:
             vec![
                 ModalityPart::Image {
                     mime_type: "image/jpeg".into(),
-                    bytes: format!("jpeg-{index:02}").into_bytes(),
+                    bytes: format!("jpeg-{index:02}").into_bytes().into(),
                 },
                 image.clone(),
             ]

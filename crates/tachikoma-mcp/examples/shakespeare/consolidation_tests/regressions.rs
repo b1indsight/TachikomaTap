@@ -343,6 +343,7 @@ async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
         "title":"Stored","content":"metric","metadata":{"sources":"wrong document"}}),
     )?;
     let passage = Passage {
+        original: None,
         parent_order: 0,
         parent_title: "Stored".into(),
         heading_path: "Stored".into(),
@@ -387,6 +388,58 @@ async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
     assert!(connect(&db.database()).await?.query_one("SELECT d.metadata->'sources'=j.sources AND NOT(p.metadata ? 'sources') FROM shakespeare_demo.documents d JOIN shakespeare_demo.jobs j ON j.job_id=d.revision JOIN shakespeare_demo.passages p ON p.document_id=d.document_id",&[]).await?.get::<_,bool>(0));
     assert_eq!(models.calls.load(Ordering::SeqCst), 1);
     drop(writer);
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn oversized_summary_media_allows_manual_retry_and_new_revision() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
+    let models = Arc::new(Models::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        media,
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../../../../fixtures/png-metadata.json"))?;
+    let mut note = put("metric");
+    note["attachments"] = json!([{"mime_type":"image/png","base64":fixtures["large"]["one_over"]}]);
+    client.call("blackboard_put", note.clone()).await?;
+    for _ in 0..2 {
+        let receipt = client.call("blackboard_flush", flush()).await?;
+        let job = wait(&client, &receipt, "failed").await?;
+        assert_eq!(job["attempt_count"], 1);
+        assert!(
+            job["error"].as_str().unwrap().contains("png_metadata"),
+            "{job}"
+        );
+        assert_eq!(
+            client.sync("s", 0).await?["entries"][0]["content"],
+            "metric"
+        );
+    }
+    assert_eq!(models.calls.load(Ordering::SeqCst), 0);
+    note["expected_version"] = json!(1);
+    note["attachments"][0]["base64"] = fixtures["valid"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    client.call("blackboard_put", note.clone()).await?;
+    let receipt = client.call("blackboard_flush", flush()).await?;
+    let job = wait(&client, &receipt, "succeeded").await?;
+    assert_eq!(job["attempt_count"], 1);
+    assert_eq!(job["sources"]["entries"][0]["version"], 2);
     client.close().await?;
     daemon.stop().await?;
     db.stop()

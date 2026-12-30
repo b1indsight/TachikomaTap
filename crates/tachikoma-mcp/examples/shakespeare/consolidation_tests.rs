@@ -268,7 +268,7 @@ fn snapshot() -> tachikoma_core::consolidation::Snapshot {
     }
 }
 
-fn manual() -> Policy {
+pub(super) fn manual() -> Policy {
     Policy {
         count: None,
         tokens: None,

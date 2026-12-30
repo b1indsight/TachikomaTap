@@ -1655,6 +1655,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
+ "crc32fast",
+ "flate2",
  "image",
  "png",
  "rustix",
@@ -1698,6 +1700,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "serde_json",
  "tachikoma-core",
  "tokio",

@@ -64,14 +64,15 @@ async fn local_packages() -> anyhow::Result<()> {
             8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 252, 207,
             128, 29, 48, 225, 16, 31, 164, 18, 0, 205, 65, 1, 15, 232, 65, 226, 111, 0, 0, 0, 0,
             73, 69, 78, 68, 174, 66, 96, 130,
-        ],
+        ]
+        .into(),
     };
     // Broken bytes and reserved conversation tokens are permanent input errors.
     for (part, hint) in [
         (
             ModalityPart::Image {
                 mime_type: "image/png".into(),
-                bytes: vec![1],
+                bytes: vec![1].into(),
             },
             None,
         ),
@@ -90,13 +91,13 @@ async fn local_packages() -> anyhow::Result<()> {
         ModalityPart::Audio {
             sample_rate: 48000,
             channels: 2,
-            pcm: vec![0.; 96000],
+            pcm: vec![0.; 96000].into(),
         },
         ModalityPart::VideoFrames {
             width: 96,
             height: 96,
             fps: 2.5,
-            frames: vec![vec![0; 96 * 96 * 3]; 4],
+            frames: vec![vec![0; 96 * 96 * 3]; 4].into(),
         },
     ];
     // The real processor expands media placeholders and chat markers before

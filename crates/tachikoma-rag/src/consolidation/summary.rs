@@ -1,9 +1,9 @@
 //! Derive citations from the captured revisions, never from generated text.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tachikoma_core::{
     Save,
     consolidation::SummarySource,
-    media::ModelMedia,
+    media::MediaResolver,
     models::{ModelError, ModelRuntime, SummarizationBatch},
 };
 
@@ -12,10 +12,11 @@ use tachikoma_core::{
 pub(super) async fn distill(
     source: &SummarySource<'_>,
     models: &dyn ModelRuntime,
-    media: &dyn ModelMedia,
+    media: &dyn MediaResolver,
 ) -> Result<Save> {
     let snapshot = source.snapshot();
     let mut request = Save {
+        attachments: vec![],
         namespace: snapshot.namespace.clone(),
         source_id: source.id().into(),
         agent_id: "consolidation".into(),
@@ -57,9 +58,7 @@ pub(super) async fn distill(
                     let part = media
                         .resolve(&snapshot.namespace, attachment)
                         .await
-                        .map_err(|error| {
-                            anyhow::anyhow!("Cannot resolve summary attachment: {error:?}")
-                        })?;
+                        .context("Cannot resolve summary attachment")?;
                     parts.push(part);
                 }
                 entries.push((entry.clone(), parts));

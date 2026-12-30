@@ -4,6 +4,8 @@
 use crate::Entry;
 use async_trait::async_trait;
 use serde::Deserialize;
+use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 /// Shared admission limits for each summary or document embedding call.
@@ -54,26 +56,56 @@ pub enum CaptionPurpose {
     DirectSave,
 }
 
+/// Captioning and embedding share immutable input. A transient query keeps
+/// its batch permit until the final caller or scheduled worker drops it.
+#[derive(Clone, Debug)]
+pub struct MediaBuffer<T> {
+    data: Arc<Vec<T>>,
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl<T> MediaBuffer<T> {
+    pub fn new(data: Vec<T>, permit: Option<Arc<OwnedSemaphorePermit>>) -> Self {
+        Self {
+            data: Arc::new(data),
+            _permit: permit,
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for MediaBuffer<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self::new(data, None)
+    }
+}
+
+impl<T> std::ops::Deref for MediaBuffer<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ModalityPart {
     Text(String),
     /// One JPEG, PNG or WebP file.
     Image {
         mime_type: String,
-        bytes: Vec<u8>,
+        bytes: MediaBuffer<u8>,
     },
     /// Interleaved, normalized mono or stereo samples at 16–48 kHz.
     Audio {
         sample_rate: u32,
         channels: u8,
-        pcm: Vec<f32>,
+        pcm: MediaBuffer<f32>,
     },
     /// Consecutive RGB8 frames with a common size and source frame rate.
     VideoFrames {
         width: u32,
         height: u32,
         fps: f32,
-        frames: Vec<Vec<u8>>,
+        frames: MediaBuffer<Vec<u8>>,
     },
 }
 

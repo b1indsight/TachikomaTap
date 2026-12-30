@@ -207,8 +207,8 @@ revisions. An empty array selects none. An empty capture returns
 A successful nonempty capture returns after PostgreSQL reserves the job.
 Use its UUID to poll. The job kind is `blackboard_consolidate` or
 `direct_ingest`. Summary hits carry the original descriptors in
-`metadata.sources.entries[].attachments`. Direct multimodal save and query
-and the separate media index are still planned.
+`metadata.sources.entries[].attachments`. Direct media children use the
+same indexes as text and return [original references](#attachment-input-contract).
 
 Runtime-enabled puts reject U+0000 in namespace, session, topic, key or
 agent ID before publishing media. PostgreSQL cannot persist those fields.
@@ -239,7 +239,9 @@ case or on cleanup timeout. The next startup checks owner liveness again.
 
 Synchronous text embedding and reranking can continue inside a blocking
 thread after cancellation. Each call retains its model reference until it
-exits. FullModels creates a daemon view on the same scheduler and weights.
+exits. FullModels shares one scheduler and set of weights across service
+views. The daemon's direct and consolidation views share a shutdown
+tracker. Each dispatch uses just the tracker of the submitting view.
 A queued cancellation drops its guard immediately. A dispatched operation
 holds the guard through native return or panic even when the reply is
 abandoned. The last scheduler handle also tracks model destruction and
@@ -250,14 +252,34 @@ cleanup failed. Callers keep ownership of any shared model handles.
 A new local model load can remain busy until the old call and all other
 holders have released the model.
 
+Standalone Rust callers should retain `memory.blocking_calls()`, stop new
+submissions, finish or cancel callers, drop the memory handles and join the
+writer. Await `drained()` on the returned tracker when present. It covers
+blocking document validation, layout and publication as well as this
+instance's tracked inference. A different `Memory` using the same weights
+gets its own tracker. Custom runtimes that detach work must implement
+`ModelRuntime::tracked` and keep a guard on the actual operation through
+completion. The default assumes that dropping the future stops the work.
+The tracker cannot observe independent tasks started by a custom adapter.
+
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 
 ### Durable text tools
 
 [Indexed memory](../feature-walkthroughs/postgres-memory.md) accepts optional
 `tags`, `valid_from` and `valid_until` on `memory_save`. Times are RFC 3339.
-The start defaults to recording time. Validity is provenance for future
-temporal retrieval and does not exclude results. Long-term hits expose
+The start defaults to recording time. An explicit start must precede the
+end, including for historical intervals. When a save has attachments but
+no explicit start, an already expired end returns `INVALID_INPUT` before
+publication. `LongTermStore::valid_interval` uses the same typed timestamp
+parameters and PostgreSQL clock as replacement. The driver converts each
+instant to whole microseconds relative to 2000-01-01 UTC. Two endpoints
+that coincide at this precision fail the strict comparison. Omitting the
+end skips the interval query. The statement releases the connection before
+media validation acquires a worker permit. PostgreSQL checks the actual
+recording time again at commit, so a deadline can still expire during
+attachment processing or inference. Validity is provenance
+for future temporal retrieval and does not exclude results. Long-term hits expose
 `agent_id`, `source`, `tags`, validity and `recorded_at` separately from
 merged document and passage metadata. They also report parent ID, parent
 order, one-based passage position, byte offsets and overlap length.
@@ -272,8 +294,9 @@ or cancelled first save returns two zeroes. Live notes are unaffected.
 
 ### Attachment Input Contract
 
-The live `blackboard_put` tool accepts optional `attachments`. The shared
-contract also targets future `memory_save` and `memory_query` media inputs.
+Use `attachments` on `blackboard_put` and `memory_save`, or
+`query_attachments` on `memory_query`. Durable media operations require
+`Daemon::with_runtime` or `Daemon::production_with_runtime`.
 Each object requires `mime_type` and exactly one string field, `base64`
 (standard padded alphabet) or `uri` (a store-issued
 `blob:sha256:<namespace-sha256>-<original-sha256>` in lowercase hex).
@@ -295,13 +318,74 @@ axis and 8,388,608 pixels per image or frame.
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
 | `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames. Optional `XCOLORRANGE=FULL` or `XCOLORRANGE=LIMITED` once, default limited. Reject conflicting or unknown range declarations. |
 
+For `memory_save` and `memory_query`, the adapter checks inline bytes and
+reused local URIs against the same model limits before publication, job
+creation, PCM/RGB conversion or inference. Each saved original has its own
+encoder request. Query attachments share one budget. Each request allows
+up to 16 MiB of encoded image bytes and MIME strings, decoded f32 PCM and
+RGB frames combined. Still images share 16 million pixels and 1 MiB of
+PNG ancillary data including inflated profiles and text.
+[PNG preflight](../../crates/tachikoma-media/src/png_metadata.rs) scans through
+IEND before pixel decoding, checks CRCs and keyword separators, and bounds
+zlib output by the remaining allowance plus one detection byte. The
+[shared fixtures](../../fixtures/png-metadata.json) exercise both the adapter
+and the independent model decoder.
+
+Passive imports and blackboard puts use the same streaming checks with a
+64 MiB metadata ceiling per PNG, matching the adapter's decoder allowance.
+They can retain a valid PNG whose metadata exceeds the model limit.
+Reattaching a local URI repeats the checks for the receiving operation.
+Exceeding the 1 MiB PNG metadata budget on a durable save or query returns
+`MEDIA_PAYLOAD_TOO_LARGE` with limit `png_metadata`. Malformed chunks return
+`UNSUPPORTED_MEDIA_FORMAT`.
+
+For model input, audio must be 16–48 kHz and 10 ms to 30 s per clip, up to
+60 s combined. Video must be at least 8 by 8 and yield at most 32 sampled
+frames combined. Failure of a format or budget check rejects the entire
+input batch.
+
+**Resolving an existing handle.** Direct ingestion and summary workers use
+`LocalMedia::resolve` to check the namespace, digest and length of a stored
+original. The resolver validates still images again, including the 1 MiB
+PNG metadata ceiling. It parses WAV and Y4M using the storage profiles above
+and converts their payloads to PCM and RGB. A storage-valid 4 by 2 clip can
+therefore resolve successfully. The [runtime](../../crates/tachikoma-models/src/full/input.rs)
+rejects that clip at admission. It independently checks audio rate and
+duration, video geometry and frame counts, and actual buffer capacities.
+The model worker also enforces the image budgets and processor context.
+A live attachment can pass storage validation and still fail consolidation.
+
+A save containing U+0000 in a document field, tag, span heading or nested
+metadata key or value returns `INVALID_INPUT` before publishing any original
+or reserving a job. The [shared query entry point](../../crates/tachikoma-rag/src/validation.rs)
+returns `INVALID_INPUT` for blank namespaces, zero `top_k` or U+0000 in
+query text, source ID, tags or nested filter metadata keys and values.
+Namespace and session ID also reject U+0000 except on a purely local
+`short_term` text query using `lexical_bm25` without attachments, captioning,
+reranking or filters. The passive board compares the entire scope exactly.
+Queries with scope `both` or `long_term` enforce the database restriction before
+attachment processing, captioning, encoding or database access. Incompatible routes still return
+`INVALID_QUERY_ROUTING` and database failures return `STORAGE_ERROR`.
+
+Use `image`, `audio`, `video` or `mixed` for `query_modality`. All inputs
+must match the named kind unless using `mixed`. Supply one to four inputs,
+`vector` or `hybrid`, a durable scope and `top_k` from 1 to 50. Omit
+`query` for native retrieval. A companion query takes precedence over
+`enable_query_captioning`, which defaults to false. Query inputs never
+publish files. Each selected media child contributes one `media_attachments`
+entry containing `doc_id`, `passage_id`, `asset_id`, `modality`, `mime_type`,
+`bytes` and `uri`. Only MIME and URI are needed to reuse it.
+
 Resolution holds one media worker permit from the namespace and identity
 checked read through conversion. It decodes signed little-endian PCM and
 uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its
-permit through publication or drop. Reads verify the digest and enforce
+permit through publication or drop. Transient queries reuse the validated
+image and share immutable image, PCM and RGB buffers between captioning and
+embedding. The final buffer owner releases the batch permit, even when a
+cancelled caller leaves a model worker running. Reads verify the digest and enforce
 the caller's byte ceiling. Complete validation and board preflight precede
 publication. The final atomic board write repeats version and capacity checks.
 See the [operator walkthrough](../feature-walkthroughs/blackboard-sync.md#share-original-media)

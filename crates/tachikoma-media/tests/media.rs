@@ -4,7 +4,7 @@ use std::{fs, io::Cursor, os::unix::fs::symlink};
 use tachikoma_core::media::{
     AttachmentInput, MAX_BLOB_BYTES,
     MediaError::{self, *},
-    MediaStore, ModelMedia,
+    MediaResolver, MediaStore, ModelMedia,
 };
 use tachikoma_media::{INLINE_BYTES, LocalMedia, StorageLimits};
 
@@ -434,7 +434,16 @@ async fn model_parts_preserve_signed_samples_and_declared_video_range() {
     let ModalityPart::Audio { pcm, .. } = store.resolve("n", &audio).await.unwrap() else {
         panic!()
     };
-    assert_eq!(pcm, [-1., 0.5, 1. / 32768.]);
+    assert_eq!(pcm.as_slice(), [-1., 0.5, 1. / 32768.]);
+    // A stored handle with a stale MIME type must not fall through to
+    // the fast path for previously validated image bytes.
+    let stale = tachikoma_core::media::Attachment::validated(
+        "n",
+        "text/plain",
+        audio.uri().into(),
+        audio.bytes(),
+    );
+    assert!(matches!(store.resolve("n", &stale).await, Err(Unsupported)));
     let clip = |range: &str| {
         let mut bytes = format!("YUV4MPEG2 W4 H2 F25:1 Ip C420jpeg {range}\nFRAME\n").into_bytes();
         bytes.extend([16, 235, 128, 128, 16, 235, 128, 128, 128, 192, 128, 64]);
@@ -465,4 +474,153 @@ async fn model_parts_preserve_signed_samples_and_declared_video_range() {
             Err(Unsupported)
         ));
     }
+}
+
+#[tokio::test]
+async fn compressed_png_profiles_use_the_combined_query_budget() {
+    // Individually admissible images can exceed the processor's metadata
+    // limit together even when both compressed originals fit inline.
+    let root = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(root.path(), Default::default()).unwrap();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder
+            .add_ztxt_chunk("comment".into(), "a".repeat(600_000))
+            .unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0])
+            .unwrap();
+    }
+    let inputs = || vec![inline("image/png", &png), inline("image/png", &png)];
+    let query = media.validate_model("team", inputs()).await.unwrap();
+    assert!(matches!(
+        query.into_query().await,
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
+    let documents = media.validate_documents("team", inputs()).unwrap();
+    // A checked write retains its media worker until publication or drop.
+    let another = media.validate_documents("team", inputs()).unwrap();
+    assert!(matches!(
+        media.validate_model("team", inputs()).await,
+        Err(Busy)
+    ));
+    drop(another);
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    let originals = documents.publish_documents().unwrap();
+    assert_eq!(originals.len(), 2);
+    assert_eq!(
+        media
+            .read("team", &originals[0].attachment, MAX_BLOB_BYTES)
+            .await
+            .unwrap(),
+        png
+    );
+}
+
+#[tokio::test]
+async fn query_buffers_share_storage_and_hold_admission_until_last_use() {
+    use tachikoma_core::models::ModalityPart;
+    let dir = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut clip = b"YUV4MPEG2 W8 H8 F25:1 Ip C420jpeg\nFRAME\n".to_vec();
+    clip.extend([128; 96]);
+    let batch = || media.validate_model("n", vec![inline(VIDEO, &clip)]);
+    let first = batch().await.unwrap().into_query().await.unwrap();
+    let second = batch().await.unwrap().into_query().await.unwrap();
+    let worker = first[0].clone();
+    let address = |part: &ModalityPart| match part {
+        ModalityPart::VideoFrames { frames, .. } => frames[0].as_ptr(),
+        _ => unreachable!(),
+    };
+    assert_eq!(address(&worker), address(&first[0]));
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        paused.await.unwrap();
+        drop(worker);
+        Err::<(), _>(Busy)
+    });
+    // The caller times out, but a submitted caption still owns its input.
+    let caller = async move {
+        std::future::pending::<()>().await;
+        drop(first);
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1), caller)
+            .await
+            .is_err()
+    );
+    assert!(matches!(batch().await, Err(Busy)));
+    resume.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Busy)));
+    let third = batch().await.unwrap();
+    assert!(matches!(batch().await, Err(Busy)));
+    drop(second);
+    drop(third);
+    batch().await.unwrap();
+}
+
+// The same URI may be passively reattached or resolved by a summary worker.
+// Reopening it must select the budget of the actual operation.
+#[tokio::test]
+async fn large_png_comment_is_storage_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder
+            .add_ztxt_chunk("comment".into(), "a".repeat(2 << 20))
+            .unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0])
+            .unwrap();
+    }
+    let mime = "image/png";
+    let original = media
+        .import("team", mime, Cursor::new(png.clone()))
+        .await
+        .unwrap();
+    let input = || vec![reference(mime, original.uri())];
+    let handles = media
+        .validate("team", input())
+        .await
+        .unwrap()
+        .publish()
+        .await
+        .unwrap();
+    assert_eq!(handles[0], original);
+    assert_eq!(
+        media.read("team", &original, MAX_BLOB_BYTES).await.unwrap(),
+        png
+    );
+    assert!(matches!(
+        media.validate_documents("team", input()),
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
+    let over = TooLarge {
+        limit: "png_metadata",
+        max: 1 << 20,
+    };
+    assert_eq!(
+        media.validate_model("team", input()).await.err(),
+        Some(over)
+    );
+    assert!(matches!(
+        media.resolve("team", &original).await,
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
 }

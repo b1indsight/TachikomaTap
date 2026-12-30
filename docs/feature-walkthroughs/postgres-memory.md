@@ -84,7 +84,7 @@ Fenced and four-space-indented
 code comments leave the surrounding heading path intact. Saving `ΟΣ`
 and querying `ος` works in both tiers.
 
-Over-limit saves complete with a failed job containing a budget error.
+Over-limit text-only saves complete with a failed job containing a budget error.
 The previous revision stays searchable. The limits are 1 KiB per title
 or Markdown heading, 4 KiB per full path and a 64 MiB preparation estimate
 for either explicit or implicit splitting. See the
@@ -96,3 +96,87 @@ It checks rollback, retries across 542 legacy rows and verifies the same
 The index validation case deliberately replaces required indexes only
 inside its temporary database. Startup reports the offending index name.
 After restoring the original index, the same document is searchable.
+
+## Save and query original media
+
+Run the [two-client scenario](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs)
+with local PostgreSQL tools on PATH. The first command uses exact search
+and fixture models. The second also exercises PostgreSQL 17 with vector
+and pg_textsearch installed. Both use private socket-only clusters.
+
+```sh
+cargo test --locked --example shakespeare multimodal_tests
+cargo test --locked --example shakespeare multimodal_tests -- --include-ignored
+```
+
+For actual inference, use the [offline host setup](local-omni-inference.md#prepare-the-host)
+and export the three local package paths. With both extensions available, run
+
+```sh
+HF_HUB_OFFLINE=1 cargo test --locked --example shakespeare --features models local_packages_multimodal -- --ignored --nocapture
+```
+
+The test starts `Daemon::production_with_runtime` and connects a writer and
+reader to `daemon.url`. It queries a saved PNG with text, the original
+image, a WAV recording of four test pulses and a Y4M clip of a moving
+red square. It also saves the audio and video separately and checks
+each receipt, native self-match, stored caption and original reference.
+
+Inspect generated captions against the original bytes. The smoke test
+checks the association and a nonempty description. It cannot establish
+semantic accuracy. In local runs the model described the pulses as a
+table. Silence and nearly uniform grayscale frames produced invalid
+descriptions and failed jobs. These failures leave the prior revision
+intact.
+
+To follow along on an existing runtime daemon, send each object below
+as MCP tool name and arguments. Poll `memory_job_status`
+with the returned `job_id` after saving. Wait for `succeeded` and two embeddings.
+
+```json
+{"name":"memory_save","arguments":{"namespace":"team","agent_id":"planner","source_id":"design","title":"Design","content":"# Notes\nReview the figure.","attachments":[{"mime_type":"image/png","base64":"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC"}]}}
+{"name":"memory_query","arguments":{"namespace":"team","scope":"long_term","mode":"hybrid","query":"red square","filters":{"source_id":"design"},"top_k":5,"rerank":true}}
+{"name":"memory_query","arguments":{"namespace":"team","scope":"long_term","mode":"hybrid","query_modality":"image","query_attachments":[{"mime_type":"image/png","base64":"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC"}],"filters":{"source_id":"design"},"top_k":5,"rerank":true}}
+```
+
+Inspect `trace["design:2"]`, the caption in `formatted_context` and the
+matching `media_attachments` reference. The fixture checks both recall
+scores and text reranking against a known caption. Actual descriptions vary.
+The final call uses native scores alone with `degraded: false` and
+`rerank_skipped_reason: "non_text_query_without_text_surrogate"`. Add
+`"query":"red square"` or `"enable_query_captioning":true` to enable hybrid
+ranking. For audio or video, [import a WAV or Y4M original](blackboard-sync.md#share-original-media)
+and send only its MIME and URI with the corresponding modality.
+
+To query several originals, set `query_modality` to `mixed` and pass the
+image, WAV and Y4M entries together in `query_attachments`. Set `scope` to
+`both` and supply the session ID of a matching live note. With companion
+text or a generated caption, expect that note alongside durable hits.
+Without text, expect only native durable scores. See the
+[mixed query test](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/query.rs)
+and the [admission tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/admission.rs)
+for the exact calls and failure cases.
+
+Try the same save with a 1,025-byte title, an explicit span ending beyond
+the content, or a past `valid_until` without a start. Each returns
+`INVALID_INPUT` with no new job or original. Supplying an earlier explicit
+`valid_from` allows a historical interval if the timestamps remain distinct
+in PostgreSQL. Try `1999-12-31T23:59:59.999999900Z` through
+`2000-01-01T00:00:00.000000100Z`. Expect rejection because both map to
+the same microsecond. Moving the start to `1999-12-31T23:59:59.999999Z`
+allows the save. If a deadline passes after admission or the generated
+captions exhaust the preparation budget, the job reports the failure.
+The previously committed revision stays searchable.
+
+The [concurrent save tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/blocked_save.rs)
+pause the first caption of a two-image job and hold two other saves at the
+PostgreSQL interval check. Resume the caption while both checks still wait.
+Expect the original job to succeed in one attempt with three embeddings.
+Both media permits should be available before the database waits end.
+An adapter panic during validation or publication returns `STORAGE_ERROR`
+without an embedding stage or job receipt. A subsequent save can proceed.
+
+Restart with the same database, model ID and blob root. The media child
+and URI remain available. Replace the source without attachments or delete
+it to remove that hit. Shared references survive. See the [retention rules](../architecture/memory-and-rag.md#durable-media-and-resource-lifetime)
+before reclaiming any files.

@@ -274,3 +274,44 @@ async fn exhausted_history_leaves_no_unpublished_originals() -> Result<()> {
     daemon.stop().await?;
     cluster.stop()
 }
+
+// A passive board preserves the complete scope, even across a zero byte.
+#[tokio::test]
+async fn local_scope_round_trip() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::start(&db.database()).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let scopes = [
+        ("team", "s", "plain"),
+        ("team\0a", "s", "namespace"),
+        ("team", "s\0b", "session"),
+        ("team\0a", "s\0b", "both"),
+    ];
+    for (namespace, session, kind) in scopes {
+        let put = json!({"namespace":namespace,"session_id":session,"topic":"db","key":"k",
+            "agent_id":"a","content":format!("metric {kind}"),"ttl_seconds":600,"expected_version":0});
+        client.call("blackboard_put", put).await?;
+    }
+    for (namespace, session, kind) in scopes.into_iter().rev() {
+        let poll = json!({"namespace":namespace,"session_id":session,"since_cursor":0});
+        let page = client.call("blackboard_sync", poll).await?;
+        let content = format!("metric {kind}");
+        assert_eq!(page["entries"][0]["content"], content);
+        let query = json!({"namespace":namespace,"session_id":session,"scope":"short_term","mode":"lexical_bm25","query":"metric","top_k":8});
+        let result = client.call("memory_query", query.clone()).await?;
+        assert_eq!(result["blocks"].as_array().unwrap().len(), 1);
+        assert_eq!(result["blocks"][0]["content"], content);
+        let delete = json!({"namespace":namespace,"session_id":session,"topic":"db","key":"k","expected_version":1});
+        assert_eq!(
+            client.call("blackboard_delete", delete).await?["deleted"],
+            true
+        );
+        assert_eq!(
+            client.call("memory_query", query).await?["blocks"],
+            json!([])
+        );
+    }
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}

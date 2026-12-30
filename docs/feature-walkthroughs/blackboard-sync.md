@@ -34,6 +34,15 @@ The [board tests](../../crates/tachikoma-blackboard/src/tests.rs) exercise
 racing clients, isolation and [resource limits](../architecture/memory-and-rag.md#eviction-and-attachment-bounds)
 without waiting on real TTLs.
 
+A passive board preserves embedded zero bytes in its scope. Put distinct
+notes under `team` and `team\u0000a`, each with sessions `s` and `s\u0000b`.
+Sync and query each pair separately with `scope=short_term`,
+`mode=lexical_bm25` and a shared word. Expect only the matching note.
+Deleting one entry leaves the other scopes intact. The
+[scope test](../../crates/tachikoma-mcp/examples/shakespeare/blackboard_tests.rs)
+exercises this through MCP. Summary-enabled puts and durable queries
+reject scopes containing U+0000.
+
 ## Share original media
 
 Use a dedicated private local directory on macOS or Linux. Keep it under
@@ -72,8 +81,26 @@ let daemon = Daemon::with_media(database, media.clone()).await?;
    exercises this sequence. See [formats and limits](../architecture/local-models-and-mcp.md#attachment-input-contract).
 3. Use [core media contracts](../../crates/tachikoma-core/src/media.rs)
    from other Rust callers. Await `MediaStore::validate` with a namespace
-   and inputs. Inspect `batch.originals()` for a transient query, then drop
-   the batch, or await `batch.publish()` before passing handles to a writer.
+   and inputs. Inspect `batch.originals()` and await `batch.publish()` before
+   passing handles to a writer. Storage-only adapters implement just these
+   operations on `ValidatedBatch`. Use a `MediaResolver` with
+   `ConsolidationWorker::start` to resolve live handles. The full
+   `Daemon::with_runtime` constructor requires a `ModelMedia` adapter such
+   as `LocalMedia`. Use `ModelMedia::validate_model` followed by
+   `ModelBatch::into_query` for transient inputs. For saves, run
+   `ModelMedia::validate_documents` on a blocking worker. Only the returned
+   `DocumentBatch` can publish the checked originals via its consuming
+   `publish_documents` method, also on a blocking worker. The runtime still
+   checks the final model input independently.
+   A PNG with a comment that expands to 2 MiB can round-trip as a live note
+   while its URI exceeds the 1 MiB model metadata budget. Flush the note
+   and poll the job. Expect one failed attempt with `png_metadata`.
+   Sync still shows the original. A manual flush can retry the same version.
+   Replace the attachment to let a
+   [new revision](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/regressions.rs)
+   succeed. The [retry test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/boundaries.rs)
+   uses a resolver that returns `Busy` once. Expect two resolution calls,
+   one summary and a successful second attempt on the same job.
    For each snapshot entry, await `media.read(namespace, handle, max_bytes)`
    with `MediaStore` in scope. The result contains the original bytes.
    The [storage tests](../../crates/tachikoma-media/tests/media.rs) cover

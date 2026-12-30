@@ -24,6 +24,11 @@ impl std::fmt::Display for OversizedText {
 }
 impl std::error::Error for OversizedText {}
 
+/// Runtime requests clone both strings into compact buffers.
+pub(super) fn passage_bytes(heading: &str, body_bytes: usize) -> usize {
+    heading.len() + body_bytes
+}
+
 /// Return a nonempty prefix within both limits. An oversized first item
 /// cannot succeed by repeating the same request or advancing by zero.
 pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) -> Result<usize> {
@@ -42,7 +47,7 @@ pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) ->
 #[derive(Clone)]
 pub(super) struct Text {
     model: Arc<dyn TextModels>,
-    pub calls: BlockingCalls,
+    calls: BlockingCalls,
 }
 
 impl Text {
@@ -63,30 +68,34 @@ impl Text {
 #[derive(Clone)]
 pub(super) enum Inference {
     Text(Text),
-    Runtime(Arc<dyn ModelRuntime>),
+    Runtime(
+        Arc<dyn ModelRuntime>,
+        Option<Arc<dyn tachikoma_core::media::ModelMedia>>,
+    ),
 }
 
 impl Inference {
-    pub fn text(model: Arc<dyn TextModels>) -> Self {
-        Self::Text(Text {
-            model,
-            calls: BlockingCalls::default(),
-        })
+    pub fn text(model: Arc<dyn TextModels>, calls: BlockingCalls) -> Self {
+        Self::Text(Text { model, calls })
     }
     pub fn model_id(&self) -> &str {
         match self {
             Self::Text(m) => m.model.model_id(),
-            Self::Runtime(m) => m.model_id(),
+            Self::Runtime(m, _) => m.model_id(),
         }
     }
 
-    pub async fn query(self, text: String) -> Result<Vec<f32>> {
+    pub async fn query(self, text: String, parts: Vec<ModalityPart>) -> Result<Vec<f32>> {
         match self {
             Self::Text(m) => m.run(move |m| m.query(&text)).await,
-            Self::Runtime(m) => Ok(m
+            Self::Runtime(m, _) => Ok(m
                 .embed_query(ModalityInput {
                     title: None,
-                    parts: vec![ModalityPart::Text(text)],
+                    parts: if parts.is_empty() {
+                        vec![ModalityPart::Text(text)]
+                    } else {
+                        parts
+                    },
                 })
                 .await?),
         }
@@ -99,7 +108,7 @@ impl Inference {
                 m.run(move |m| m.rerank(&text, candidates.iter().map(String::as_str).collect()))
                     .await
             }
-            Self::Runtime(m) => {
+            Self::Runtime(m, _) => {
                 m.validate_rerank_text(&text)?;
                 for candidate in &candidates {
                     m.validate_rerank_text(candidate)?;
@@ -132,14 +141,14 @@ impl Inference {
                     })
                     .await
             }
-            Self::Runtime(m) => {
+            Self::Runtime(m, _) => {
                 let mut remaining = passages.as_mut_slice();
                 while !remaining.is_empty() {
                     let count = batch_size(
                         0,
                         remaining
                             .iter()
-                            .map(|p| p.heading_path.capacity() + p.content.capacity()),
+                            .map(|p| passage_bytes(&p.heading_path, p.content.len())),
                     )?;
                     let (batch, tail) = remaining.split_at_mut(count);
                     remaining = tail;

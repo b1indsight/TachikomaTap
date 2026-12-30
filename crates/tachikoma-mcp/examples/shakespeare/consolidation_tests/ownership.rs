@@ -9,6 +9,7 @@ async fn publish(store: &PgStore, attempt: Attempt, id: &str) -> Result<()> {
     let request: Save = serde_json::from_value(json!({"namespace":"shakespeare","source_id":id,
         "agent_id":"a","title":"Stored","content":"metric","metadata":{"sources":"wrong"}}))?;
     let passage = Passage {
+        original: None,
         parent_order: 0,
         parent_title: "Stored".into(),
         heading_path: "Stored".into(),

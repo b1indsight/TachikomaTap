@@ -11,6 +11,11 @@ const FILTER: &str = "namespace=$1 AND d.metadata @> $2 AND tags @> $3
     AND ($4::uuid IS NULL OR document_id=$4) AND ($5::text IS NULL OR source_id=$5)";
 const COLUMNS: &str = "document_id, revision, source_id, source_kind, position, parent_id, heading_path,
     parent_order, start_byte, end_byte, overlap_prefix_len,
+    modality, asset_id, media_caption,
+    CASE WHEN p.asset_id IS NOT NULL THEN
+        (SELECT jsonb_build_object('mime_type',a.mime_type,'uri',a.storage_uri,'bytes',a.byte_size)
+         FROM media_assets a WHERE a.asset_id=p.asset_id AND a.namespace=d.namespace)
+    END AS attachment,
     content, d.metadata || p.metadata AS provenance, agent_id, tags, valid_from, valid_until, recorded_at";
 
 /// Retain cutoff ties before imposing bytewise source and numeric position order.
