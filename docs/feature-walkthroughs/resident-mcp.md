@@ -137,13 +137,22 @@ are separate. LocalMedia defaults to 8192 files and 1 GiB.
 
 ## Verify the endpoint
 
-Use the [three tool calls](../feature-record/resident-mcp-daemon-and-acceptance.md#acceptance-demo)
-from separate clients. Replay the first put with version zero and check for
-`CONFLICT_VERSION_MISMATCH`. Sync from cursor 1 and expect no new entries.
-Poll `memory_job_status` with the flush job ID until `succeeded`. Then run
-the [dual-tier query](../feature-record/dual-tier-integration.md#acceptance-demo).
-Look for a live note and a long-term summary with the original entry ID.
-Use another namespace and expect no matches.
+Use a fresh session and the [three tool calls](../feature-record/resident-mcp-daemon-and-acceptance.md#acceptance-demo)
+from separate clients. Keep the same namespace and session throughout.
+
+1. Have the writer call `blackboard_put`. Save the returned `entry_id`.
+   The reader's first `blackboard_sync` should return that ID and `next_cursor=1`.
+2. Have the planner repeat the put with version zero. Expect
+   `CONFLICT_VERSION_MISMATCH`. Sync again with `since_cursor=1` and check
+   that the page is empty and the cursor is still 1.
+3. Have the planner call `blackboard_flush`. Poll `memory_job_status` with
+   the returned `job_id` until `succeeded`. Check that
+   `sources.entries[0].entry_id` matches the writer's ID. If the job fails,
+   follow [recovery steps](#stop-and-recover) before retrying.
+4. Run the [dual-tier query](../feature-record/dual-tier-integration.md#acceptance-demo)
+   from the reader. Expect a `short_term` block and a `long_term` block
+   whose `metadata.sources` matches the job's `sources`. Repeat the query
+   in an unused namespace and expect an empty `blocks` array.
 
 Run `cargo test --locked -p tachikoma-mcp --lib endpoint_tests` without a
 database or model packages to check reservation, refusal of connections

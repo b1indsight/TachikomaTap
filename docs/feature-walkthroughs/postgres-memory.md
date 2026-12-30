@@ -32,14 +32,32 @@ their individual scores and citations. After deletion, neither dense nor
 lexical search should find those children. Repeating deletion returns
 `{"deleted_documents":0,"deleted_chunks":0}`.
 
-For direct store integration use `PgStore::production(database, models.model_id())`
-and `Memory::with_chunking(board, store, Some(models), chunks)` with shared
-trait objects. The caller owns the worker handle. Drop all senders and await
-it to drain accepted saves. A failed job leaves the previous revision
-searchable. A concurrent replacement during retrieval can return
-`STORAGE_ERROR`. Retry the query against the new revision.
+For direct integration, retain a typed `Arc<PgStore>` and give the worker a
+clone. Drop all memory handles and await the worker to drain accepted saves.
+Wait for any blocking work left by cancelled requests, then recover sole
+ownership for `PgStore::close`.
 
-Call `store.close().await?` once the worker releases its store reference.
+```rust
+use std::sync::Arc;
+use tachikoma_rag::Memory;
+use tachikoma_store_pg::PgStore;
+
+let store = Arc::new(PgStore::production(database, models.model_id()).await?);
+let (memory, worker) = Memory::with_chunking(board, store.clone(), Some(models), chunks);
+// Serve requests, stop submissions and release any other handles.
+let blocking = memory.blocking_calls();
+drop(memory);
+worker.await?;
+if let Some(calls) = blocking {
+    calls.drained().await;
+}
+let store = Arc::try_unwrap(store).map_err(|_| anyhow::anyhow!("store still in use"))?;
+store.close().await?;
+```
+
+A failed job leaves the previous revision searchable. A concurrent replacement
+during retrieval can return `STORAGE_ERROR`. Retry against the new revision.
+
 In the [standalone close test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs),
 leave queued, running and retrying receipts on one connection. An independent
 reader sees them fail with `daemon shutdown` before reopening. Restart leaves

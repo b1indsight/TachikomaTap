@@ -12,9 +12,11 @@ The optional graph and contextual retrieval experiments remain outside v1.
 
 ### Acceptance demo
 
-Start the daemon with a PostgreSQL database, local model paths and persistent
-asset storage. Connect three clients in the same namespace. Use these MCP
-calls from the first two clients, polling the returned job before querying.
+Follow the [resident service walkthrough](../feature-walkthroughs/resident-mcp.md)
+to start the daemon with PostgreSQL, local models and persistent asset storage.
+Connect three clients in the same namespace. Have the writer publish the note,
+the planner flush the session and the reader poll `memory_job_status` with
+the returned `job_id` until it succeeds before querying.
 
 ```json
 {"name":"blackboard_put","arguments":{"namespace":"team","session_id":"s","topic":"database","key":"metric","agent_id":"a","content":"Use inner product for normalized embeddings.","tags":["decision"],"ttl_seconds":1800,"expected_version":0}}
@@ -23,7 +25,8 @@ calls from the first two clients, polling the returned job before querying.
 ```
 
 The reader sees a live decision and its durable summary with distinct
-tiers and source attribution. A stale edit fails without moving the cursor.
+tiers and source attribution. Compare the [source IDs and cursor](../feature-walkthroughs/resident-mcp.md#verify-the-endpoint)
+across clients. A stale edit fails without moving the cursor.
 When summarization is unavailable, job status exposes bounded retries and
 the original note remains readable subject to expiry. A restart clears
 live state while retaining committed documents and their media. Verify
