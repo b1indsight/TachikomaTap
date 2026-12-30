@@ -114,6 +114,8 @@ pub struct Span {
 #[serde(deny_unknown_fields)]
 pub struct Save {
     #[serde(default)]
+    pub attachments: Vec<media::AttachmentInput>,
+    #[serde(default)]
     pub spans: Vec<Span>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -156,6 +158,10 @@ pub struct Query {
     pub mode: String,
     #[serde(default = "text_modality")]
     pub query_modality: String,
+    #[serde(default)]
+    pub query_attachments: Vec<media::AttachmentInput>,
+    #[serde(default)]
+    pub enable_query_captioning: bool,
     pub query: Option<String>,
     #[serde(default)]
     pub filters: Filters,
@@ -208,6 +214,13 @@ pub struct Block {
 /// Document attributes kept separate from caller-controlled passage metadata.
 #[derive(Serialize)]
 pub struct Provenance {
+    pub modality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_caption: Option<String>,
+    #[serde(skip)]
+    pub attachment: Option<media::Reference>,
     pub source_kind: String,
     pub parent_order: i32,
     pub start_byte: Option<i64>,
@@ -266,6 +279,9 @@ pub trait BlackboardStore: Send + Sync {
 /// A prepared child. Its position in the parent defines its stable identity.
 #[derive(Serialize, Debug)]
 pub struct Passage {
+    /// A separate media child uses its caption as content and has no text offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<media::Original>,
     /// Zero-based parent ordinal. Explicit spans share the document parent.
     pub parent_order: usize,
     /// Heading to display when expanding this parent.

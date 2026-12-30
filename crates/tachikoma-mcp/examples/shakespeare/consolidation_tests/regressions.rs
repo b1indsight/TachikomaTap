@@ -343,6 +343,7 @@ async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
         "title":"Stored","content":"metric","metadata":{"sources":"wrong document"}}),
     )?;
     let passage = Passage {
+        original: None,
         parent_order: 0,
         parent_title: "Stored".into(),
         heading_path: "Stored".into(),

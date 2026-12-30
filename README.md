@@ -27,6 +27,16 @@ See the [walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#shak
 for expected results and the [architecture](docs/architecture/overview.md#runnable-text-demo)
 for the boundaries of this text-only implementation.
 
+## Try durable media retrieval
+
+Run two HTTP clients against a disposable PostgreSQL cluster with fixture
+models. The [walkthrough](docs/feature-walkthroughs/postgres-memory.md#save-and-query-original-media)
+also covers native indexes and installed offline models.
+
+```sh
+cargo test --locked --example shakespeare multimodal_tests
+```
+
 ## Run blackboard consolidation
 
 Follow the [two-client walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#flow-3-automatic-blackboard-summarization-into-long-term-memory)

@@ -466,3 +466,34 @@ async fn model_parts_preserve_signed_samples_and_declared_video_range() {
         ));
     }
 }
+
+#[tokio::test]
+async fn compressed_png_profiles_use_the_combined_query_budget() {
+    // Individually admissible images can exceed the processor's metadata
+    // limit together even when both compressed originals fit inline.
+    let root = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(root.path(), Default::default()).unwrap();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder
+            .add_ztxt_chunk("comment".into(), "a".repeat(600_000))
+            .unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0])
+            .unwrap();
+    }
+    let inputs = || vec![inline("image/png", &png), inline("image/png", &png)];
+    let query = media.validate("team", inputs()).await.unwrap();
+    assert!(matches!(
+        query.into_query().await,
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
+    let documents = media.validate("team", inputs()).await.unwrap();
+    assert_eq!(documents.publish_documents().await.unwrap().len(), 2);
+}

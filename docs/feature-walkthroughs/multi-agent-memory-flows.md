@@ -143,7 +143,7 @@ without downloading models.
 
 ## Shared Starting Conditions
 
-- One `tachikoma-tap` Rust daemon is running with Streamable HTTP MCP enabled (`http://127.0.0.1:8787/mcp`).
+- Start the runtime daemon in process and connect to the Streamable HTTP endpoint at `daemon.url`.
 - All three local models are preloaded in server process memory:
   - Full-modality `EmbeddingGemma 2` (740M: text + vision + audio, BF16/FP32, L2-normalized 768-dim).
   - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone + `projector.safetensors`).
@@ -174,20 +174,19 @@ without downloading models.
 
 ## Flow 2: Direct Multimodal Memory Save and Transactional Document Replacement
 
-- **Trigger:** `agent-planner` invokes `memory_save` with a Markdown design note and an attached PNG architecture diagram (or 16 kHz audio memo).
-- **Steps:**
-  1. `tachikoma-mcp` validates MIME type, byte/duration/frame bounds, and metadata schema, then enqueues a `direct_ingest` job in `memory_jobs` and returns `{ job_id, document_id, status: "queued" }`.
-  2. `tachikoma-rag` persists the raw PNG to the local content-addressed blob directory and records its metadata (`sha256`, `storage_uri`, dimensions) for `media_assets`.
-  3. The local multimodal LLM runs `describe_media` to produce a Markdown description/table extraction (`media_caption`).
-  4. `tachikoma-rag` performs recursive Parent-Child chunking on the Markdown text (tracking `heading_path`, `chunk_order`, `overlap_prefix_len`), prepares child chunks for both text and the attached diagram, pre-tokenizes CJK + Latin terms into `lexical_tokens`, and embeds all child chunks in one unified 768-dim space via full-modality `EmbeddingGemma 2` (text chunks with `title: ... | text: ...`; diagram chunk without text task prefix).
-  5. `tachikoma-store-pg` commits `documents`, `media_assets`, `parent_chunks`, and `child_chunks` in a single PostgreSQL transaction, replacing any previous chunks for `(namespace, source_id)` if `content_hash` changed, and marks `memory_jobs.status = "succeeded"`.
-- **Success criteria:**
-  - `memory_job_status(job_id)` transitions `queued -> running -> succeeded` with the committed `document_id`.
-  - Re-saving the same `source_id` with identical content is idempotent; re-saving updated content replaces prior chunks atomically without leaving stale vectors or BM25 entries.
-- **Failure and retry outcomes visible to callers:**
-  - **Invalid media input:** unsupported MIME types or oversized assets fail synchronously at `memory_save` with `UNSUPPORTED_MEDIA_FORMAT` or `MEDIA_PAYLOAD_TOO_LARGE` (no job created, no blob written).
-  - **Queue saturation:** if the bounded ingestion queue is full, `memory_save` fails synchronously with `JOB_QUEUE_SATURATED` so callers can back off.
-  - **Transient storage or inference failure:** the worker marks the job `retry_pending` with bounded exponential backoff; once attempts are exhausted, `memory_job_status` reports `status: "failed"` with `error` diagnostics and no partial document rows committed.
+Run the [two-client example](postgres-memory.md#save-and-query-original-media).
+The planner submits Markdown with up to four attachments. MCP checks the
+document fields. The shared adapter validates the entire batch and publishes
+immutable originals before the direct worker reserves a job. Poll the returned
+job ID until success. The worker embeds text, describes each original and
+embeds its native bytes through the shared scheduler. PostgreSQL commits
+`documents`, `media_assets`, `passages` and `jobs` together. Repeating a save
+replaces the same source and reuses identical assets in that namespace.
+
+Invalid media creates no job or file. Back off on `JOB_QUEUE_SATURATED` or
+`MEDIA_BUSY`. A failed direct job exposes diagnostics and keeps the previous
+revision searchable. Resubmit after correcting the failure. Automatic retries
+belong to consolidation.
 
 ---
 
@@ -369,21 +368,21 @@ cargo test --locked -p tachikoma-core --test summary_source
     1. The local multimodal LLM generates a text surrogate for the query media (or uses the caller's companion text), enabling full BM25 + cross-modal `pgvector` RRF fusion and `jina-reranker-v3.5` listwise reranking.
 - **Success criteria:**
   - Default path returns cross-modal hits with `degraded: false` and `rerank_skipped_reason: "non_text_query_without_text_surrogate"`.
-  - Caption-assisted path returns hybrid + listwise-reranked results with `rerank_skipped_reason: null`.
+  - Caption-assisted hybrid search with `rerank: true` returns listwise scores and omits `rerank_skipped_reason`.
 - **Failure outcomes visible to callers:**
   - Calling `mode: "lexical_bm25"` with a pure non-text query and `enable_query_captioning: false` fails synchronously with `INVALID_QUERY_ROUTING`.
 
 ---
 
-## Behavior Test Traceability (Planned)
+## Behavior Test Traceability
 
-| Walkthrough Flow | Target Implementation PR | Planned Behavior Test Suite |
+| Walkthrough Flow | Implementation branch | Behavior tests |
 | --- | --- | --- |
-| Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-and-mcp-core` | `crates/tachikoma-mcp/tests/blackboard_sync.rs` |
-| Flow 2: Direct multimodal save & atomic replacement | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/multimodal_ingest.rs` |
+| Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-lifecycle-and-mcp-sync` | [Blackboard MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/blackboard_tests.rs) |
+| Flow 2: Direct multimodal save & atomic replacement | `feat/durable-multimodal-ingest-and-query` | [Multimodal MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs) |
 | Flow 3: Background LLM auto-summarization & retry | `feat/durable-blackboard-consolidation` | `crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs` |
-| Flow 4: Exact metadata & dual-tier hybrid text query | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/hybrid_query.rs` |
-| Flow 5: Cross-modal non-text query & reranker skip | `feat/local-model-runtime` + `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/cross_modal_query.rs` |
+| Flow 4: Exact metadata & dual-tier hybrid text query | `feat/dual-tier-hybrid-search-inference-errors` | [Retrieval tests](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs) |
+| Flow 5: Cross-modal non-text query & reranker skip | `feat/durable-multimodal-ingest-and-query` | [Multimodal MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs) |
 
 ## Related Documents
 

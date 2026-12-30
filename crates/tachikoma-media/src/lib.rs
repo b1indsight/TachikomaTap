@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use base64::prelude::*;
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 use tachikoma_core::media::{
-    Attachment, AttachmentInput, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES,
+    Attachment, AttachmentInput, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES, MediaBudget,
     MediaError::{self, Busy, InvalidInput, Storage, Unsupported},
-    MediaStore, ValidatedBatch, ValidatedMedia,
+    MediaStore, Original, ValidatedBatch, ValidatedMedia,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -48,24 +48,73 @@ struct Batch {
     _permit: OwnedSemaphorePermit,
 }
 
+impl Batch {
+    fn publish_all(&self) -> Result<()> {
+        storage::publish(
+            &self.store.root,
+            &self.namespace,
+            self.store.limits,
+            &self.originals,
+        )
+    }
+}
+
 #[async_trait]
 impl ValidatedBatch for Batch {
     fn originals(&self) -> &[ValidatedMedia] {
         &self.originals
     }
 
+    async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>> {
+        blocking(move || {
+            for item in &self.originals {
+                preflight(std::slice::from_ref(item))?;
+            }
+            self.publish_all()?;
+            Ok(self
+                .originals
+                .into_iter()
+                .map(|item| Original {
+                    attachment: item.attachment,
+                    layout: item.layout,
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn into_query(self: Box<Self>) -> Result<Vec<tachikoma_core::models::ModalityPart>> {
+        blocking(move || {
+            preflight(&self.originals)?;
+            let _permit = self._permit;
+            self.originals
+                .into_iter()
+                .map(|item| formats::model_part(item.attachment.mime_type(), item.data))
+                .collect()
+        })
+        .await
+    }
+
     async fn publish(self: Box<Self>) -> Result<Vec<Attachment>> {
         blocking(move || {
-            storage::publish(
-                &self.store.root,
-                &self.namespace,
-                self.store.limits,
-                &self.originals,
-            )?;
+            self.publish_all()?;
             Ok(self.originals.into_iter().map(|m| m.attachment).collect())
         })
         .await
     }
+}
+
+/// Preflight one complete encoder request before allocating PCM or RGB.
+fn preflight(items: &[ValidatedMedia]) -> Result<()> {
+    let mut budget = MediaBudget::default();
+    let mut metadata = 0;
+    for item in items {
+        budget.original(item)?;
+        if item.attachment.mime_type() == "image/png" {
+            formats::png_metadata(&item.data, &mut metadata)?;
+        }
+    }
+    Ok(())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -77,10 +126,15 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn checked(namespace: &str, mime: &'static str, data: Vec<u8>) -> Result<ValidatedMedia> {
-    formats::validate(mime, &data)?;
+    let layout = formats::validate(mime, &data)?;
+    let data = data.into_boxed_slice().into_vec();
     let attachment =
         Attachment::validated(namespace, mime, storage::uri(namespace, &data), data.len());
-    Ok(ValidatedMedia { attachment, data })
+    Ok(ValidatedMedia {
+        attachment,
+        data,
+        layout,
+    })
 }
 
 impl LocalMedia {

@@ -12,6 +12,9 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
     let old = connect(&db.database()).await?;
     old.batch_execute(
         "SET search_path TO shakespeare_demo,public;
+        ALTER TABLE passages DROP COLUMN media_caption, DROP COLUMN modality, DROP COLUMN asset_id, DROP COLUMN asset_namespace;
+        DROP TABLE media_assets;
+        ALTER TABLE documents DROP CONSTRAINT documents_document_id_namespace_key;
         ALTER TABLE documents DROP COLUMN source_kind;
         ALTER TABLE jobs DROP COLUMN job_kind, DROP COLUMN sources, DROP COLUMN retry_at;
         UPDATE memory_schema SET version=3;
@@ -64,9 +67,12 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
     }
     let check = connect(&db.database()).await?;
     let version = check
-        .query_one("SELECT version FROM shakespeare_demo.upgrades", &[])
+        .query_one(
+            "SELECT array_agg(version ORDER BY version) FROM shakespeare_demo.upgrades",
+            &[],
+        )
         .await?;
-    assert_eq!(version.get::<_, i32>(0), 4);
+    assert_eq!(version.get::<_, Vec<i32>>(0), [4, 5]);
     let rows = check
         .query_one(
             "SELECT count(*),count(DISTINCT document_id)

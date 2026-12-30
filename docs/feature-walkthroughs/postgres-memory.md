@@ -96,3 +96,47 @@ It checks rollback, retries across 542 legacy rows and verifies the same
 The index validation case deliberately replaces required indexes only
 inside its temporary database. Startup reports the offending index name.
 After restoring the original index, the same document is searchable.
+
+## Save and query original media
+
+Run the [two-client scenario](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs)
+with local PostgreSQL tools on PATH. The first command uses exact search
+and fixture models. The second also exercises PostgreSQL 17 with vector
+and pg_textsearch installed. Both use private socket-only clusters.
+
+```sh
+cargo test --locked --example shakespeare multimodal_tests
+cargo test --locked --example shakespeare multimodal_tests -- --include-ignored
+```
+
+For actual inference, use the [offline host setup](local-omni-inference.md#prepare-the-host)
+and export the three local package paths. With both extensions available, run
+
+```sh
+HF_HUB_OFFLINE=1 cargo test --locked --example shakespeare --features models local_packages_multimodal -- --ignored --nocapture
+```
+
+The test starts `Daemon::production_with_runtime` and connects a writer and
+reader to `daemon.url`. To follow along on an existing runtime daemon, send
+each object below as MCP tool name and arguments. Poll `memory_job_status`
+with the returned `job_id` after saving. Wait for `succeeded` and two embeddings.
+
+```json
+{"name":"memory_save","arguments":{"namespace":"team","agent_id":"planner","source_id":"design","title":"Design","content":"# Notes\nReview the figure.","attachments":[{"mime_type":"image/png","base64":"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC"}]}}
+{"name":"memory_query","arguments":{"namespace":"team","scope":"long_term","mode":"hybrid","query":"red square","filters":{"source_id":"design"},"top_k":5,"rerank":true}}
+{"name":"memory_query","arguments":{"namespace":"team","scope":"long_term","mode":"hybrid","query_modality":"image","query_attachments":[{"mime_type":"image/png","base64":"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC"}],"filters":{"source_id":"design"},"top_k":5,"rerank":true}}
+```
+
+Inspect `trace["design:2"]`, the caption in `formatted_context` and the
+matching `media_attachments` reference. The fixture checks both recall
+scores and text reranking against a known caption. Actual descriptions vary.
+The final call uses native scores alone with `degraded: false` and
+`rerank_skipped_reason: "non_text_query_without_text_surrogate"`. Add
+`"query":"red square"` or `"enable_query_captioning":true` to enable hybrid
+ranking. For audio or video, [import a WAV or Y4M original](blackboard-sync.md#share-original-media)
+and send only its MIME and URI with the corresponding modality.
+
+Restart with the same database, model ID and blob root. The media child
+and URI remain available. Replace the source without attachments or delete
+it to remove that hit. Shared references survive. See the [retention rules](../architecture/memory-and-rag.md#durable-media-and-resource-lifetime)
+before reclaiming any files.

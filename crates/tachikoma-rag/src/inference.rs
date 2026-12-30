@@ -63,7 +63,10 @@ impl Text {
 #[derive(Clone)]
 pub(super) enum Inference {
     Text(Text),
-    Runtime(Arc<dyn ModelRuntime>),
+    Runtime(
+        Arc<dyn ModelRuntime>,
+        Arc<dyn tachikoma_core::media::ModelMedia>,
+    ),
 }
 
 impl Inference {
@@ -76,17 +79,21 @@ impl Inference {
     pub fn model_id(&self) -> &str {
         match self {
             Self::Text(m) => m.model.model_id(),
-            Self::Runtime(m) => m.model_id(),
+            Self::Runtime(m, _) => m.model_id(),
         }
     }
 
-    pub async fn query(self, text: String) -> Result<Vec<f32>> {
+    pub async fn query(self, text: String, parts: Vec<ModalityPart>) -> Result<Vec<f32>> {
         match self {
             Self::Text(m) => m.run(move |m| m.query(&text)).await,
-            Self::Runtime(m) => Ok(m
+            Self::Runtime(m, _) => Ok(m
                 .embed_query(ModalityInput {
                     title: None,
-                    parts: vec![ModalityPart::Text(text)],
+                    parts: if parts.is_empty() {
+                        vec![ModalityPart::Text(text)]
+                    } else {
+                        parts
+                    },
                 })
                 .await?),
         }
@@ -99,7 +106,7 @@ impl Inference {
                 m.run(move |m| m.rerank(&text, candidates.iter().map(String::as_str).collect()))
                     .await
             }
-            Self::Runtime(m) => {
+            Self::Runtime(m, _) => {
                 m.validate_rerank_text(&text)?;
                 for candidate in &candidates {
                     m.validate_rerank_text(candidate)?;
@@ -132,7 +139,7 @@ impl Inference {
                     })
                     .await
             }
-            Self::Runtime(m) => {
+            Self::Runtime(m, _) => {
                 let mut remaining = passages.as_mut_slice();
                 while !remaining.is_empty() {
                     let count = batch_size(

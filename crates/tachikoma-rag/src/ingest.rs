@@ -50,6 +50,7 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
         }
         let tokens = passage_tokens(&heading_path, text);
         passages.push(Passage {
+            original: None,
             parent_order: 0,
             parent_title: request.title.clone(),
             joiner: if start > 0 && span.overlap_prefix_len == 0 {
@@ -77,12 +78,21 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     Ok(passages)
 }
 
+/// Only immutable references travel through the bounded writer queue.
+pub(super) struct Document {
+    pub request: Save,
+    pub originals: Vec<tachikoma_core::media::Original>,
+}
+
 /// All model work precedes replacement, so failures leave the previous document intact.
 pub async fn ingest(
     store: &dyn LongTermStore,
     models: Option<&Inference>,
     attempt: Attempt,
-    mut request: Save,
+    Document {
+        mut request,
+        originals,
+    }: Document,
     config: super::Chunking,
     source: DocumentSource,
 ) -> Result<()> {
@@ -97,6 +107,22 @@ pub async fn ingest(
                     .map_err(|_| anyhow::anyhow!("Summary embedding timed out"))??
             }
         };
+    }
+    if !originals.is_empty() {
+        let Some(Inference::Runtime(runtime, media)) = models else {
+            anyhow::bail!("Media requires full runtime")
+        };
+        let first = passages.last().unwrap().parent_order + 1;
+        for (i, original) in originals.into_iter().enumerate() {
+            let part = media
+                .resolve(&request.namespace, &original.attachment)
+                .await
+                .map_err(|err| anyhow::anyhow!("Cannot resolve original: {err:?}"))?;
+            let child =
+                super::media::encode(runtime.as_ref(), original, part, first + i, &request.title)
+                    .await?;
+            passages.push(child);
+        }
     }
     store
         .commit(attempt, request, passages, models.map(Inference::model_id))

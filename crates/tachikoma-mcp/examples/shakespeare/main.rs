@@ -10,6 +10,8 @@ mod corpus;
 #[cfg(feature = "models")]
 mod evaluation;
 #[cfg(test)]
+mod multimodal_tests;
+#[cfg(test)]
 mod passage_tests;
 
 use anyhow::{Result, ensure};

@@ -246,9 +246,9 @@ Only the demo keeps an exact vector snapshot, keyed by namespace, filters
 and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
 Production sessions share a lock and read PostgreSQL directly. To upgrade
-to version 4, the migration transaction also needs the exclusive lock.
-An active v3 writer prevents the upgrade. After two seconds the transaction
-rolls back. Disconnect old writers and retry. Version 4 sessions may coexist.
+to version 5, the migration transaction also needs the exclusive lock.
+An active older writer prevents the upgrade. After two seconds the transaction
+rolls back. Disconnect old writers and retry. Version 5 sessions may coexist.
 After migration the service caps database lock waits at one second and keeps
 shorter configured limits.
 
@@ -309,9 +309,41 @@ overlap. This conservative estimate covers text and term expansion.
 It excludes request metadata, allocator overhead and model workspace.
 Over-budget jobs fail before replacement.
 
+### Durable media and resource lifetime
+
+[Version 5](../../crates/tachikoma-store-pg/src/v5.sql) defaults existing
+passages to text without changing their tokens, vectors or IDs. Composite
+foreign keys bind a media child to its document and asset in one namespace.
+The catalog checks the namespace hash and digest against the URI. The
+[writer](../../crates/tachikoma-store-pg/src/assets.rs) inserts assets in
+digest order after the job owner, attempt and document generation checks.
+Concurrent saves share the unique namespace and hash pair. The next SQL
+statement sees committed winners and checks URI, byte size and MIME before
+linking each child. Replacement, new links and job success commit together.
+A rollback restores the old revision, including its original links.
+
+[Direct ingestion](../../crates/tachikoma-rag/src/ingest.rs) enqueues compact
+handles after publication. It reopens one verified original at a time.
+The shared runtime produces Markdown and a separate native vector. Text spans
+and implicit chunks retain their positions. Each subsequent media passage has
+its own parent, null text offsets, zero overlap and caption as both content
+and `media_caption`. Caption terms feed BM25. Text reranking sees the same
+caption. Parent expansion checks the revision and escapes the caption just
+like text. Only selected media passages expose references. Summary provenance
+remains in the immutable receipt and the corresponding document metadata.
+
+A failed reservation, cancelled request, failed worker or lost process may
+leave a published file without a catalog entry. Replacement and deletion
+retire links only. Catalog rows and immutable files may still be referenced
+by other documents, live notes, summary citations or previously issued URIs.
+Only committed passages can produce hits. The directory quota includes
+unlinked files. Back up the blob root with the database. Reclaim space
+offline only after stopping writers and checking all retained references
+including external clients. There is no automatic garbage collection.
+
 ### Target schema for the full multimodal service
 
-The following schema is a design sketch. The text implementation above
+The following schema is a design sketch. The deployed schema above
 uses `passages` for children and grouped parents and `jobs` for receipts.
 All durable relational metadata, Parent-Child chunks, dense embeddings, BM25 lexical tokens, and asynchronous job records live inside a single PostgreSQL database. Large binary media payloads live outside PostgreSQL in the content-addressed blob store and are referenced transactionally via `media_assets`.
 
@@ -412,10 +444,17 @@ sequenceDiagram
     participant Models as tachikoma-models
     participant PG as tachikoma-store-pg
 
-    Agent->>MCP: memory_query(scope, mode, query_modality, query, attachments, filters, top_k, rerank)
+    Agent->>MCP: memory_query(scope, mode, query_modality, query, query_attachments, enable_query_captioning, filters, top_k, rerank)
     MCP->>RAG: execute_query(req)
 
-    par Short-term lookup (when scope is short_term or both)
+    opt media query
+        RAG->>RAG: validate and decode through ModelMedia
+        opt captioning enabled without companion text
+            RAG->>Models: describe_media(Query)
+            Models-->>RAG: text surrogate or failure
+        end
+    end
+    par Short-term lookup (live scope and text available)
         RAG->>BB: query_entries(namespace, session, query, filters)
         BB-->>RAG: BlackboardHits
     and Long-term lookup (when scope is long_term or both)
@@ -427,15 +466,17 @@ sequenceDiagram
                 RAG->>Models: embed_query(modality_input) [EmbeddingGemma 2 740M]
                 Models-->>RAG: Normalized 768-dim query vector
             end
-            RAG->>PG: query_candidates(bm25_top=50, vector_top=50, filters)
-            PG-->>RAG: LexicalRanks + VectorRanks
-            RAG->>RAG: rrf_fuse(k=60) -> Top-50 child candidates
+            RAG->>PG: query_candidates(enabled routes, filters, limit)
+            PG-->>RAG: Ranked children with original references
+            opt both routes active
+                RAG->>RAG: rrf_fuse(k=60) -> Top-50 child candidates
+            end
             opt rerank == true and text query available
                 RAG->>Models: rerank(text_query, child_texts_and_captions, top_k) [jina-reranker-v3.5]
                 Models-->>RAG: RelevanceScores -> Top-K child hits
             end
-            RAG->>PG: fetch_parents_neighbors_and_assets(top_k_child_ids)
-            PG-->>RAG: ParentChunks + AdjacentChunks + MediaAssetRefs
+            RAG->>PG: parents(namespace, selected parent IDs and revisions)
+            PG-->>RAG: Complete parent text and captions
             RAG->>RAG: parent_child_dedup + overlap_stitch + ascending_tail_format
         end
     end
@@ -448,11 +489,22 @@ sequenceDiagram
 
 | `mode` | `query_modality` | Retrieval paths executed | Reranking (`jina-reranker-v3.5`) |
 | --- | --- | --- | --- |
-| `metadata_exact` | Any | PostgreSQL metadata/tag/ID filter only | Skipped (deterministic match) |
+| `metadata_exact` | `text` | PostgreSQL metadata/tag/ID filter only | Skipped (deterministic match) |
 | `lexical_bm25` | `text` | PostgreSQL BM25 over `lexical_tokens` | Optional when `rerank: true` |
 | `vector` | `text` / `image` / `audio` / `video` / `mixed` | Full-modality `EmbeddingGemma 2` -> `pgvector` `<#>` | Runs if text query present; skipped with `rerank_skipped_reason` on pure non-text query unless `enable_query_captioning: true` |
 | `hybrid` | `text` (or `mixed` with text) | Metadata filter + BM25 Top-50 + `pgvector` Top-50 -> RRF (`k=60`) Top-50 | Single-pass listwise over child text + `media_caption` surrogates -> Top-K (default 20) |
 | `hybrid` | Pure `image` / `audio` / `video` | Native cross-modal `pgvector` Top-50 (plus BM25 if `enable_query_captioning: true` generates a text query) | Skipped with `rerank_skipped_reason: "non_text_query_without_text_surrogate"` unless `enable_query_captioning: true` |
+
+[Query preparation](../../crates/tachikoma-rag/src/media.rs) sends only
+the original media parts to the dense encoder. Companion text or generated
+captions supply the lexical terms and the optional reranking query.
+Without either, `both` skips live lexical matching and uses the same filtered
+durable vector path as `long_term`. Intentional bypass reports
+`non_text_query_without_text_surrogate` without degradation. A failed
+opt-in caption additionally reports `query_caption_unavailable`. A native
+embedding failure without a lexical route returns `INFERENCE_ERROR`.
+With a surrogate, hybrid fallback and reranker failure preserve the existing
+score trace and reasons.
 
 ### Dual-tier text results
 

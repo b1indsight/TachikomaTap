@@ -246,12 +246,15 @@ impl Pipeline {
             )
             .await
             .context("Summary timed out")??;
-            let encoder = Inference::Runtime(self.models.clone());
+            let encoder = Inference::Runtime(self.models.clone(), self.media.clone());
             ingest::ingest(
                 self.store.as_ref(),
                 Some(&encoder),
                 attempt,
-                request,
+                ingest::Document {
+                    request,
+                    originals: vec![],
+                },
                 self.chunks,
                 DocumentSource::Consolidation,
             )

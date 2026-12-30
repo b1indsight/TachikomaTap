@@ -162,6 +162,7 @@ fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
     for child in children {
         let text = &content[child.start..child.end];
         passages.push(Passage {
+            original: None,
             parent_order: child.parent_order,
             parent_title: child.heading.to_string(),
             joiner: content[child.joiner_start..child.start].into(),

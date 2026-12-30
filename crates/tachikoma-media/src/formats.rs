@@ -3,7 +3,7 @@
 use image::{ImageDecoder, codecs::webp::WebPDecoder};
 use std::io::Cursor;
 use tachikoma_core::media::MediaError::{self, Unsupported};
-use tachikoma_core::models::ModalityPart;
+use tachikoma_core::{media::Layout, models::ModalityPart};
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, options::DecoderOptions},
@@ -83,7 +83,7 @@ fn check_indices(frame: &png::OutputInfo, data: &[u8], entries: usize) -> Result
 
 /// Consume ancillary chunks after IDAT as well as the frame. Only the
 /// decoder can distinguish a real IEND from the same bytes in metadata.
-fn png(data: &[u8]) -> Result<()> {
+fn png(data: &[u8]) -> Result<Layout> {
     let mut source = Cursor::new(data);
     let mut options = png::DecodeOptions::default();
     options.set_ignore_adler32(false);
@@ -96,6 +96,10 @@ fn png(data: &[u8]) -> Result<()> {
     if info.animation_control.is_some() {
         return Err(Unsupported);
     }
+    let layout = Layout::Image {
+        width: info.width,
+        height: info.height,
+    };
     pixels(info.width as usize, info.height as usize)?;
     let entries = if info.color_type == png::ColorType::Indexed {
         Some(indexed_palette_len(data, info)?)
@@ -111,12 +115,12 @@ fn png(data: &[u8]) -> Result<()> {
     if source.position() != data.len() as u64 {
         return Err(Unsupported);
     }
-    Ok(())
+    Ok(layout)
 }
 
 /// Check geometry before decoding a still image. Raw audio and video allow
 /// exact duration/frame accounting without codecs or trusting container hints.
-pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
+pub fn validate(mime: &str, data: &[u8]) -> Result<Layout> {
     match mime {
         "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data),
         "image/jpeg" if data.ends_with(&[0xff, 0xd9]) => {
@@ -132,7 +136,10 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             if jpeg.inner_reader().position().map_err(|_| Unsupported)? != data.len() as u64 {
                 return Err(Unsupported);
             }
-            Ok(())
+            Ok(Layout::Image {
+                width: w as u32,
+                height: h as u32,
+            })
         }
         "image/webp" => {
             // A simple bitstream has one geometry. Extended canvases can
@@ -148,10 +155,20 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             let (width, height) = decoder.dimensions();
             pixels(width as usize, height as usize)?;
             let mut buffer = vec![0; decoder.total_bytes() as usize];
-            decoder.read_image(&mut buffer).map_err(|_| Unsupported)
+            decoder.read_image(&mut buffer).map_err(|_| Unsupported)?;
+            Ok(Layout::Image { width, height })
         }
-        "audio/wav" => wav(riff(data, b"WAVE")?).map(drop),
-        "video/x-yuv4mpeg" => video(data).map(drop),
+        "audio/wav" => wav(riff(data, b"WAVE")?).map(|(rate, channels, pcm)| Layout::Audio {
+            rate,
+            channels,
+            samples: pcm.len() / 2,
+        }),
+        "video/x-yuv4mpeg" => video(data).map(|v| Layout::Video {
+            width: v.w as u32,
+            height: v.h as u32,
+            fps: v.fps,
+            frames: v.frames.len() / (6 + v.w * v.h * 3 / 2),
+        }),
         _ => Err(Unsupported),
     }
 }
@@ -370,8 +387,62 @@ pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
             validate(mime, &data)?;
             Ok(ModalityPart::Image {
                 mime_type: mime.into(),
-                bytes: data,
+                bytes: data.into_boxed_slice().into_vec(),
             })
         }
     }
+}
+
+/// Mirror the runtime's PNG ancillary and inflated text/profile ceiling
+/// (tachikoma_images.py). The PNG validator already checked framing and CRCs.
+pub fn png_metadata(data: &[u8], used: &mut usize) -> Result<()> {
+    use std::io::Read;
+    const MAX: usize = 1 << 20;
+    let mut chunks = &data[8..];
+    while !chunks.is_empty() {
+        let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        let kind = &chunks[4..8];
+        let payload = &chunks[8..8 + len];
+        chunks = &chunks[12 + len..];
+        if kind[0] & 32 != 0 {
+            *used += len + 12;
+            MediaError::check("png_metadata", *used, MAX)?;
+        }
+        if !matches!(kind, b"iTXt" | b"zTXt" | b"iCCP") {
+            continue;
+        }
+        let after_nul = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .position(|&b| b == 0)
+                .map(|i| i + 1)
+                .ok_or(Unsupported)
+        };
+        let body = &payload[after_nul(payload)?..];
+        let compressed = if kind == b"iTXt" {
+            let [flag, 0, fields @ ..] = body else {
+                return Err(Unsupported);
+            };
+            let fields = &fields[after_nul(fields)?..];
+            let text = &fields[after_nul(fields)?..];
+            match flag {
+                0 => continue,
+                1 => text,
+                _ => return Err(Unsupported),
+            }
+        } else {
+            body.strip_prefix(&[0]).ok_or(Unsupported)?
+        };
+        let mut decoder = flate2::bufread::ZlibDecoder::new(compressed);
+        *used += std::io::copy(
+            &mut decoder.by_ref().take((MAX + 1 - *used) as u64),
+            &mut std::io::sink(),
+        )
+        .map_err(|_| Unsupported)? as usize;
+        MediaError::check("png_metadata", *used, MAX)?;
+        if decoder.total_in() != compressed.len() as u64 {
+            return Err(Unsupported);
+        }
+    }
+    Ok(())
 }

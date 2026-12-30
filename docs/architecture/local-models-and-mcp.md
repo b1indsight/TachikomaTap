@@ -207,8 +207,8 @@ revisions. An empty array selects none. An empty capture returns
 A successful nonempty capture returns after PostgreSQL reserves the job.
 Use its UUID to poll. The job kind is `blackboard_consolidate` or
 `direct_ingest`. Summary hits carry the original descriptors in
-`metadata.sources.entries[].attachments`. Direct multimodal save and query
-and the separate media index are still planned.
+`metadata.sources.entries[].attachments`. Direct media children use the
+same indexes as text and return [original references](#attachment-input-contract).
 
 Runtime-enabled puts reject U+0000 in namespace, session, topic, key or
 agent ID before publishing media. PostgreSQL cannot persist those fields.
@@ -272,8 +272,9 @@ or cancelled first save returns two zeroes. Live notes are unaffected.
 
 ### Attachment Input Contract
 
-The live `blackboard_put` tool accepts optional `attachments`. The shared
-contract also targets future `memory_save` and `memory_query` media inputs.
+Use `attachments` on `blackboard_put` and `memory_save`, or
+`query_attachments` on `memory_query`. Durable media operations require
+`Daemon::with_runtime` or `Daemon::production_with_runtime`.
 Each object requires `mime_type` and exactly one string field, `base64`
 (standard padded alphabet) or `uri` (a store-issued
 `blob:sha256:<namespace-sha256>-<original-sha256>` in lowercase hex).
@@ -294,6 +295,27 @@ axis and 8,388,608 pixels per image or frame.
 | `image/webp` | Simple single VP8 or VP8L WebP, without extended canvas |
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
 | `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames. Optional `XCOLORRANGE=FULL` or `XCOLORRANGE=LIMITED` once, default limited. Reject conflicting or unknown range declarations. |
+
+For direct ingestion and search the adapter checks the runtime budget
+before publication, job creation, PCM/RGB conversion or inference. Each
+document attachment is encoded separately. Query attachments share one
+input with up to 16 MiB of encoded image bytes and MIME strings, decoded
+f32 PCM and RGB frames combined. Still images share 16 million pixels and
+1 MiB of PNG ancillary data including inflated profiles and text. Audio
+must be 16–48 kHz and 10 ms to 30 s per clip, up to 60 s combined. Video
+must be at least 8 by 8 and yield at most 32 sampled frames combined.
+The runtime checks actual allocation capacities and processor context again.
+A format error or exceeded limit rejects the entire batch, including valid
+items before the offending one.
+
+Use `image`, `audio`, `video` or `mixed` for `query_modality`. All inputs
+must match the named kind unless using `mixed`. Supply one to four inputs,
+`vector` or `hybrid`, a durable scope and `top_k` from 1 to 50. Omit
+`query` for native retrieval. A companion query takes precedence over
+`enable_query_captioning`, which defaults to false. Query inputs never
+publish files. Each selected media child contributes one `media_attachments`
+entry containing `doc_id`, `passage_id`, `asset_id`, `modality`, `mime_type`,
+`bytes` and `uri`. Only MIME and URI are needed to reuse it.
 
 Resolution holds one media worker permit from the namespace and identity
 checked read through conversion. It decodes signed little-endian PCM and

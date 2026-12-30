@@ -80,6 +80,7 @@ fn blank(value: &str) -> bool {
 
 fn memory_error(error: MemoryError) -> CallToolResult {
     CallToolResult::structured_error(match error {
+        MemoryError::Media(error) => return media_error(error),
         MemoryError::InvalidInput(reason) => return invalid(reason),
         MemoryError::InvalidRoute(reason) => {
             json!({"code": "INVALID_QUERY_ROUTING", "message": reason})
@@ -222,7 +223,9 @@ impl Tools {
         CallToolResult::structured(json!(self.board.sync(request)))
     }
 
-    #[tool(description = "Queue a text passage for durable storage")]
+    #[tool(
+        description = "Queue text and optional original images, WAV audio or Y4M video for durable storage"
+    )]
     async fn memory_save(&self, Parameters(request): Parameters<Save>) -> CallToolResult {
         if [
             &request.namespace,
@@ -264,19 +267,36 @@ impl Tools {
     }
 
     #[tool(
-        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. Live notes require session_id. Metadata filters apply to documents."
+        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. For image, audio, video or mixed queries provide query_attachments. Add query text or enable_query_captioning for text ranking. Live notes require session_id. Metadata filters apply to documents."
     )]
     async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
         if request.namespace.trim().is_empty() || request.top_k == 0 {
             return invalid("Provide namespace and a positive top_k");
         }
         match self.memory.query(request).await {
-            Ok(result) => CallToolResult::structured(json!({
-                "formatted_context": result.formatted_context, "blocks": result.blocks, "trace": result.trace,
-                "media_attachments": [], "degraded": !result.degradation_reasons.is_empty(),
-                "degradation_reason": result.degradation_reasons.first(),
-                "degradation_reasons": result.degradation_reasons
-            })),
+            Ok(result) => {
+                let attachments: Vec<_> = result
+                    .blocks
+                    .iter()
+                    .filter_map(|block| {
+                        let p = block.provenance.as_ref()?;
+                        let item = p.attachment.as_ref()?;
+                        Some(json!({"doc_id":block.doc_id,"passage_id":block.passage_id,
+                        "asset_id":p.asset_id,"modality":p.modality,
+                        "mime_type":item.mime_type,"bytes":item.bytes,"uri":item.uri}))
+                    })
+                    .collect();
+                let mut response = json!({
+                    "formatted_context": result.formatted_context, "blocks": result.blocks, "trace": result.trace,
+                    "media_attachments": attachments, "degraded": !result.degradation_reasons.is_empty(),
+                    "degradation_reason": result.degradation_reasons.first(),
+                    "degradation_reasons": result.degradation_reasons
+                });
+                if let Some(reason) = result.rerank_skipped_reason {
+                    response["rerank_skipped_reason"] = json!(reason);
+                }
+                CallToolResult::structured(response)
+            }
             Err(error) => memory_error(error),
         }
     }
@@ -437,8 +457,13 @@ impl Daemon {
                 let models = models.tracked(calls.clone()).unwrap_or(models);
                 let (board, wakes) = Blackboard::with_consolidation(Default::default(), policy);
                 let board = Arc::new(board);
-                let (memory, writer) =
-                    Memory::with_runtime(board.clone(), store.clone(), models.clone(), chunking);
+                let (memory, writer) = Memory::with_runtime(
+                    board.clone(),
+                    store.clone(),
+                    models.clone(),
+                    originals.clone(),
+                    chunking,
+                );
                 let (worker, scanner) = ConsolidationWorker::start_until(
                     board.clone(),
                     wakes,

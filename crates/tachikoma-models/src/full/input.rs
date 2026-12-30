@@ -5,7 +5,8 @@ use tachikoma_core::models::{
     MAX_BATCH_ITEMS, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelError, SummarizationBatch,
 };
 
-pub(super) const REQUEST_BYTES: usize = 16 * 1024 * 1024;
+use tachikoma_core::media::MediaBudget;
+pub(super) use tachikoma_core::media::{REQUEST_BYTES, video_indices};
 const MAX_PARTS: usize = 64;
 
 fn require(condition: bool, message: &str) -> Result<(), ModelError> {
@@ -16,43 +17,15 @@ fn require(condition: bool, message: &str) -> Result<(), ModelError> {
     }
 }
 
-/// Select the first frame in each populated second of the source timeline.
-pub(super) fn video_indices(frames: usize, fps: f32) -> impl Iterator<Item = usize> {
-    let second = move |i: usize| (i as f32 / fps) as usize;
-    (0..frames).filter(move |&i| i == 0 || second(i) != second(i - 1))
-}
-
 #[derive(Default)]
 pub(super) struct Budget {
-    bytes: usize,
+    media: MediaBudget,
     text: usize,
     metadata: usize,
     parts: usize,
-    frames: usize,
-    audio: Vec<(u128, u128)>,
 }
 
 impl Budget {
-    fn charge_audio(&mut self, frames: usize, rate: usize) -> Result<(), ModelError> {
-        // Feature extraction pads all clips to the longest in the request.
-        require(self.audio.len() < 8, "audio budget exceeded")?;
-        self.audio.push((frames as u128, rate as u128));
-
-        // Add fractional seconds in exact common ticks. Keeping whole seconds
-        // separate bounds the fractional sum by 8 * 48000^8, which fits u128.
-        let ticks_per_second: u128 = self.audio.iter().map(|&(_, rate)| rate).product();
-        let mut seconds = 0;
-        let mut ticks = 0;
-        for &(frames, rate) in &self.audio {
-            seconds += frames / rate;
-            ticks += (frames % rate) * (ticks_per_second / rate);
-        }
-        require(
-            seconds + ticks.div_ceil(ticks_per_second) <= 60,
-            "audio budget exceeded",
-        )
-    }
-
     // Half the 1 MiB overhead allowance is for container allocations. The
     // remainder covers bounded text, sampling metadata and up to 32 vectors.
     pub fn container<T>(&mut self, items: &Vec<T>) -> Result<(), ModelError> {
@@ -73,7 +46,8 @@ impl Budget {
     }
 
     pub fn media(&mut self, part: &ModalityPart) -> Result<(), ModelError> {
-        match part {
+        let invalid = |err| ModelError::Invalid(format!("Invalid model media: {err:?}"));
+        let bytes = match part {
             ModalityPart::Text(_) => return Err(ModelError::Invalid("media required".into())),
             ModalityPart::Image { mime_type, bytes } => {
                 require(
@@ -83,24 +57,17 @@ impl Budget {
                     ) && !bytes.is_empty(),
                     "invalid image",
                 )?;
-                self.bytes += bytes.capacity() + mime_type.capacity();
+                bytes.capacity() + mime_type.capacity()
             }
             ModalityPart::Audio {
                 sample_rate,
                 channels,
                 pcm,
             } => {
-                let rate = *sample_rate as usize;
-                let channels = *channels as usize;
-                require(
-                    (16000..=48000).contains(&rate)
-                        && (1..=2).contains(&channels)
-                        && pcm.len().is_multiple_of(channels)
-                        && (rate.div_ceil(100)..=rate * 30).contains(&(pcm.len() / channels)),
-                    "expected 10ms to 30s of mono/stereo PCM at 16–48 kHz",
-                )?;
-                self.charge_audio(pcm.len() / channels, rate)?;
-                self.bytes += pcm.capacity() * size_of::<f32>();
+                self.media
+                    .audio(pcm.len(), *sample_rate, *channels)
+                    .map_err(invalid)?;
+                pcm.capacity() * size_of::<f32>()
             }
             ModalityPart::VideoFrames {
                 width,
@@ -108,27 +75,20 @@ impl Budget {
                 fps,
                 frames,
             } => {
-                require(
-                    (8..=8192).contains(width)
-                        && (8..=8192).contains(height)
-                        && (0.1..=120.).contains(fps)
-                        && !frames.is_empty()
-                        && frames.len() <= 256,
-                    "invalid RGB video dimensions, rate or frame count",
-                )?;
+                self.media
+                    .video(*width, *height, *fps, frames.len())
+                    .map_err(invalid)?;
                 self.container(frames)?;
-                self.frames += video_indices(frames.len(), *fps).count();
-                require(self.frames <= 32, "sampled video frame budget exceeded")?;
                 for frame in frames {
                     require(
                         frame.len() == (*width * *height * 3) as usize,
                         "invalid RGB frame length",
                     )?;
-                    self.bytes += frame.capacity();
                 }
+                frames.iter().map(Vec::capacity).sum()
             }
-        }
-        require(self.bytes <= REQUEST_BYTES, "media byte budget exceeded")
+        };
+        self.media.bytes(bytes).map_err(invalid)
     }
 
     pub fn document(&mut self, input: &ModalityInput) -> Result<(), ModelError> {

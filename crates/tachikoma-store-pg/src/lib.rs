@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_postgres::{Client, NoTls, Row, types::Json};
 use uuid::Uuid;
 
+mod assets;
 mod dense;
 mod migration;
 mod search;
@@ -131,6 +132,10 @@ fn block(row: Row) -> Block {
     Block {
         parent_id: Some(row.get("parent_id")),
         provenance: Some(Provenance {
+            modality: row.get("modality"),
+            asset_id: row.get("asset_id"),
+            media_caption: row.get("media_caption"),
+            attachment: row.get::<_, Option<Json<_>>>("attachment").map(|v| v.0),
             source_kind: row.get("source_kind"),
             parent_order: row.get("parent_order"),
             start_byte: row.get("start_byte"),
@@ -327,15 +332,20 @@ impl LongTermStore for PgStore {
         // Search merges document || passage. Only the receipt can supply
         // summary citations, even when another writer completes this job.
         if row.get::<_, &str>(1) == "blackboard_summary" {
+            ensure!(
+                passages.iter().all(|p| p.original.is_none()),
+                "Unexpected summary asset"
+            );
             for passage in &mut passages {
                 passage.metadata.remove("sources");
             }
         }
+        assets::register(&tx, &request.namespace, &passages).await?;
         tx.execute("DELETE FROM passages WHERE document_id = $1", &[&parent])
             .await?;
         tx.execute(
             include_str!("replace.sql"),
-            &[&parent, &Json(passages), &model],
+            &[&parent, &Json(passages), &model, &request.namespace],
         )
         .await?;
         let updated = tx

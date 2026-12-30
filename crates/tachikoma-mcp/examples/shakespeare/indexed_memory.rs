@@ -196,6 +196,7 @@ async fn stale_workers_cannot_overwrite_or_resurrect() -> Result<()> {
     let store = PgStore::production(&db.database(), "test").await?;
     let request = || serde_json::from_value::<Save>(scene("stale", "old")).unwrap();
     let passage = || Passage {
+        original: None,
         parent_order: 0,
         parent_title: "Hamlet".into(),
         joiner: String::new(),
@@ -803,9 +804,9 @@ async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
         "SET search_path TO shakespeare_demo, public;
         DO $$ BEGIN
         IF (SELECT last_value FROM token_writes) <> 257
-            OR (SELECT version FROM memory_schema) <> 4
+            OR (SELECT version FROM memory_schema) <> 5
             OR (SELECT count(*) FROM passages WHERE tokens = ARRAY['title','ος']) <> 257 THEN
-            RAISE EXCEPTION 'incomplete version 4 migration';
+            RAISE EXCEPTION 'incomplete version 5 migration';
         END IF;
         END $$",
     )?;

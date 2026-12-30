@@ -209,6 +209,7 @@ async fn lost_owner_releases_claim_and_standalone_workers_drain() -> Result<()> 
         board.clone(),
         store.clone(),
         direct_models.clone(),
+        Arc::new(Reads::default()),
         Default::default(),
     );
     let (worker, scanner) = ConsolidationWorker::start(

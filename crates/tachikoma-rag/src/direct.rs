@@ -3,7 +3,8 @@ use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use futures_util::{FutureExt, StreamExt, stream};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
-    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, models::DocumentSource,
+    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, media::ValidatedBatch,
+    models::DocumentSource,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -12,9 +13,9 @@ use tokio::{
 use uuid::Uuid;
 
 const CAPACITY: usize = 16;
-type Work = (Uuid, Save);
+type Work = (Uuid, ingest::Document);
 struct Reservation {
-    request: Save,
+    document: ingest::Document,
     slot: mpsc::OwnedPermit<Work>,
     reply: oneshot::Sender<Result<Job, MemoryError>>,
 }
@@ -36,14 +37,14 @@ impl Queue {
         let worker = tokio::spawn(async move {
             let reserve = async {
                 while let Some(Reservation {
-                    request,
+                    document,
                     slot,
                     reply,
                 }) = pending.recv().await
                 {
-                    let result = match store.enqueue(&request).await {
+                    let result = match store.enqueue(&document.request).await {
                         Ok(job) => {
-                            slot.send((job.job_id, request));
+                            slot.send((job.job_id, document));
                             Ok(job)
                         }
                         Err(error) => Err(match error.downcast_ref::<RejectedSource>() {
@@ -110,17 +111,31 @@ impl Queue {
         )
     }
 
-    pub async fn save(&self, request: Save) -> Result<Job, MemoryError> {
+    pub async fn save(
+        &self,
+        request: Save,
+        batch: Option<Box<dyn ValidatedBatch>>,
+    ) -> Result<Job, MemoryError> {
         // Every reservation owns a write slot before it reaches the database.
         let slot = self
             .writes
             .clone()
             .try_reserve_owned()
             .map_err(MemoryError::admission)?;
+        // Admission cannot strand files on queue saturation. The adapter checks
+        // the whole batch against model limits before writing any original.
+        let originals = match batch {
+            Some(batch) => batch
+                .publish_documents()
+                .await
+                .map_err(MemoryError::Media)?,
+            None => vec![],
+        };
+        let document = ingest::Document { request, originals };
         let (reply, receipt) = oneshot::channel();
         self.reservations
             .try_send(Reservation {
-                request,
+                document,
                 slot,
                 reply,
             })

@@ -50,17 +50,17 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         .await?;
     let version: i32 = row.get(0);
     ensure!(
-        (0..=4).contains(&version),
+        (0..=5).contains(&version),
         "Unsupported memory schema version {version}"
     );
     let checkpoint = row.get::<_, Option<&str>>(1);
-    if version < 4 && model.is_some() {
-        // A v3 writer holds the shared session lock and does not check
-        // document kind. Exclude it until COMMIT. The migration lock above
-        // serializes new opens, which will then observe version 4.
+    if version < 5 && model.is_some() {
+        // An older writer shares the session lock but cannot return
+        // original references. Exclude it until COMMIT. The migration lock above
+        // serializes new opens, which will then observe version 5.
         tx.batch_execute("SET LOCAL lock_timeout='2s'; SELECT pg_advisory_xact_lock(78643402)")
             .await
-            .context("Disconnect existing writers before upgrading memory to v4")?;
+            .context("Disconnect existing writers before upgrading memory to v5")?;
         tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
             .await?;
     }
@@ -83,6 +83,9 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     }
     if version < 4 {
         tx.batch_execute(include_str!("v4.sql")).await?;
+    }
+    if version < 5 {
+        tx.batch_execute(include_str!("v5.sql")).await?;
     }
     if let Some(model) = model {
         tx.batch_execute("SET search_path TO shakespeare_demo, public")

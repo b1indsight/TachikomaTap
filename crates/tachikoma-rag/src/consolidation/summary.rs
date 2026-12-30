@@ -16,6 +16,7 @@ pub(super) async fn distill(
 ) -> Result<Save> {
     let snapshot = source.snapshot();
     let mut request = Save {
+        attachments: vec![],
         namespace: snapshot.namespace.clone(),
         source_id: source.id().into(),
         agent_id: "consolidation".into(),
