@@ -41,8 +41,11 @@ bounded stop, empty live state, retained committed originals and jobs,
 and no abandoned running receipt. Exercise invalid startup and forced drain.
 A concurrent startup must leave the final upload slot available. An occupied
 port must fail before loading even invalid model packages. Check that the
-address is reusable after failed initialization. Initialize MCP with the
-listener origin and without Origin on both ephemeral and custom routes.
+address is reusable after failed initialization. On Linux, a second service
+on the same IP and port must fail before loading dependencies even during
+TCP address reuse. Other addresses and ephemeral listeners stay independent.
+Initialize MCP with the listener origin and without Origin on both
+ephemeral and custom routes.
 Expect HTTP 403 for a different origin. Verify that an admitted save with
 more than four attachments always reports the count limit before layout
 or clock checks.

@@ -545,8 +545,6 @@ async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> 
             Err(e) => return Err(e.into()),
         }
     };
-    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err());
-    assert!(matches!(reserve(addr), Err(e) if e.0.kind() == std::io::ErrorKind::AddrInUse));
     let daemon = start(endpoint).await?;
     let url = format!("http://{addr}/agent/mcp");
     assert_eq!(daemon.url, url);

@@ -93,6 +93,15 @@ Startup failure or cancellation releases the socket. The process starts
 listening on that same socket and prints `Listening on http://127.0.0.1:8787/mcp`
 only after the assets, shared models and indexed store are ready.
 
+On Linux, cooperating instances in one network namespace reserve each
+explicit IP and port with an abstract Unix datagram socket before the first
+TCP bind. This prevents duplicate model loads even during a fast restart
+with connections in `TIME_WAIT`. A competing launch exits with code 98
+even if it uses another MCP path. The guard closes after `listen` succeeds
+or when startup ends early. It creates no lock file. Different IPs, different
+ports and embedded port-zero listeners are independent. Unrelated programs
+can still compete for the TCP address.
+
 Configure every MCP client for Streamable HTTP at the printed URL. Native
 clients may omit `Origin`. Under the [MCP transport policy](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#security-warning),
 rmcp checks any supplied origin against the listener's HTTP scheme, literal
@@ -136,7 +145,13 @@ the [dual-tier query](../feature-record/dual-tier-integration.md#acceptance-demo
 Look for a live note and a long-term summary with the original entry ID.
 Use another namespace and expect no matches.
 
-For reproducible acceptance, run these commands from the workspace root.
+Run `cargo test --locked -p tachikoma-mcp --lib endpoint_tests` without a
+database or model packages to check reservation, refusal of connections
+before readiness and immediate reuse after release. On Linux the
+[endpoint tests](../../crates/tachikoma-mcp/src/endpoint_tests.rs) also hold
+the first socket in the reusable, pre-listen state during a second launch.
+
+For end-to-end acceptance, run these commands from the workspace root.
 Database tests start disposable clusters. Stop any resident service first
 to free model memory. The first command uses deterministic model doubles,
 including [retry and shutdown cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs).
@@ -172,6 +187,12 @@ removes its media hits and deleting it empties the filtered result.
 For audio and video see the separate [multimodal exercise](postgres-memory.md#save-and-query-original-media).
 
 ### Local validation scope
+
+The endpoint tests ran on macOS and in an isolated ARM64 Linux 6.18 guest.
+An additional Linux check created `TIME_WAIT` on both loopback families,
+held the reusable socket before listening and confirmed that a second
+process received `AddrInUse`. Dropping the first reservation allowed an
+immediate rebind. The Linux guest ran only the endpoint checks.
 
 The macOS CPU run used PostgreSQL 17.7 with both extensions, Python 3.12,
 the manifest-checked embedding and Jina packages and an installed BF16

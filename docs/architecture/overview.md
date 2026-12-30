@@ -113,6 +113,9 @@ reserves the loopback address with `Endpoint::bind`, opens one persistent
 LocalMedia and loads one FullModels. `Daemon::production_on` opens PgStore
 in indexed mode before listening on the reserved socket. Embedded callers
 can still use `Daemon::production_at` or the ephemeral constructors.
+On Linux, `BoundEndpoint` holds a per-address abstract Unix socket through
+the transition to listening. This coordinates explicit reservations across
+service processes in the same network namespace during TCP address reuse.
 SIGINT, SIGTERM or permanent store session loss lead through
 `Daemon::run_until` to the [shared drain](local-models-and-mcp.md).
 The process exits on session loss so a supervisor can restart it.

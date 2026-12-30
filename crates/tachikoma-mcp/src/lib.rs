@@ -1,5 +1,8 @@
 //! Loopback Streamable HTTP MCP server for dual-tier memory and the text demo.
 
+#[cfg(test)]
+mod endpoint_tests;
+
 use anyhow::Context;
 use rmcp::{
     ServerHandler,
@@ -366,11 +369,27 @@ pub enum EndpointError {
 #[error("Cannot bind MCP listener ({})", .0.kind())]
 pub struct BindError(#[source] pub std::io::Error);
 
-/// An exclusively bound loopback socket. Dropping it releases the reservation
+/// A bound loopback socket. Dropping it releases the reservation
 /// even when initialization fails or the startup future is cancelled.
 pub struct BoundEndpoint {
     socket: TcpSocket,
     path: String,
+    #[cfg(target_os = "linux")]
+    startup: Option<std::os::unix::net::UnixDatagram>,
+}
+
+/// Linux permits simultaneous reusable TCP binds before listen. Coordinate
+/// our own launches in the same network namespace without a lock file.
+#[cfg(target_os = "linux")]
+fn startup_lock(addr: SocketAddr) -> std::io::Result<std::os::unix::net::UnixDatagram> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr as UnixAddr, UnixDatagram},
+    };
+
+    // IPv6 scope and flow information don't distinguish loopback listeners.
+    let key = format!("tachikoma-tap:{}", SocketAddr::new(addr.ip(), addr.port()));
+    UnixDatagram::bind_addr(&UnixAddr::from_abstract_name(key)?)
 }
 
 impl Endpoint {
@@ -398,6 +417,11 @@ impl Endpoint {
 
     /// Reserve the address without accepting connections during startup.
     pub fn bind(self) -> Result<BoundEndpoint, BindError> {
+        #[cfg(target_os = "linux")]
+        let startup = (self.listen.port() != 0)
+            .then(|| startup_lock(self.listen))
+            .transpose()
+            .map_err(BindError)?;
         let socket = match self.listen {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
             SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -417,6 +441,8 @@ impl Endpoint {
         Ok(BoundEndpoint {
             socket,
             path: self.path,
+            #[cfg(target_os = "linux")]
+            startup,
         })
     }
 
@@ -565,6 +591,8 @@ impl Daemon {
         // Match Tokio's Unix listener behavior for immediate restarts.
         endpoint.socket.set_reuseaddr(true).map_err(BindError)?;
         let listener = endpoint.socket.listen(1024).map_err(BindError)?;
+        #[cfg(target_os = "linux")]
+        drop(endpoint.startup);
         let origin = format!("http://{}", listener.local_addr()?);
         let url = format!("{origin}{}", endpoint.path);
         let store = Arc::new(store);
