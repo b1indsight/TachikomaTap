@@ -11,7 +11,10 @@ use tachikoma_store_pg::PgStore;
 use tokio::sync::mpsc;
 
 #[derive(Default)]
-struct Reads(AtomicUsize);
+struct Reads {
+    calls: AtomicUsize,
+    busy_once: bool,
+}
 
 #[async_trait::async_trait]
 impl MediaResolver for Reads {
@@ -20,7 +23,9 @@ impl MediaResolver for Reads {
         namespace: &str,
         attachment: &Attachment,
     ) -> Result<ModalityPart, MediaError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 && self.busy_once {
+            return Err(MediaError::Busy);
+        }
         if !attachment.belongs_to(namespace) {
             return Err(MediaError::InvalidInput);
         }
@@ -29,6 +34,54 @@ impl MediaResolver for Reads {
             bytes: vec![1].into(),
         })
     }
+}
+
+// A real retry interval can elapse between HTTP polls. Control the
+// resolver's first failure and observe the terminal claim instead.
+#[tokio::test]
+async fn busy_media_retries_once_before_acknowledgement() -> Result<()> {
+    let db = Cluster::start()?;
+    let store = Arc::new(PgStore::connect(&db.database()).await?);
+    let mut snap = snapshot();
+    snap.entries[0].attachments.push(Attachment::validated(
+        "shakespeare",
+        "image/png",
+        "local".into(),
+        1,
+    ));
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let producer = Arc::new(Producer {
+        auto: false,
+        claim: std::sync::Mutex::new(Some(Claim(snap, finish, AtomicUsize::new(0)))),
+    });
+    let reads = Arc::new(Reads {
+        busy_once: true,
+        ..Default::default()
+    });
+    let models = Arc::new(Models::default());
+    let (_wake, wakes) = mpsc::channel(1);
+    let (worker, task) = ConsolidationWorker::start(
+        producer,
+        wakes,
+        store.clone(),
+        models.clone(),
+        reads.clone(),
+        Default::default(),
+    );
+    let receipt = worker
+        .flush(serde_json::from_value(flush())?)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(timeout(Duration::from_secs(5), done).await??, "committed");
+    let job = store.status(receipt.job_id.unwrap()).await?;
+    assert_eq!(job.status, "succeeded");
+    assert_eq!(job.attempt_count, 2);
+    assert_eq!(reads.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(models.calls.load(Ordering::SeqCst), 1);
+    drop(worker);
+    task.await?;
+    db.stop()
 }
 
 struct Producer {
@@ -137,7 +190,10 @@ async fn last_attachment_is_checked_before_reservation_or_media_access() -> Resu
             );
             drop(worker);
             timeout(Duration::from_secs(2), task).await??;
-            assert_eq!(reads.0.load(Ordering::SeqCst), if valid { 3 } else { 0 });
+            assert_eq!(
+                reads.calls.load(Ordering::SeqCst),
+                if valid { 3 } else { 0 }
+            );
             assert_eq!(
                 models.calls.load(Ordering::SeqCst),
                 if valid { 2 } else { 0 }
@@ -302,7 +358,7 @@ async fn manual_claim_must_match_the_complete_selector() -> Result<()> {
         ("shakespeare", "s", json!(["db"]), false),
     ] {
         let (jobs, documents) = counts().await?;
-        let reads_before = reads.0.load(Ordering::SeqCst);
+        let reads_before = reads.calls.load(Ordering::SeqCst);
         let calls_before = models.calls.load(Ordering::SeqCst);
         let mut snap = snapshot();
         snap.entries[0].attachments.push(Attachment::validated(
@@ -343,7 +399,7 @@ async fn manual_claim_must_match_the_complete_selector() -> Result<()> {
         let added = i64::from(valid);
         assert_eq!(counts().await?, (jobs + added, documents + added));
         let expected = if valid { 2 } else { 0 };
-        assert_eq!(reads.0.load(Ordering::SeqCst) - reads_before, expected);
+        assert_eq!(reads.calls.load(Ordering::SeqCst) - reads_before, expected);
         assert_eq!(models.calls.load(Ordering::SeqCst) - calls_before, expected);
     }
     db.stop()
@@ -456,7 +512,7 @@ async fn empty_claim_is_invalid_but_absent_claim_is_a_noop() -> Result<()> {
         drop(worker);
         timeout(Duration::from_secs(2), task).await??;
     }
-    assert_eq!(reads.0.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.calls.load(Ordering::SeqCst), 0);
     assert_eq!(models.calls.load(Ordering::SeqCst), 0);
     let rows = sql
         .query_one("SELECT count(*) FROM shakespeare_demo.jobs", &[])

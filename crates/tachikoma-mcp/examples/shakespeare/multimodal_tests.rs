@@ -165,7 +165,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use tachikoma_core::models::*;
 
 #[derive(Default)]
+struct NativePause {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    exited: tokio::sync::Notify,
+}
+
+#[derive(Default)]
 struct Runtime {
+    native_pause: Option<Arc<NativePause>>,
+    tracker: BlockingCalls,
     calls: AtomicUsize,
     native_documents: AtomicUsize,
     native_queries: AtomicUsize,
@@ -187,6 +196,13 @@ fn vector(native: bool) -> Vec<f32> {
 
 #[async_trait::async_trait]
 impl ModelRuntime for Runtime {
+    fn tracked(&self, calls: BlockingCalls) -> Option<Arc<dyn ModelRuntime>> {
+        Some(Arc::new(Self {
+            native_pause: Some(self.native_pause.clone()?),
+            tracker: calls,
+            ..Default::default()
+        }))
+    }
     fn model_id(&self) -> &str {
         "media-fixture"
     }
@@ -224,6 +240,18 @@ impl ModelRuntime for Runtime {
                         .all(|p| !matches!(p, ModalityPart::Text(_)))
             );
             self.native_queries.fetch_add(1, SeqCst);
+            // Model dispatch can outlive the request awaiting its result.
+            if let Some(pause) = self.native_pause.clone() {
+                let guard = self.tracker.track();
+                tokio::spawn(async move {
+                    pause.started.notify_one();
+                    pause.release.notified().await;
+                    drop(guard);
+                    pause.exited.notify_one();
+                })
+                .await
+                .unwrap();
+            }
             if matches!(
                 input.parts.as_slice(),
                 [

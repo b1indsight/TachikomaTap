@@ -258,13 +258,17 @@ After migration the service caps database lock waits at one second and keeps
 shorter configured limits.
 
 The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
-ordered ingestion and reconciliation. Each save takes one of 16 write slots
-after basic field checks. Attachment saves validate the batch and run the
-full layout on a blocking worker before publishing originals. The layout
-holds the slot and media permit even if the caller disconnects. Shutdown
-waits for outstanding blocking work within its drain deadline.
-After handoff the worker owns the database reservation by namespace and
-source and completes accepted work even if the client disconnects. Up to 16 receipts can reconcile
+ordered ingestion and reconciliation. After basic field checks, `Memory`
+asks the queue for an admission handle backed by one of 16 write slots.
+Saturation rejects the save before any file work. Validation and layout run
+on a blocking worker. The media adapter checks each original's encoder
+budget once and retains the immutable batch and media permit for publication.
+The queue handle stays with the blocking work through cancellation, including
+during publication. A failed check releases the handle without creating a job.
+
+Only the queue can consume the handle to submit a reservation. After handoff
+the worker reserves the document by namespace and source and completes the
+accepted write even if the client disconnects. Up to 16 receipts can reconcile
 concurrently without replaying inference. A filled reconciliation stage
 eventually applies backpressure to the same write queue. The payload stays
 in memory. Startup fails abandoned jobs by checking the owning

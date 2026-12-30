@@ -16,7 +16,7 @@ mod validation;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Scope,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
     Search, TextModels, words,
 };
 use tokio::task::JoinHandle;
@@ -47,16 +47,16 @@ pub struct Memory {
     models: Option<Inference>,
     queue: direct::Queue,
     chunking: Chunking,
-    preflights: BlockingCalls,
+    blocking: BlockingCalls,
 }
 
 impl Memory {
-    /// Observe only blocking calls started by this service.
+    /// Stop submissions and join the writer before awaiting `drained()`.
+    /// Covers document preparation, publication and inference dispatched via
+    /// this instance. Native adapters must implement `ModelRuntime::tracked`
+    /// if work can survive cancellation of its future.
     pub fn blocking_calls(&self) -> Option<BlockingCalls> {
-        match self.models.as_ref()? {
-            Inference::Text(text) => Some(text.calls.clone()),
-            Inference::Runtime(_, _) => Some(self.preflights.clone()),
-        }
+        self.models.as_ref().map(|_| self.blocking.clone())
     }
 
     /// The worker drains accepted jobs when the last server handle is dropped.
@@ -75,7 +75,9 @@ impl Memory {
         models: Option<Arc<dyn TextModels>>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
-        Self::start_writer(board, store, models.map(Inference::text), chunking)
+        let blocking = BlockingCalls::default();
+        let models = models.map(|model| Inference::text(model, blocking.clone()));
+        Self::start_writer(board, store, models, chunking, blocking)
     }
 
     /// Share the scheduler used by consolidation with interactive and direct calls.
@@ -86,11 +88,14 @@ impl Memory {
         media: Arc<dyn tachikoma_core::media::ModelMedia>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
+        let blocking = BlockingCalls::default();
+        let models = models.tracked(blocking.clone()).unwrap_or(models);
         Self::start_writer(
             board,
             store,
             Some(Inference::Runtime(models, Some(media))),
             chunking,
+            blocking,
         )
     }
 
@@ -99,6 +104,7 @@ impl Memory {
         store: Arc<dyn LongTermStore>,
         models: Option<Inference>,
         chunking: Chunking,
+        blocking: BlockingCalls,
     ) -> (Self, JoinHandle<()>) {
         let (queue, worker) = direct::Queue::start(store.clone(), models.clone(), chunking);
         (
@@ -106,12 +112,75 @@ impl Memory {
                 board,
                 store,
                 queue,
-                preflights: BlockingCalls::default(),
+                blocking,
                 chunking,
                 models,
             },
             worker,
         )
+    }
+
+    /// Hold one writer slot from admission through durable reservation.
+    pub async fn save(&self, mut request: Save) -> Result<Job, MemoryError> {
+        validation::document(&request)?;
+        let admission = self.queue.admit()?;
+        let (admission, request, batch) = if request.attachments.is_empty() {
+            (admission, request, None)
+        } else {
+            let Some(Inference::Runtime(_, Some(media))) = self.models.as_ref() else {
+                return Err(MemoryError::InvalidInput(
+                    "Attachments require a full local runtime",
+                ));
+            };
+            let media = media.clone();
+            let config = self.chunking;
+            let (admission, (request, batch)) = admission
+                .blocking(&self.blocking, move || {
+                    let inputs = std::mem::take(&mut request.attachments);
+                    let count = inputs.len();
+                    let batch = media
+                        .validate_documents(&request.namespace, inputs)
+                        .map_err(MemoryError::Media)?;
+                    ingest::preflight(&request, config, count).map_err(|error| {
+                        // Expose only literal layout diagnostics, never input or adapter data.
+                        MemoryError::InvalidInput(
+                            error
+                                .downcast_ref::<&'static str>()
+                                .copied()
+                                .unwrap_or("Invalid document layout"),
+                        )
+                    })?;
+                    Ok((request, batch))
+                })
+                .await?;
+            (admission, request, Some(batch))
+        };
+
+        // The database clock can differ from this process's. Preserve the
+        // text-only default-start contract, which checks at commit.
+        if let Some(end) = request.valid_until
+            && (batch.is_some() || request.valid_from.is_some())
+            && !self
+                .store
+                .valid_interval(request.valid_from, end)
+                .await
+                .map_err(MemoryError::Store)?
+        {
+            return Err(MemoryError::InvalidInput("Invalid validity interval"));
+        }
+        let (admission, originals) = match batch {
+            Some(batch) => {
+                admission
+                    .blocking(&self.blocking, move || {
+                        batch.publish_documents().map_err(MemoryError::Media)
+                    })
+                    .await?
+            }
+            None => (admission, vec![]),
+        };
+        admission
+            .submit(ingest::Document { request, originals })
+            .await
     }
 
     /// Fail closed on missing, ambiguous or empty deletion selectors.

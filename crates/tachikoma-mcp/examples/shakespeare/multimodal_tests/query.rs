@@ -167,6 +167,29 @@ async fn invalid_query_fields_before_inference() -> Result<()> {
             cases.push(request);
         }
     }
+    let mut both = captioned.clone();
+    both["scope"] = json!("both");
+    both["session_id"] = json!("s\0other");
+    cases.push(both);
+    let local = json!({"namespace":"team","session_id":"s","scope":"short_term","mode":"lexical_bm25","query":"metric","top_k":8});
+    // Lexical requests still reach PostgreSQL when the scope expands.
+    for scope in ["both", "long_term"] {
+        for field in ["namespace", "session_id"] {
+            let mut request = local.clone();
+            request["scope"] = json!(scope);
+            request[field] = json!("team\0a");
+            cases.push(request);
+        }
+    }
+    for (field, value) in [
+        ("query", json!("metric\0")),
+        ("filters", json!({"metadata":{"bad\0key":true}})),
+        ("filters", json!({"metadata":{"key":"bad\0value"}})),
+    ] {
+        let mut request = local.clone();
+        request[field] = value;
+        cases.push(request);
+    }
     // Prefer input validation even over a malformed attachment.
     captioned["query_attachments"][0]["base64"] = json!("broken");
     captioned["namespace"] = json!("bad\0team");
@@ -191,6 +214,10 @@ async fn invalid_query_fields_before_inference() -> Result<()> {
         tachikoma_blackboard::Blackboard::with_consolidation(Default::default(), manual());
     let store = tachikoma_store_pg::PgStore::connect(&db.database()).await?;
     let (memory, worker) = Memory::start(Arc::new(board), Arc::new(store), None);
+    let mut live = local;
+    live["namespace"] = json!("team\0a");
+    live["session_id"] = json!("s\0b");
+    assert!(memory.query(serde_json::from_value(live)?).await.is_ok());
     for request in cases {
         assert!(matches!(
             memory.query(serde_json::from_value(request)?).await,
@@ -199,5 +226,88 @@ async fn invalid_query_fields_before_inference() -> Result<()> {
     }
     drop(memory);
     worker.await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn cancelled_native_dispatch_tracks_only_its_memory() -> Result<()> {
+    use tachikoma_rag::Memory;
+    use tokio::time::{Duration, timeout};
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let store = Arc::new(tachikoma_store_pg::PgStore::connect(&db.database()).await?);
+    let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
+    let pause = Arc::new(NativePause::default());
+    let models = Arc::new(Runtime {
+        native_pause: Some(pause.clone()),
+        ..Default::default()
+    });
+    let start = || {
+        Memory::with_runtime(
+            Arc::new(tachikoma_blackboard::Blackboard::default()),
+            store.clone(),
+            models.clone(),
+            media.clone(),
+            Default::default(),
+        )
+    };
+    let (memory, worker) = start();
+    let (other, second) = start();
+    let calls = memory.blocking_calls().unwrap();
+    let q = serde_json::from_value(native("image", &image()))?;
+    tokio::select! {
+        _=memory.query(q)=> panic!("native worker did not pause"),
+        started=timeout(Duration::from_secs(3),pause.started.notified())=>started?,
+    }
+    timeout(
+        Duration::from_secs(1),
+        other.blocking_calls().unwrap().drained(),
+    )
+    .await?;
+    assert!(
+        timeout(Duration::from_millis(20), calls.drained())
+            .await
+            .is_err()
+    );
+    pause.release.notify_one();
+    timeout(Duration::from_secs(2), calls.drained()).await?;
+    drop((memory, other));
+    worker.await?;
+    second.await?;
+    drop(store);
+    db.stop()
+}
+
+// The daemon may cancel its handler, but cannot report a clean shutdown
+// while the dispatched native operation is still running.
+#[tokio::test]
+async fn native_shutdown_reports_timeout_and_releases_backend() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let pause = Arc::new(NativePause::default());
+    let models = Arc::new(Runtime {
+        native_pause: Some(pause.clone()),
+        ..Default::default()
+    });
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models,
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let query =
+        tokio::spawn(async move { client.call("memory_query", native("image", &image())).await });
+    timeout(Duration::from_secs(3), pause.started.notified()).await?;
+    let stopped = timeout(Duration::from_secs(10), daemon.stop()).await?;
+    pause.release.notify_one();
+    timeout(Duration::from_secs(2), pause.exited.notified()).await?;
+    let message = stopped.unwrap_err().to_string();
+    assert!(message.contains("blocking inference"), "{message}");
+    let _ = timeout(Duration::from_secs(2), query).await??;
+    Daemon::start(&db.database()).await?.stop().await?;
     db.stop()
 }

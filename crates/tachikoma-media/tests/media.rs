@@ -503,8 +503,24 @@ async fn compressed_png_profiles_use_the_combined_query_budget() {
             ..
         })
     ));
-    let documents = media.validate_model("team", inputs()).await.unwrap();
-    assert_eq!(documents.publish_documents().await.unwrap().len(), 2);
+    let documents = media.validate_documents("team", inputs()).unwrap();
+    // A checked write retains its media worker until publication or drop.
+    let another = media.validate_documents("team", inputs()).unwrap();
+    assert!(matches!(
+        media.validate_model("team", inputs()).await,
+        Err(Busy)
+    ));
+    drop(another);
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    let originals = documents.publish_documents().unwrap();
+    assert_eq!(originals.len(), 2);
+    assert_eq!(
+        media
+            .read("team", &originals[0].attachment, MAX_BLOB_BYTES)
+            .await
+            .unwrap(),
+        png
+    );
 }
 
 #[tokio::test]
@@ -585,6 +601,13 @@ async fn large_png_comment_is_storage_only() {
         media.read("team", &original, MAX_BLOB_BYTES).await.unwrap(),
         png
     );
+    assert!(matches!(
+        media.validate_documents("team", input()),
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
     let over = TooLarge {
         limit: "png_metadata",
         max: 1 << 20,

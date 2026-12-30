@@ -583,17 +583,33 @@ async fn writer_saturation_precedes_layout() -> Result<()> {
     models.pause.store(true, SeqCst);
     client.call("memory_save", save(vec![image()])).await?;
     tokio::time::timeout(std::time::Duration::from_secs(5), models.started.notified()).await?;
+    let mut other = save(vec![image()]);
+    other["namespace"] = json!("other");
+    let mut invalid = other.clone();
+    invalid["spans"] = json!([{"end":999,"metadata":{}}]);
+    // A failed preflight must leave all sixteen slots available.
+    assert_eq!(
+        client.rejection("memory_save", invalid.clone()).await?["code"],
+        "INVALID_INPUT"
+    );
     for _ in 0..16 {
         client.call("memory_save", save(vec![])).await?;
     }
-    let mut request = save(vec![image()]);
-    request["spans"] = json!([{"end":999,"metadata":{}}]);
-    assert_eq!(
-        client.rejection("memory_save", request).await?["code"],
-        "JOB_QUEUE_SATURATED"
-    );
+    for request in [invalid, other] {
+        assert_eq!(
+            client.rejection("memory_save", request).await?["code"],
+            "JOB_QUEUE_SATURATED"
+        );
+    }
+    assert_eq!(root.path().read_dir()?.count(), 1);
     models.resume.notify_one();
     client.close().await?;
     daemon.stop().await?;
+    db.sql(
+        "DO $$ BEGIN IF (SELECT count(*) FROM shakespeare_demo.jobs) <> 17 OR
+        EXISTS (SELECT FROM shakespeare_demo.jobs WHERE attempt_count <> 1 OR status <> 'succeeded')
+        THEN RAISE EXCEPTION 'expected one write per admission'; END IF; END $$",
+    )?;
+    assert_eq!(models.native_documents.load(SeqCst), 1);
     db.stop()
 }

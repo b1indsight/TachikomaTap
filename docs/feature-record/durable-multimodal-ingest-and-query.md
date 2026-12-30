@@ -47,9 +47,9 @@ evidence. MCP wires the same media adapter and scheduled runtime into direct
 and consolidation flows. The adapter owns bounded decoding, verification and
 namespace-scoped publication. Storage-only adapters can publish validated
 originals without model operations. Model-aware adapters apply the stricter
-inference limits to new requests and reopened originals. Query originals
-stay transient. Captioning
-and embedding share immutable buffers that retain query admission until
+inference limits to new requests and reopened originals. A checked document
+batch retains its originals until publication or drop. Query originals
+stay transient. Captioning and embedding share immutable buffers that retain query admission until
 the last owner releases them.
 
 [RAG](../architecture/memory-and-rag.md) preserves text chunking, adds one

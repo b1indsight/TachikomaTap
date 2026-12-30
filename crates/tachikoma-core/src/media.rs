@@ -100,18 +100,18 @@ pub trait ValidatedBatch: Send {
     async fn publish(self: Box<Self>) -> Result<Vec<Attachment>, MediaError>;
 }
 
-/// Only a model-aware adapter can produce an inference-ready batch.
+/// A document batch has passed the native budget for each original.
+/// Retain the validated bytes and permit until publication or drop.
+pub trait DocumentBatch: Send {
+    /// Consume the checked batch on the caller's blocking worker.
+    fn publish_documents(self: Box<Self>) -> Result<Vec<Original>, MediaError>;
+}
+
+/// Query inputs share one aggregate model budget.
 #[async_trait]
-pub trait ModelBatch: ValidatedBatch {
-    /// Each saved original has its own native encoder request.
-    fn check_documents(&self) -> Result<(), MediaError> {
-        for item in self.originals() {
-            MediaBudget::default().original(item)?;
-        }
-        Ok(())
-    }
-    /// Enforce the model budget per original before publishing the batch.
-    async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>, MediaError>;
+pub trait ModelBatch: Send {
+    /// Inspect the validated modalities without gaining publication rights.
+    fn originals(&self) -> &[ValidatedMedia];
     /// Check the combined model budget and convert transient query bytes without creating a persistent handle.
     async fn into_query(self: Box<Self>) -> Result<Vec<crate::models::ModalityPart>, MediaError>;
 }
@@ -146,6 +146,14 @@ pub trait MediaResolver: Send + Sync {
 /// Full runtimes must also check incoming originals before model admission.
 #[async_trait]
 pub trait ModelMedia: MediaStore + MediaResolver {
+    /// Run on the writer's blocking pool. Do not publish any original here.
+    fn validate_documents(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn DocumentBatch>, MediaError>;
+
+    /// Validate transient query inputs before conversion and aggregate checks.
     async fn validate_model(
         &self,
         namespace: &str,

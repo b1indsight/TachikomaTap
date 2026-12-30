@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use base64::prelude::*;
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 use tachikoma_core::media::{
-    Attachment, AttachmentInput, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES, MediaBudget,
+    Attachment, AttachmentInput, DocumentBatch, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES,
+    MediaBudget,
     MediaError::{self, Busy, InvalidInput, Storage, Unsupported},
     MediaStore, ModelBatch, Original, PNG_METADATA_BYTES, ValidatedBatch, ValidatedMedia,
 };
@@ -75,22 +76,29 @@ impl ValidatedBatch for Batch {
     }
 }
 
+// Only validate_documents can turn a private, immutable batch into a
+// publication capability. Queries never acquire this capability.
+struct Documents(Batch);
+
+impl DocumentBatch for Documents {
+    fn publish_documents(self: Box<Self>) -> Result<Vec<Original>> {
+        self.0.publish_all()?;
+        Ok(self
+            .0
+            .originals
+            .into_iter()
+            .map(|item| Original {
+                attachment: item.attachment,
+                layout: item.layout,
+            })
+            .collect())
+    }
+}
+
 #[async_trait]
 impl ModelBatch for Batch {
-    async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>> {
-        blocking(move || {
-            self.check_documents()?;
-            self.publish_all()?;
-            Ok(self
-                .originals
-                .into_iter()
-                .map(|item| Original {
-                    attachment: item.attachment,
-                    layout: item.layout,
-                })
-                .collect())
-        })
-        .await
+    fn originals(&self) -> &[ValidatedMedia] {
+        &self.originals
     }
 
     async fn into_query(self: Box<Self>) -> Result<Vec<tachikoma_core::models::ModalityPart>> {
@@ -161,7 +169,8 @@ impl LocalMedia {
         self.workers.clone().try_acquire_owned().map_err(|_| Busy)
     }
 
-    fn batch(&self, namespace: &str) -> Result<Batch> {
+    fn batch(&self, namespace: &str, count: usize) -> Result<Batch> {
+        MediaError::check("attachments", count, MAX_ATTACHMENTS)?;
         if namespace.trim().is_empty() {
             return Err(InvalidInput);
         }
@@ -213,7 +222,7 @@ impl LocalMedia {
         mime: &str,
         reader: impl Read + Send + 'static,
     ) -> Result<Attachment> {
-        let mut batch = self.batch(namespace)?;
+        let mut batch = self.batch(namespace, 1)?;
         let mime = formats::mime(mime)?;
         let batch = blocking(move || {
             let data = storage::bounded(reader, MAX_BLOB_BYTES)?;
@@ -235,48 +244,49 @@ impl LocalMedia {
         inputs: Vec<AttachmentInput>,
         png_limit: usize,
     ) -> Result<Box<Batch>> {
-        MediaError::check("attachments", inputs.len(), MAX_ATTACHMENTS)?;
-        let mut batch = self.batch(namespace)?;
-        blocking(move || {
-            let mut total = 0;
-            for input in inputs {
-                let mime = formats::mime(&input.mime_type)?;
-                let data = match (input.base64, input.uri) {
-                    (Some(encoded), None) => {
-                        if encoded.len() > INLINE_BYTES.div_ceil(3) * 4 {
-                            return Err(MediaError::TooLarge {
-                                limit: "inline_bytes",
-                                max: INLINE_BYTES,
-                            });
-                        }
-                        let data = BASE64_STANDARD.decode(encoded).map_err(|_| Unsupported)?;
-                        MediaError::check("inline_bytes", data.len(), INLINE_BYTES)?;
-                        data
+        let batch = self.batch(namespace, inputs.len())?;
+        blocking(move || batch.validate(inputs, png_limit).map(Box::new)).await
+    }
+}
+
+impl Batch {
+    fn validate(mut self, inputs: Vec<AttachmentInput>, png_limit: usize) -> Result<Self> {
+        let mut total = 0;
+        for input in inputs {
+            let mime = formats::mime(&input.mime_type)?;
+            let data = match (input.base64, input.uri) {
+                (Some(encoded), None) => {
+                    if encoded.len() > INLINE_BYTES.div_ceil(3) * 4 {
+                        return Err(MediaError::TooLarge {
+                            limit: "inline_bytes",
+                            max: INLINE_BYTES,
+                        });
                     }
-                    (None, Some(uri)) => storage::read(
-                        &batch.store.root,
-                        &batch.namespace,
-                        &uri,
-                        MAX_BATCH_BYTES - total,
-                    )
-                    .map_err(|error| match error {
-                        MediaError::TooLarge { .. } if total > 0 => MediaError::TooLarge {
-                            limit: "batch_bytes",
-                            max: MAX_BATCH_BYTES,
-                        },
-                        other => other,
-                    })?,
-                    _ => return Err(InvalidInput),
-                };
-                total += data.len();
-                MediaError::check("batch_bytes", total, MAX_BATCH_BYTES)?;
-                batch
-                    .originals
-                    .push(checked(&batch.namespace, mime, data, png_limit)?);
-            }
-            Ok(Box::new(batch))
-        })
-        .await
+                    let data = BASE64_STANDARD.decode(encoded).map_err(|_| Unsupported)?;
+                    MediaError::check("inline_bytes", data.len(), INLINE_BYTES)?;
+                    data
+                }
+                (None, Some(uri)) => storage::read(
+                    &self.store.root,
+                    &self.namespace,
+                    &uri,
+                    MAX_BATCH_BYTES - total,
+                )
+                .map_err(|error| match error {
+                    MediaError::TooLarge { .. } if total > 0 => MediaError::TooLarge {
+                        limit: "batch_bytes",
+                        max: MAX_BATCH_BYTES,
+                    },
+                    other => other,
+                })?,
+                _ => return Err(InvalidInput),
+            };
+            total += data.len();
+            MediaError::check("batch_bytes", total, MAX_BATCH_BYTES)?;
+            self.originals
+                .push(checked(&self.namespace, mime, data, png_limit)?);
+        }
+        Ok(self)
     }
 }
 
@@ -305,6 +315,20 @@ impl MediaStore for LocalMedia {
 
 #[async_trait]
 impl tachikoma_core::media::ModelMedia for LocalMedia {
+    fn validate_documents(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn DocumentBatch>> {
+        let batch = self
+            .batch(namespace, inputs.len())?
+            .validate(inputs, PNG_METADATA_BYTES)?;
+        for item in &batch.originals {
+            MediaBudget::default().original(item)?;
+        }
+        Ok(Box::new(Documents(batch)))
+    }
+
     async fn validate_model(
         &self,
         namespace: &str,

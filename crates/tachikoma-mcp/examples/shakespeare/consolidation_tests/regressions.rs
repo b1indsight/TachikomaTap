@@ -394,8 +394,7 @@ async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
 }
 
 #[tokio::test]
-async fn summary_media_retry_classification() -> Result<()> {
-    use tachikoma_core::media::MediaStore;
+async fn oversized_summary_media_allows_manual_retry_and_new_revision() -> Result<()> {
     let db = Cluster::start()?;
     let root = tempfile::tempdir()?;
     let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
@@ -403,7 +402,7 @@ async fn summary_media_retry_classification() -> Result<()> {
     let daemon = Daemon::with_runtime(
         &db.database(),
         models.clone(),
-        media.clone(),
+        media,
         Default::default(),
         manual(),
     )
@@ -437,19 +436,10 @@ async fn summary_media_retry_classification() -> Result<()> {
         .unwrap()
         .clone();
     client.call("blackboard_put", note.clone()).await?;
-    let hold = || {
-        media.validate(
-            "shakespeare",
-            serde_json::from_value(note["attachments"].clone()).unwrap(),
-        )
-    };
-    let permits = [hold().await.unwrap(), hold().await.unwrap()];
     let receipt = client.call("blackboard_flush", flush()).await?;
-    let retry = wait(&client, &receipt, "retry_pending").await?;
-    assert!(retry["error"].as_str().unwrap().contains("Busy"), "{retry}");
-    drop(permits);
     let job = wait(&client, &receipt, "succeeded").await?;
-    assert_eq!(job["attempt_count"], 2);
+    assert_eq!(job["attempt_count"], 1);
+    assert_eq!(job["sources"]["entries"][0]["version"], 2);
     client.close().await?;
     daemon.stop().await?;
     db.stop()

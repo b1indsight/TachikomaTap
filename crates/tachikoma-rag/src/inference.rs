@@ -47,7 +47,7 @@ pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) ->
 #[derive(Clone)]
 pub(super) struct Text {
     model: Arc<dyn TextModels>,
-    pub calls: BlockingCalls,
+    calls: BlockingCalls,
 }
 
 impl Text {
@@ -75,11 +75,8 @@ pub(super) enum Inference {
 }
 
 impl Inference {
-    pub fn text(model: Arc<dyn TextModels>) -> Self {
-        Self::Text(Text {
-            model,
-            calls: BlockingCalls::default(),
-        })
+    pub fn text(model: Arc<dyn TextModels>, calls: BlockingCalls) -> Self {
+        Self::Text(Text { model, calls })
     }
     pub fn model_id(&self) -> &str {
         match self {

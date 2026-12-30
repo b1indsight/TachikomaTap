@@ -332,7 +332,7 @@ pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
     handlers: watch::Sender<bool>,
-    blocking: [tachikoma_core::models::BlockingCalls; 2],
+    blocking: tachikoma_core::models::BlockingCalls,
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
     abort_writer: tokio::task::AbortHandle,
@@ -434,12 +434,10 @@ impl Daemon {
                 let board = Arc::new(Blackboard::default());
                 let (memory, writer) =
                     Memory::with_chunking(board.clone(), store.clone(), models, chunking);
-                let calls = Default::default();
+                let calls = memory.blocking_calls().unwrap_or_default();
                 (board, memory, None, writer, None, calls)
             }
             Mode::Runtime(models, originals, policy) => {
-                let calls = tachikoma_core::models::BlockingCalls::default();
-                let models = models.tracked(calls.clone()).unwrap_or(models);
                 let (board, wakes) = Blackboard::with_consolidation(Default::default(), policy);
                 let board = Arc::new(board);
                 let (memory, writer) = Memory::with_runtime(
@@ -449,6 +447,10 @@ impl Daemon {
                     originals.clone(),
                     chunking,
                 );
+                // Each service gets its own view of the same scheduler. Only
+                // this daemon's views share the shutdown tracker.
+                let calls = memory.blocking_calls().expect("full runtime has a tracker");
+                let models = models.tracked(calls.clone()).unwrap_or(models);
                 let (worker, scanner) = ConsolidationWorker::start_until(
                     board.clone(),
                     wakes,
@@ -461,7 +463,6 @@ impl Daemon {
                 (board, memory, Some(worker), writer, Some(scanner), calls)
             }
         };
-        let blocking = [blocking, memory.blocking_calls().unwrap_or_default()];
         let abort_writer = writer.abort_handle();
         let workers = std::iter::once(writer).chain(scanner).collect();
         let tools = Arc::new(Tools {
@@ -566,15 +567,13 @@ impl Daemon {
                     "Shutdown incomplete: database connection close or unlock unconfirmed"
                 )
             })??;
-        for calls in self.blocking {
-            tokio::time::timeout_at(deadline, calls.drained())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Shutdown incomplete: blocking inference or document layout still running"
-                    )
-                })?;
-        }
+        tokio::time::timeout_at(deadline, self.blocking.drained())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Shutdown incomplete: blocking inference or document work still running"
+                )
+            })?;
         if let Some(directory) = self.temporary {
             tokio::task::spawn_blocking(move || directory.close()).await??;
         }
