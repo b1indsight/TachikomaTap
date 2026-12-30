@@ -81,10 +81,13 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(args["do_sample"])
         self.assertEqual(args["max_new_tokens"], 17)
         self.assertEqual(self.proc.decode.call_args.args[0].tolist(), [4, 5])
+        self.model.generator.config.text_config.max_position_embeddings = 20
+        self.model.generate(audio, True)
+        self.model.generator.generate.reset_mock()
         self.model.generator.config.text_config.max_position_embeddings = 19
-        with self.assertRaisesRegex(ValueError, "context"):
+        with self.assertRaisesRegex(omni.ContextLimit, "context"):
             self.model.generate(audio, True)
-        self.model.generator.generate.assert_called_once()
+        self.model.generator.generate.assert_not_called()
 
     @staticmethod
     def tokenizer():
@@ -356,6 +359,40 @@ class BoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(InvalidInput, "Rerank context"):
                 self.model.rerank("table", candidates)
         forward.assert_called_once()
+
+    def test_ranker_keeps_query_and_order_through_multibyte_clipping(self):
+        calls = []
+
+        class Ranker:
+            special_tokens = {}
+
+            def _tokenizer(self, prompt, **kwargs):
+                return BatchFeature({"input_ids": torch.zeros(1, len(prompt))})
+
+            def __call__(self, **inputs):
+                calls.append(inputs["input_ids"].shape[1])
+                return Mock(scores=torch.tensor([0.2, 0.8]))
+
+        self.model.ranker = Ranker()
+        seen = []
+
+        def format_prompt(query, docs, **kwargs):
+            seen.append((query, docs))
+            return query + "|" + "|".join(docs)
+
+        with patch.object(sys.modules[__name__], "format_docs_prompts_func",
+                          create=True, side_effect=format_prompt):
+            self.model.rank_limit = 8
+            self.model.rerank("全文", ["文🧭ab", "字图xy"])
+            self.assertEqual(seen[-1], ("全文", ["文🧭", "字图"]))
+            self.assertEqual(calls, [8])
+            self.model.rank_limit = 5
+            with self.assertRaises(omni.ContextLimit):
+                self.model.rerank("全文", ["文🧭ab", "字图xy"])
+            self.assertEqual(seen[-1], ("全文", ["文", "字"]))
+            with self.assertRaisesRegex(InvalidInput, "Jina"):
+                self.model.rerank("全文", ["文" * 500 + "<|im_end|>"])
+            self.assertEqual(calls, [8])
 
     def test_both_ranking_paths_reject_control_tokens_before_formatting(self):
         legacy = tachikoma_runtime.Runtime.__new__(tachikoma_runtime.Runtime)

@@ -208,6 +208,7 @@ pub struct Block {
 /// Document attributes kept separate from caller-controlled passage metadata.
 #[derive(Serialize)]
 pub struct Provenance {
+    pub source_kind: String,
     pub parent_order: i32,
     pub start_byte: Option<i64>,
     pub end_byte: Option<i64>,
@@ -241,6 +242,10 @@ pub struct JobRequest {
 
 #[derive(Serialize)]
 pub struct Job {
+    pub job_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Value>,
+    pub retry_at: Option<DateTime<Utc>>,
     pub job_id: Uuid,
     pub document_id: Uuid,
     pub status: String,
@@ -307,20 +312,66 @@ pub enum Search<'a> {
     Vector(&'a [f32], &'a str),
 }
 
+/// Compare the expected ordinal as well as the durable job ID on every write.
+#[derive(Debug, Clone, Copy)]
+pub struct Attempt {
+    pub job_id: Uuid,
+    pub number: i32,
+}
+
+impl Attempt {
+    pub fn first(job_id: Uuid) -> Self {
+        Self { job_id, number: 1 }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    Started,
+    /// PostgreSQL's clock still has time left on the previous backoff.
+    Wait(std::time::Duration),
+    /// Nothing was claimed. Never fail another running attempt on this path.
+    Inactive,
+}
+
+/// Only a confirmed transition allows the worker to skip reconciliation.
+pub enum FailureUpdate {
+    Failed,
+    Unchanged,
+}
+
 /// One worker consumes reserved jobs. A successful write publishes the passage
 /// and its terminal job state atomically.
 #[async_trait]
 pub trait LongTermStore: Send + Sync {
+    /// Resolves only when this owner can never again read or advance its jobs.
+    /// Transient write errors and unknown commit outcomes do not signal loss.
+    async fn owner_lost(&self) {
+        std::future::pending().await
+    }
+
     async fn enqueue(&self, request: &Save) -> anyhow::Result<Job>;
-    async fn begin(&self, id: Uuid) -> anyhow::Result<()>;
+    /// Reserve a scoped summary and record its immutable source revisions.
+    async fn enqueue_summary(
+        &self,
+        source: &consolidation::SummarySource<'_>,
+    ) -> anyhow::Result<Uuid>;
+    /// Schedule a new attempt only while the current attempt is running.
+    async fn retry(
+        &self,
+        attempt: Attempt,
+        reason: &str,
+        delay: std::time::Duration,
+    ) -> anyhow::Result<()>;
+    async fn begin(&self, attempt: Attempt) -> anyhow::Result<Start>;
     async fn commit(
         &self,
-        id: Uuid,
+        attempt: Attempt,
         request: Save,
         passages: Vec<Passage>,
         model: Option<&str>,
     ) -> anyhow::Result<()>;
-    async fn fail(&self, id: Uuid, reason: &str) -> anyhow::Result<()>;
+    async fn fail(&self, attempt: Attempt, reason: &str) -> anyhow::Result<FailureUpdate>;
     async fn status(&self, id: Uuid) -> anyhow::Result<Job>;
     /// Cancel pending writes and delete exactly one scoped source or document.
     async fn delete(&self, request: MemoryDelete) -> anyhow::Result<Deleted>;

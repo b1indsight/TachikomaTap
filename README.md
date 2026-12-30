@@ -27,6 +27,12 @@ See the [walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#shak
 for expected results and the [architecture](docs/architecture/overview.md#runnable-text-demo)
 for the boundaries of this text-only implementation.
 
+## Run blackboard consolidation
+
+Follow the [two-client walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#flow-3-automatic-blackboard-summarization-into-long-term-memory)
+for automatic summaries, scoped `blackboard_flush`, job polling and restart.
+The PostgreSQL tests use deterministic inference without model downloads.
+
 ## Evaluate all 37 plays
 
 Install `uv` and `curl` alongside the tools above. From the repository root,

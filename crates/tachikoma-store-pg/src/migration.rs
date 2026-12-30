@@ -50,10 +50,20 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         .await?;
     let version: i32 = row.get(0);
     ensure!(
-        (0..=3).contains(&version),
+        (0..=4).contains(&version),
         "Unsupported memory schema version {version}"
     );
     let checkpoint = row.get::<_, Option<&str>>(1);
+    if version < 4 && model.is_some() {
+        // A v3 writer holds the shared session lock and does not check
+        // document kind. Exclude it until COMMIT. The migration lock above
+        // serializes new opens, which will then observe version 4.
+        tx.batch_execute("SET LOCAL lock_timeout='2s'; SELECT pg_advisory_xact_lock(78643402)")
+            .await
+            .context("Disconnect existing writers before upgrading memory to v4")?;
+        tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
+            .await?;
+    }
     if let Some(model) = model {
         check_compatibility(tx, checkpoint, model).await?;
     } else {
@@ -71,6 +81,9 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         tx.batch_execute(include_str!("v3.sql")).await?;
         retokenize(tx).await?;
     }
+    if version < 4 {
+        tx.batch_execute(include_str!("v4.sql")).await?;
+    }
     if let Some(model) = model {
         tx.batch_execute("SET search_path TO shakespeare_demo, public")
             .await?;
@@ -85,8 +98,8 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     }
     // A second production connection must not fail another worker's queue.
     tx.execute(
-        "UPDATE jobs SET status='failed', error='daemon restarted during ingestion'
-                WHERE status IN ('queued','running') AND NOT EXISTS (
+        "UPDATE jobs SET status='failed', retry_at=NULL, error='daemon restarted during ingestion'
+                WHERE status IN ('queued','running','retry_pending') AND NOT EXISTS (
                   SELECT FROM pg_stat_activity WHERE pid=owner_pid AND backend_start=owner_start)",
         &[],
     )

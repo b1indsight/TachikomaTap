@@ -2,7 +2,14 @@
 
 mod chunk;
 pub use chunk::Chunking;
+mod direct;
+mod inference;
 mod ingest;
+mod jobs;
+use inference::Inference;
+use tachikoma_core::models::BlockingCalls;
+mod consolidation;
+pub use consolidation::{ConsolidationWorker, FlushReceipt};
 mod retrieve;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
@@ -10,7 +17,7 @@ use tachikoma_core::{
     BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
     Search, TextModels, words,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub enum MemoryError {
@@ -21,14 +28,32 @@ pub enum MemoryError {
     Store(anyhow::Error),
 }
 
+impl MemoryError {
+    fn admission<T>(error: tokio::sync::mpsc::error::TrySendError<T>) -> Self {
+        use tokio::sync::mpsc::error::TrySendError;
+        match error {
+            TrySendError::Full(_) => Self::Saturated,
+            TrySendError::Closed(_) => Self::Store(anyhow::anyhow!("Ingestion worker closed")),
+        }
+    }
+}
+
 pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
-    models: Option<Arc<dyn TextModels>>,
-    queue: mpsc::Sender<(Uuid, Save)>,
+    models: Option<Inference>,
+    queue: direct::Queue,
 }
 
 impl Memory {
+    /// Observe only blocking calls started by this service.
+    pub fn blocking_calls(&self) -> Option<BlockingCalls> {
+        match self.models.as_ref()? {
+            Inference::Text(text) => Some(text.calls.clone()),
+            Inference::Runtime(_) => None,
+        }
+    }
+
     /// The worker drains accepted jobs when the last server handle is dropped.
     pub fn start(
         board: Arc<dyn BlackboardStore>,
@@ -45,21 +70,26 @@ impl Memory {
         models: Option<Arc<dyn TextModels>>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
-        let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
-        let writer = store.clone();
-        let encoder = models.clone();
-        let worker = tokio::spawn(async move {
-            while let Some((id, request)) = jobs.recv().await {
-                if let Err(error) =
-                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request, chunking).await
-                {
-                    if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
-                        eprintln!("Cannot mark {id} failed: {write_error:#}");
-                    }
-                    eprintln!("Ingestion {id} failed: {error:#}");
-                }
-            }
-        });
+        Self::start_writer(board, store, models.map(Inference::text), chunking)
+    }
+
+    /// Share the scheduler used by consolidation with interactive and direct calls.
+    pub fn with_runtime(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Arc<dyn tachikoma_core::models::ModelRuntime>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        Self::start_writer(board, store, Some(Inference::Runtime(models)), chunking)
+    }
+
+    fn start_writer(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Option<Inference>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        let (queue, worker) = direct::Queue::start(store.clone(), models.clone(), chunking);
         (
             Self {
                 board,
@@ -83,21 +113,7 @@ impl Memory {
                 "Invalid tags or validity interval",
             ));
         }
-        let permit = self
-            .queue
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| MemoryError::Saturated)?;
-        // Finish the durable reservation and handoff together even when the
-        // requesting HTTP client disconnects while PostgreSQL is responding.
-        let store = self.store.clone();
-        tokio::spawn(async move {
-            let job = store.enqueue(&request).await.map_err(MemoryError::Store)?;
-            permit.send((job.job_id, request));
-            Ok(job)
-        })
-        .await
-        .map_err(|e| MemoryError::Store(e.into()))?
+        self.queue.save(request).await
     }
 
     /// Fail closed on missing, ambiguous or empty deletion selectors.

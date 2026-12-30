@@ -110,3 +110,13 @@ pub trait MediaStore: Send + Sync {
         max_bytes: usize,
     ) -> Result<Vec<u8>, MediaError>;
 }
+
+/// Resolve a verified original to the runtime's encoded image, PCM or RGB input.
+#[async_trait]
+pub trait ModelMedia: MediaStore {
+    async fn resolve(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+    ) -> Result<crate::models::ModalityPart, MediaError>;
+}

@@ -22,6 +22,8 @@ tachikoma-store-pg = { path = "../tachikoma-store-pg" }
 tokio.workspace = true
 
 [dev-dependencies]
+tokio-postgres = "0.7"
+async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
 

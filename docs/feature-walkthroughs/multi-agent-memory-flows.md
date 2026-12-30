@@ -193,91 +193,144 @@ without downloading models.
 
 ## Flow 3: Automatic Blackboard Summarization into Long-Term Memory
 
-### Blackboard worker handoff
+### Run the two-client checks
 
-Start with a shared `Blackboard::with_consolidation` and the
-[trigger policy](../architecture/memory-and-rag.md#consolidation-triggers).
-The default demo leaves this disabled. The following worker-side example
-enables all four automatic triggers. Run the receive loop on a dedicated
-worker thread with a shutdown check. The caller's `commit_with_retries`
-holds the same claim through bounded backoff and returns false only on
-final failure.
+Use the server tools from the [text demo](#shakespeare-text-demo) and put
+`psql` on PATH. Each [behavior test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs)
+starts a private cluster and uses deterministic inference. The second command
+also needs the [native extensions](postgres-memory.md).
 
-```rust
-use std::{num::NonZeroUsize, time::Duration};
-use tachikoma_blackboard::{Blackboard, Limits, Policy};
-use tachikoma_core::consolidation::{Capture, CaptureError, ConsolidationSource, Snapshot};
-
-fn run_worker(
-    board: &dyn ConsolidationSource,
-    wakes: &std::sync::mpsc::Receiver<()>,
-    running: impl Fn() -> bool,
-    commit_with_retries: impl Fn(&Snapshot) -> bool,
-) -> Result<(), CaptureError> {
-    while running() {
-        match wakes.recv_timeout(Duration::from_secs(1)) {
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        while running() {
-            match board.capture(Capture::Automatic) {
-                Ok(Some(batch)) => {
-                    if commit_with_retries(batch.snapshot()) {
-                        batch.acknowledge();
-                    } else {
-                        batch.fail_permanently();
-                    }
-                }
-                Ok(None) | Err(CaptureError::AtCapacity) => break,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
-
-let (board, wakes) = Blackboard::with_consolidation(Limits::default(), Policy {
-    count: NonZeroUsize::new(12),
-    tokens: NonZeroUsize::new(2048),
-    idle: Some(Duration::from_secs(60)),
-    pre_expiry: Some(Duration::from_secs(15)),
-    max_batches: NonZeroUsize::new(2).unwrap(),
-});
+```sh
+cargo test --locked --example shakespeare consolidation_tests
+cargo test --locked --example shakespeare consolidation_tests -- --ignored
 ```
 
-1. Write two topics in `team/s`, design then db. For an immediate manual
-   job call `board.capture(Capture::Flush { namespace: "team", session_id: "s", topics: Some(&["db".into()]) })`.
-   The snapshot contains only db. A second identical flush returns
-   `Ok(None)` while that version is claimed. A worker queue must take
-   ownership of the batch. Drop rejected items and delay the next attempt
-   until queue space becomes available.
-2. Edit db before acknowledging its earlier version. Flush with `topics: None`
-   after acknowledgement. Expect design and the new db version. Temporarily
-   return this batch with `release()` and poll again. Both revisions return even below
-   threshold. See the [filtered flush and cancellation tests](../../crates/tachikoma-blackboard/src/tests/consolidation.rs).
-3. For automatic work, leave a tagged note alone until the idle interval or
-   pre-expiry window. On the next poll expect a snapshot with the corresponding
-   trigger, provided the note is still live. Polling after expiry cannot
-   recover that note. Returning a batch slot wakes the worker again.
-4. Exhaust the job's retry budget and call `fail_permanently()`. Poll again.
-   The failed versions remain readable but cannot trigger or join another
-   automatic batch. Flush db explicitly to start a new attempt for that
-   topic. A later edit is independently eligible for automatic capture.
+The default demo keeps automatic work disabled. For a persistent service,
+prepare a dedicated indexed database, a persistent asset directory and the
+[offline runtime](local-omni-inference.md). The operator entry point can pass
+the same runtime used by text retrieval into the daemon.
 
-### Planned durable integration
+```rust
+use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+use tachikoma_core::models::ModelRuntime;
+use tachikoma_mcp::{Daemon, LocalMedia, Policy};
 
-The integration worker creates a `blackboard_consolidate` job, summarizes
-the snapshot under low-priority inference scheduling and runs the distilled
-document through Flow 2 with `source_kind = "blackboard_summary"`. Record
-source IDs and versions. Only after durable commit should the worker
-acknowledge the batch and report success. Later sessions can then retrieve
-the summary with provenance even after restart.
+async fn start(database: &str, assets: &Path, models: Arc<dyn ModelRuntime>)
+    -> anyhow::Result<Daemon>
+{
+    let media = Arc::new(LocalMedia::open(assets, Default::default())?);
+    let policy = Policy {
+        count: NonZeroUsize::new(8),
+        tokens: NonZeroUsize::new(2048),
+        idle: Some(Duration::from_secs(60)),
+        pre_expiry: Some(Duration::from_secs(15)),
+        max_batches: NonZeroUsize::new(2).unwrap(),
+    };
+    Daemon::production_with_runtime(database, models, media, Default::default(), policy).await
+}
+```
 
-On final failure the worker calls `fail_permanently()` and reports job
-failure. Using `release()` here would start automatic retries again.
-The worker owns retry limits, backoff and idempotency. Cancellation returns surviving versions
-automatically. Job creation, the MCP flush tool and model execution remain
-integration work.
+For a private extension-free PostgreSQL database use `Daemon::with_runtime`
+with the same arguments. Keep the returned daemon alive and connect two MCP
+clients to `daemon.url`. Follow the [acceptance calls](../feature-record/durable-blackboard-consolidation.md#acceptance-demo).
+
+1. Put a decision from the first client. The second client can sync it
+   immediately. Flush the database topic before the idle window expires.
+   Expect one captured revision and a job UUID. Poll `memory_job_status`
+   until the job succeeds, then repeat the flush for a zero count.
+2. Query both tiers. Find the live entry and a `blackboard_summary` hit.
+   Compare `metadata.sources` with the job's `sources`. A note with
+   [attachments](blackboard-sync.md#share-original-media) retains the same
+   ordered URIs and byte counts. An edit during inference keeps its own
+   version eligible. The first job cites only the captured revision.
+3. Put eight new notes in the same session or leave one untouched for
+   60 seconds. Poll a long-term query for their summary. The one-second
+   scan covers quiet sessions. Namespaces scope retrieval. Session IDs
+   scope capture and identify sources within a namespace.
+4. In `retry_budget_manual_recovery_and_new_version`, an invalid source
+   list puts the job into `retry_pending` twice. During the first backoff,
+   flush the same text in another namespace. It succeeds while the original
+   entry still consumes all three injected failures. Three failures leave the
+   note readable. The next explicit flush creates a fresh job against the
+   same document. If every slot is occupied, retry after a job finishes.
+5. Call `daemon.stop().await?` and restart with the same database, model
+   ID and assets. The live feed starts empty. Search still finds committed
+   summaries. A job interrupted by shutdown or owner loss reports failure.
+
+The [failure regressions](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/regressions.rs)
+hold a real job row across two lock timeouts. After release, expect a failed
+receipt at zero attempts and a successful independent edit. Keeping that
+lock through shutdown instead produces a cleanup error and startup recovery.
+Another case stalls a query through the grace period and acquires the
+private store lock from a separate connection before restarting the daemon.
+The [ownership cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/ownership.rs)
+try to publish from another connection, start a retry early, claim it from
+the wrong backend after its deadline and submit stale work after the owner
+starts the next attempt. Check that only the owner changes the receipt.
+Even when that writer supplies incorrect document and passage citations,
+the hit must match the reserved revisions. Repeating a successful reservation
+returns the same job UUID. A forced key collision must leave the binding
+intact. Restart after owner loss and check recovery without affecting live
+owners.
+
+Run the [lifecycle cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
+with the same PostgreSQL prerequisites.
+
+```sh
+cargo test --locked --example shakespeare -- --include-ignored lifecycle:: ownership:: boundaries:: blocked_text_inference
+cargo test --locked -p tachikoma-models --features pyo3 native_completion
+cargo test --locked -p tachikoma-core --test summary_source
+```
+
+- Keep a v3 writer connected. The upgrade must roll back, old SQL must
+  still work, and two v4 sessions must open together after disconnecting
+  the writer. Check one version change and identical historical receipts.
+- Supply a foreign attachment at the end of a two-entry snapshot. Both
+  trigger paths must prevent reservations and media reads. Repeat with
+  local handles and verify publication. For the same source ID vector,
+  run `cargo test -p tachikoma-core --features serde_json/preserve_order --test summary_source`
+  in a disposable checkout because optional dependencies can change the lockfile.
+- Terminate the owning PostgreSQL backend during a save and a flush.
+  Both workers must exit within two seconds. Reopen the store and check
+  committed history, interrupted receipts and the released revision.
+- After a backend disconnect, wait until flush returns `STORAGE_ERROR`.
+  A new note must be readable with `consolidation_scheduled=false`.
+  Expect `stop` to report an unconfirmed unlock. Reopen the database and
+  verify an earlier successful receipt. With two indexed stores, closing
+  one must leave the other store's shared lock in place.
+  Check false in passive mode and true on a live or coalesced wake.
+- Have a custom producer ignore namespace, session and topic filters.
+  First select both topics and verify a single committed snapshot. Then
+  try an empty topic list and a partially matching batch. Expect a released
+  claim, no additional jobs, no media reads and no inference.
+- Return an empty claim in the requested session, including for `topics=[]`.
+  Both capture paths must suppress automatic retry. With no claim, the same
+  flush must return a null job ID and zero entries.
+- Drop the daemon after receiving a job UUID and pausing a separate query.
+  Wait for the listener to close, release both model calls and verify query
+  success. Take the private lock from a separate connection and check that
+  the original receipt succeeded on the first attempt.
+- On a four-thread runtime, hold a summary destructor through forced
+  shutdown. Release it inside the cleanup window and immediately acquire
+  the private lock from another connection. Repeat beyond the deadline
+  and expect an incomplete shutdown. After releasing the task, restart
+  and check that the interrupted receipt is failed in both cases.
+- Query literal Jina markers with a compatible test ranker. Check the
+  original query, both passage markers and the scores on their trace IDs.
+- Hold one receipt through repeated timeouts. An unrelated save must publish
+  before the lock is released. After release the first receipt must settle.
+- Disconnect during a locked reservation. Releasing the lock permits one
+  replacement. Holding it through shutdown leaves the original intact and
+  allows a new session to acquire the private lock.
+- Block synchronous embedding past the shutdown deadline. Expect an
+  incomplete-shutdown error, then release the call and reuse the model.
+- Cancel queued and dispatched work on the real scheduler. Only dispatched
+  work retains its guard until completion. Release the controlled panic
+  and check shared runtime reuse and final slot release.
+- Force formatted summary overflow. Check ordered entry splits within one
+  attempt, one publication, and a terminal error for a single oversized note.
+- Rank 50 long UTF-8 passages with `top_k=1`. Check one model call, scores
+  for all original trace IDs and an unabridged winning block.
 
 ---
 
@@ -328,7 +381,7 @@ integration work.
 | --- | --- | --- |
 | Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-and-mcp-core` | `crates/tachikoma-mcp/tests/blackboard_sync.rs` |
 | Flow 2: Direct multimodal save & atomic replacement | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/multimodal_ingest.rs` |
-| Flow 3: Background LLM auto-summarization & retry | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/blackboard_consolidation.rs` |
+| Flow 3: Background LLM auto-summarization & retry | `feat/durable-blackboard-consolidation` | `crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs` |
 | Flow 4: Exact metadata & dual-tier hybrid text query | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/hybrid_query.rs` |
 | Flow 5: Cross-modal non-text query & reranker skip | `feat/local-model-runtime` + `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/cross_modal_query.rs` |
 

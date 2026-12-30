@@ -1,6 +1,6 @@
 # Offline multimodal inference
 
-Use the library directly until the daemon integration supplies an
+For [daemon consolidation](multi-agent-memory-flows.md#flow-3-automatic-blackboard-summarization-into-long-term-memory), share one
 [`Arc<dyn ModelRuntime>`](../architecture/local-models-and-mcp.md#1-core-cross-module-contracts-tachikoma-core).
 The [acceptance demo](../feature-record/local-omni-inference-priority-scheduling.md#acceptance-demo)
 runs without storage or an MCP session.

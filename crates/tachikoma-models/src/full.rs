@@ -144,6 +144,13 @@ fn parse_caption(raw: &str) -> Result<MediaDescription, ModelError> {
 
 #[async_trait]
 impl ModelRuntime for FullModels {
+    fn tracked(&self, calls: BlockingCalls) -> Option<std::sync::Arc<dyn ModelRuntime>> {
+        Some(std::sync::Arc::new(Self {
+            model_id: self.model_id.clone(),
+            scheduler: self.scheduler.tracked(calls),
+        }))
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -163,7 +170,7 @@ impl ModelRuntime for FullModels {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
-        if inputs.is_empty() || inputs.len() > 32 {
+        if inputs.is_empty() || inputs.len() > MAX_BATCH_ITEMS {
             return Err(ModelError::Invalid("expected 1–32 documents".into()));
         }
         let mut budget = Budget::default();
@@ -190,6 +197,10 @@ impl ModelRuntime for FullModels {
         Ok(vectors)
     }
 
+    fn validate_rerank_text(&self, text: &str) -> Result<(), ModelError> {
+        crate::validate_jina_text(text)
+    }
+
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError> {
         if candidates.is_empty() || candidates.len() > 125 {
             return Err(ModelError::Invalid("expected 1–125 candidates".into()));
@@ -197,6 +208,7 @@ impl ModelRuntime for FullModels {
         let mut budget = Budget::default();
         budget.container(&candidates)?;
         for text in std::iter::once(&query).chain(&candidates) {
+            self.validate_rerank_text(text)?;
             budget.text(text)?;
             if text.trim().is_empty() {
                 return Err(ModelError::Invalid("blank rerank text".into()));

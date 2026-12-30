@@ -6,8 +6,26 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use uuid::Uuid;
 
+/// Shared admission limits for each summary or document embedding call.
+pub const MAX_BATCH_ITEMS: usize = 32;
+pub const MAX_TEXT_BYTES: usize = 32_768;
+
+impl Entry {
+    /// Charge the allocation retained by each textual field, including spare capacity.
+    pub fn summary_text_bytes(&self) -> usize {
+        [&self.topic, &self.key, &self.agent_id, &self.content]
+            .into_iter()
+            .chain(&self.tags)
+            .map(String::capacity)
+            .sum()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
+    /// The complete formatted request exceeds the model's context.
+    #[error("model context exceeded: {0}")]
+    ContextLimit(String),
     #[error("invalid model input: {0}")]
     Invalid(String),
     #[error("model initialization failed: {0}")]
@@ -89,9 +107,35 @@ pub struct MediaDescription {
     pub extracted_tags: Vec<String>,
 }
 
+/// A daemon waits for the last native work guard after stopping submissions.
+/// A guard belongs to the work itself, including unwinding and model teardown.
+#[derive(Clone)]
+pub struct BlockingCalls(tokio::sync::watch::Sender<()>);
+
+impl Default for BlockingCalls {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(()))
+    }
+}
+
+impl BlockingCalls {
+    pub fn track(&self) -> tokio::sync::watch::Receiver<()> {
+        self.0.subscribe()
+    }
+    pub async fn drained(&self) {
+        self.0.closed().await;
+    }
+}
+
 /// Share one runtime across clients. Retry policy belongs to the owning job.
 #[async_trait]
 pub trait ModelRuntime: Send + Sync {
+    /// Native schedulers return a view of the same runtime whose work outlives
+    /// dropped futures. Purely asynchronous implementations need no view.
+    fn tracked(&self, _calls: BlockingCalls) -> Option<std::sync::Arc<dyn ModelRuntime>> {
+        None
+    }
+
     /// Stable vector-space identity for persistence and retrieval.
     fn model_id(&self) -> &str;
     async fn embed_query(&self, input: ModalityInput) -> Result<Vec<f32>, ModelError>;
@@ -101,6 +145,12 @@ pub trait ModelRuntime: Send + Sync {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError>;
+    /// Inspect each complete query and candidate by reference before the
+    /// caller budgets excerpts. Implementations own any format restrictions.
+    fn validate_rerank_text(&self, _text: &str) -> Result<(), ModelError> {
+        Ok(())
+    }
+
     /// Return scores in candidate order. Supply text or resolved captions only.
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError>;
     async fn summarize_blackboard(

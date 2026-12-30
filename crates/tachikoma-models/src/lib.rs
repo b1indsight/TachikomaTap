@@ -99,13 +99,64 @@ impl Embedder for LocalModels {
     }
 }
 
+/// Mirror the pinned formatter's validate_ranking check before clipping or
+/// crossing into Python. The adapter also checks the final formatted inputs.
+fn validate_jina_text(text: &str) -> Result<(), ModelError> {
+    const RESERVED: [&str; 5] = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|rerank_token|>",
+        "<|embed_token|>",
+    ];
+    if RESERVED.iter().any(|marker| text.contains(marker)) {
+        return Err(ModelError::Invalid(
+            "Reserved Jina conversation or embedding token".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Reranker for LocalModels {
     fn rerank(&self, text: &str, candidates: Vec<&str>) -> Result<Vec<f64>> {
+        validate_jina_text(text)?;
+        for candidate in &candidates {
+            validate_jina_text(candidate)?;
+        }
         Python::attach(|py| {
             Ok(self
                 .model
                 .call_method1(py, "rerank", (text, candidates))?
                 .extract(py)?)
         })
+    }
+}
+
+#[test]
+fn text_adapter_checks_originals_before_python() {
+    // No callable Python ranker. Reaching Python would return an attribute
+    // error instead of the adapter's input error.
+    let models = LocalModels {
+        model: Python::attach(|py| py.None()),
+        _slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    };
+    for marker in [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|rerank_token|>",
+        "<|embed_token|>",
+    ] {
+        let tail = format!("{}{marker}", "x".repeat(32768));
+        for (query, docs) in [
+            ("q", vec!["ok", tail.as_str()]),
+            (tail.as_str(), vec!["ok"]),
+        ] {
+            let error = models.rerank(query, docs).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ModelError>(),
+                Some(ModelError::Invalid(_))
+            ));
+        }
     }
 }

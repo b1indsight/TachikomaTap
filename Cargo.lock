@@ -1609,6 +1609,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "tachikoma-core",
+ "tokio",
  "uuid",
 ]
 
@@ -1622,7 +1623,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1631,6 +1634,7 @@ name = "tachikoma-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "rmcp",
  "serde_json",
@@ -1642,6 +1646,7 @@ dependencies = [
  "tachikoma-store-pg",
  "tempfile",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
@@ -1679,7 +1684,9 @@ name = "tachikoma-rag"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "serde",
+ "serde_json",
  "tachikoma-core",
  "tokio",
  "uuid",
@@ -1691,6 +1698,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "serde_json",
  "tachikoma-core",
  "tokio",
  "tokio-postgres",

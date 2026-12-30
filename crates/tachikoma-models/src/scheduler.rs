@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     thread,
 };
-use tachikoma_core::models::ModelError;
+use tachikoma_core::models::{BlockingCalls, ModelError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// Only runtime operations select a dispatch class.
@@ -21,7 +21,10 @@ type Job<M> = Box<dyn FnOnce(&M) + Send>;
 struct Pending<M> {
     queue: Vec<(Priority, u64, Job<M>)>,
     next: u64,
-    closed: bool,
+    handles: usize,
+    // Held by the native thread through destruction of weights and release
+    // of the process-wide residence permit.
+    closing: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 struct Shared<M> {
@@ -31,6 +34,7 @@ struct Shared<M> {
 
 pub(crate) struct Scheduler<M> {
     shared: Arc<Shared<M>>,
+    calls: BlockingCalls,
     capacity: usize,
     payloads: Arc<Semaphore>,
 }
@@ -73,7 +77,8 @@ impl<M: 'static> Scheduler<M> {
             pending: Mutex::new(Pending {
                 queue: vec![],
                 next: 0,
-                closed: false,
+                handles: 1,
+                closing: None,
             }),
             ready: Condvar::new(),
         });
@@ -99,10 +104,10 @@ impl<M: 'static> Scheduler<M> {
                 loop {
                     let job = {
                         let mut pending = worker.pending.lock().unwrap();
-                        while pending.queue.is_empty() && !pending.closed {
+                        while pending.queue.is_empty() && pending.closing.is_none() {
                             pending = worker.ready.wait(pending).unwrap();
                         }
-                        if pending.closed {
+                        if pending.closing.is_some() {
                             return;
                         }
                         pending.queue.remove(0).2
@@ -113,12 +118,24 @@ impl<M: 'static> Scheduler<M> {
             })
             .map_err(|error| ModelError::Load(error.to_string()))?;
         let scheduler = Self {
+            calls: BlockingCalls::default(),
             shared,
             capacity,
             payloads: Arc::new(Semaphore::new(capacity + 1)),
         };
         status.await.map_err(|_| ModelError::Worker)??;
         Ok(scheduler)
+    }
+
+    /// Track this client's submissions independently on the same queue.
+    pub fn tracked(&self, calls: BlockingCalls) -> Self {
+        self.shared.pending.lock().unwrap().handles += 1;
+        Self {
+            shared: self.shared.clone(),
+            capacity: self.capacity,
+            payloads: self.payloads.clone(),
+            calls,
+        }
     }
 
     pub fn admit(&self, priority: Priority) -> Result<Admission<'_, M>, ModelError> {
@@ -153,6 +170,7 @@ impl<M> Admission<'_, M> {
         // Keep the permit with the job and its reply even if the caller drops
         // its admission while a native operation is still running.
         let payload = self.payload.clone();
+        let activity = self.scheduler.calls.track();
         let (tx, rx) = oneshot::channel();
         let _ticket = {
             let mut pending = shared.pending.lock().unwrap();
@@ -170,6 +188,7 @@ impl<M> Admission<'_, M> {
                     priority,
                     id,
                     Box::new(move |models| {
+                        let _activity = activity;
                         let _ = tx.send((work(models), payload));
                     }),
                 ),
@@ -184,8 +203,12 @@ impl<M> Admission<'_, M> {
 
 impl<M> Drop for Scheduler<M> {
     fn drop(&mut self) {
-        self.shared.pending.lock().unwrap().closed = true;
-        self.shared.ready.notify_one();
+        let mut pending = self.shared.pending.lock().unwrap();
+        pending.handles -= 1;
+        if pending.handles == 0 {
+            pending.closing = Some(self.calls.track());
+            self.shared.ready.notify_one();
+        }
     }
 }
 
@@ -317,5 +340,52 @@ mod tests {
         ));
         assert_eq!(queue.run(Save, |_| Ok(42)).await.unwrap(), 42);
         assert_eq!(queue.payloads.available_permits(), 5);
+    }
+
+    #[tokio::test]
+    async fn native_completion_outlives_cancellation_and_is_scoped_to_one_service() {
+        use tokio::time::{Duration, timeout};
+        let slot = Arc::new(Semaphore::new(1));
+        let shared = Scheduler::start(2, &slot, || Ok(())).await.unwrap();
+        let calls = BlockingCalls::default();
+        let service = shared.tracked(calls.clone());
+        let queued_calls = BlockingCalls::default();
+        let other = shared.tracked(queued_calls.clone());
+        let (signal, started) = oneshot::channel();
+        let (resume, wait) = mpsc::channel();
+        let mut active = Box::pin(service.run(Background, move |_| -> Result<(), ModelError> {
+            signal.send(()).unwrap();
+            wait.recv().unwrap();
+            panic!("native failure");
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(active.as_mut().poll(&mut cx).is_pending());
+        started.await.unwrap();
+        drop(active);
+        drop(service);
+        let mut queued = Box::pin(other.run(Interactive, |_| Ok(())));
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        drop(queued);
+        drop(other);
+        timeout(Duration::from_secs(1), queued_calls.drained())
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(25), calls.drained())
+                .await
+                .is_err()
+        );
+        assert_eq!(slot.available_permits(), 0);
+        resume.send(()).unwrap();
+        timeout(Duration::from_secs(1), calls.drained())
+            .await
+            .unwrap();
+        assert_eq!(shared.run(Save, |_| Ok(42)).await.unwrap(), 42);
+        let final_calls = shared.calls.clone();
+        drop(shared);
+        timeout(Duration::from_secs(1), final_calls.drained())
+            .await
+            .unwrap();
+        assert_eq!(slot.available_permits(), 1);
     }
 }

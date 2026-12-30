@@ -5,15 +5,13 @@ use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, HashSet},
     num::NonZeroUsize,
-    sync::{
-        Arc, Mutex, Weak,
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tachikoma_core::consolidation::{
     Capture, CaptureError, ConsolidationSource, Snapshot, SummaryBatch, Trigger,
 };
+use tokio::sync::mpsc::{self, Receiver, Sender};
 
 /// Inclusive session thresholds. None disables that trigger. A zero idle
 /// window is immediate. Estimate tokens as ceil(UTF-8 content bytes / 4)
@@ -31,7 +29,7 @@ impl Blackboard {
     /// Enable worker capture. Drain automatic work on a wake or timer tick.
     /// Wakes coalesce, carry no data and are optional for correctness.
     pub fn with_consolidation(limits: Limits, policy: Policy) -> (Self, Receiver<()>) {
-        let (wake, receiver) = mpsc::sync_channel(1);
+        let (wake, receiver) = mpsc::channel(1);
         let board = Self::new(limits);
         board.state.lock().unwrap().scheduler = Some(Scheduler {
             policy,
@@ -72,7 +70,7 @@ pub(super) struct Activity {
 
 pub(super) struct Scheduler {
     policy: Policy,
-    wake: SyncSender<()>,
+    wake: Sender<()>,
     // Avoid scanning retained cursor history for each automatic claim.
     pub(super) active: BTreeMap<usize, Activity>,
     outstanding: usize,
@@ -90,19 +88,21 @@ impl Scheduler {
         Instant::now()
     }
 
-    fn notify(&self) {
-        // A full channel already promises a scan. A disconnected worker
-        // can still poll the board, which owns all pending work.
-        let _ = self.wake.try_send(());
+    fn notify(&self) -> bool {
+        // A full channel already promises a scan.
+        !matches!(
+            self.wake.try_send(()),
+            Err(mpsc::error::TrySendError::Closed(()))
+        )
     }
 
-    pub(super) fn record(&mut self, session: Session, scope: Scope) {
+    pub(super) fn record(&mut self, session: Session, scope: Scope) -> bool {
         let changed = self.now();
         self.active
             .entry(session.id)
             .and_modify(|activity| activity.changed = changed)
             .or_insert(Activity { scope, changed });
-        self.notify();
+        self.notify()
     }
 
     pub(super) fn deleted(&mut self, id: usize) {

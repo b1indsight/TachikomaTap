@@ -254,7 +254,7 @@ fn pre_expiry_only_triggers_for_live_tagged_or_priority_notes() {
 fn saturated_wakes_and_cancelled_batches_recover_without_another_write() {
     // One notification must cover multiple sessions. Even an evicted or
     // deleted snapshot still occupies its slot until the owner drops it.
-    let (board, wakes) = Blackboard::with_consolidation(
+    let (board, mut wakes) = Blackboard::with_consolidation(
         Limits::default(),
         Policy {
             count: NonZeroUsize::new(1),
@@ -263,14 +263,15 @@ fn saturated_wakes_and_cancelled_batches_recover_without_another_write() {
         },
     );
     at(&board, 0);
-    board.put(put("a")).unwrap();
-    board
-        .put(Put {
+    let (_, sent) = board.put_with_schedule(put("a")).unwrap();
+    let (_, coalesced) = board
+        .put_with_schedule(Put {
             namespace: "other".into(),
             ..put("a")
         })
         .unwrap();
-    assert_eq!(wakes.try_iter().count(), 1);
+    assert!(sent && coalesced);
+    assert_eq!(std::iter::from_fn(|| wakes.try_recv().ok()).count(), 1);
     let first = claim(&board, Capture::Automatic, Trigger::Count);
     board.delete(delete("a", None)).unwrap();
     board.put(put("a")).unwrap();
@@ -468,12 +469,15 @@ fn late_success_and_failure_only_affect_the_claimed_version() {
 #[test]
 fn a_queued_snapshot_does_not_keep_the_board_alive() {
     // Shutdown must disconnect the receiver even if a worker still owns its snapshot.
-    let (board, wakes) = Blackboard::with_consolidation(Limits::default(), manual());
+    let (board, mut wakes) = Blackboard::with_consolidation(Limits::default(), manual());
     board.put(put("a")).unwrap();
     let queued = claim(&board, flush(None), Trigger::Flush);
     wakes.try_recv().unwrap();
     drop(board);
-    assert_eq!(wakes.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(
+        wakes.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    );
     assert_eq!(queued.snapshot().entries[0].key, "a");
     queued.acknowledge();
 }

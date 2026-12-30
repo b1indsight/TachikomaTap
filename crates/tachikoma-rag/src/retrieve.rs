@@ -1,8 +1,8 @@
-use super::MemoryError;
+use super::{Inference, MemoryError};
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
-use tachikoma_core::{Block, LongTermStore, Query, Search, TextModels, Tier};
+use std::collections::BTreeMap;
+use tachikoma_core::{Block, LongTermStore, Query, Search, Tier};
 
 const POOL: usize = 50;
 
@@ -121,16 +121,16 @@ fn fuse(lexical: Vec<Block>, dense: Vec<Block>, hybrid: bool) -> Result<Response
 }
 
 /// Keep encoder, worker and output validation errors on the inference path.
-async fn embed(models: Arc<dyn TextModels>, text: String) -> Result<Vec<f32>> {
-    let vector = tokio::task::spawn_blocking(move || models.query(&text)).await??;
-    super::ingest::validate(&vector)?;
+async fn embed(models: Inference, text: String) -> Result<Vec<f32>> {
+    let vector = models.query(text).await?;
+    super::inference::validate(&vector)?;
     Ok(vector)
 }
 
 /// Retrieve the entire durable candidate pool before listwise ranking.
 pub(super) async fn ranked(
     store: &dyn LongTermStore,
-    models: Option<Arc<dyn TextModels>>,
+    models: Option<Inference>,
     query: &Query,
     terms: &[String],
 ) -> Result<Response, MemoryError> {
@@ -195,18 +195,15 @@ pub(super) async fn ranked(
 }
 
 /// Only replace the previous scores if the entire listwise pass is valid.
-async fn rerank(result: &mut Response, models: Arc<dyn TextModels>, text: String) {
+async fn rerank(result: &mut Response, models: Inference, text: String) {
     let candidates: Vec<_> = result
         .blocks
         .iter()
-        .map(|hit| hit.content.clone())
+        .map(|hit| hit.content.as_str())
         .collect();
-    let scores = tokio::task::spawn_blocking(move || {
-        models.rerank(&text, candidates.iter().map(String::as_str).collect())
-    })
-    .await;
+    let scores = models.rerank(text, candidates).await;
     match scores {
-        Ok(Ok(scores))
+        Ok(scores)
             if scores.len() == result.blocks.len() && scores.iter().all(|v| v.is_finite()) =>
         {
             for (hit, score) in result.blocks.iter_mut().zip(scores) {

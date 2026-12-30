@@ -56,8 +56,19 @@ expire. The board allows at most `max_batches` outstanding claims, each
 bounded by one session's entry and payload limits. At capacity the caller
 receives `AtCapacity` without reserving anything. No event backlog, snapshot
 history or extra activity records for empty sessions accumulate. Queued
-claims retain their snapshots alone. Dropping the board disconnects the
-wake sender and makes completion a no-op.
+manual claims retain their selector alongside the snapshot until the worker
+checks it. Dropping the board disconnects the wake sender and makes completion
+a no-op.
+
+A custom producer can ignore the selector. Before deriving a source or
+reading media, the worker checks the actual namespace, session and every
+entry topic against the original request. The same snapshot reference
+supplies the reservation and inference inputs. A mismatch releases the
+entire claim without acknowledging any version or suppressing future work.
+Returning `None` means no match and gives a manual caller a null job ID
+and zero captured entries. If the producer instead returns an empty claim
+within scope, `Snapshot::source` rejects it permanently on either path.
+No media, inference or database work starts for that claim.
 
 Completion frees the slot and signals the worker to check for more work.
 It applies only to surviving captured `(entry_id, version)` pairs and leaves
@@ -93,28 +104,32 @@ sequenceDiagram
     Agent->>MCP: blackboard_put(namespace, session, topic, key, content, attachments)
     MCP->>BB: put_cas(entry)
     BB-->>MCP: Ok(version, session_cursor)
-    MCP-->>Agent: Sub-ms ack
+    MCP-->>Agent: Version and scheduling flag
 
     BB-->>Worker: Coalesced wake (also poll on timer)
     Worker->>BB: capture(Automatic or scoped Flush)
     BB-->>Worker: Exclusive batch of eligible revisions
-    Worker->>PG: create_job(blackboard_consolidate, status=running)
-    Worker->>Models: summarize_blackboard(batch) [multimodal local LLM]
-    Models-->>Worker: DistilledMemory(title, summary_markdown, tags, source_refs)
+    Worker->>PG: Reserve scoped document and queued job
+    Worker->>PG: Start attempt
     opt Media attachments present
-        Worker->>Blob: persist_content_addressed(bytes) -> storage_uri
-        Worker->>Models: describe_media(media) -> MediaDescription
+        Worker->>Blob: Read and verify original handles
+        Blob-->>Worker: Encoded images, PCM and RGB frames
     end
-    Worker->>Worker: recursive_parent_child_chunk + heading/metadata framing
-    Worker->>Models: embed_documents(modality_inputs) [EmbeddingGemma 2 740M]
-    Models-->>Worker: L2-normalized 768-dim vectors
-    Worker->>PG: upsert_document_tx(doc, parents, children, media_assets, vectors, lexical_tokens)
-    PG-->>Worker: Committed(document_id)
+    Worker->>Models: summarize_blackboard(batch)
+    Models-->>Worker: DistilledMemory with ordered source UUIDs
+    Worker->>Worker: Validate sources and split Markdown recursively
+    Worker->>Models: embed_documents(text, Consolidation)
+    Models-->>Worker: Normalized vectors
+    Worker->>PG: Replace document and passages and mark succeeded
+    PG-->>Worker: Committed
     Worker->>BB: batch.acknowledge()
-    Worker->>PG: update_job(status=succeeded, document_id)
 ```
 
-### Ingestion Stages (Module Boundary)
+### Target ingestion stages
+
+Direct multimodal saves, captions and media indexes below remain separate
+from the implemented summary path.
+
 1. **Media validation & blob persistence:** Validate MIME types, byte caps, audio duration (~5.5 min per 8K chunk window), and video frame limits before tensor allocation. Persist validated raw assets to the local content-addressed blob directory (keyed by SHA-256) before writing PostgreSQL metadata.
 2. **Media description (blog §1.1):** Invoke the in-process multimodal LLM (`Summarizer::describe_media`) to turn charts/tables into Markdown and generate precise textual descriptions/transcripts (`media_caption`) for images, audio, and video.
 3. **Recursive Parent-Child chunking (blog §1.2–§1.3):** Split documents along structural boundaries (headings, paragraphs, lists) with configurable overlap into larger `parent_chunks` and smaller `child_chunks`. Record `chunk_order`, `overlap_prefix_len`, and `heading_path` on every child chunk.
@@ -123,9 +138,59 @@ sequenceDiagram
 6. **Atomic replacement (blog §3.3):** Upsert by `(namespace, source_id)` inside a single PostgreSQL transaction. When `content_hash` changes, old `parent_chunks` and `child_chunks` for that document are replaced atomically, preventing orphaned vectors or stale lexical entries.
 
 ### Backpressure and Failure Handling
-- `ConsolidationWorker` pulls jobs from a bounded queue (`memory_jobs`).
-- If the local LLM or embedder fails or produces invalid structured output, the job transitions to `retry_pending` with bounded exponential backoff and eventually `failed` with diagnostics visible via `memory_job_status`.
-- Blackboard writes remain non-blocking throughout, and unconsolidated entries stay untouched on the blackboard until consolidation commits or TTL expires.
+The [RAG worker](../../crates/tachikoma-rag/src/consolidation.rs) receives
+coalesced wakes on a one-slot Tokio channel and scans every second.
+`Policy::max_batches` bounds all claims, including queued manual requests,
+inference and backoff. A second limit of 16 bounds the manual handoff queue.
+The scanner owns admitted requests even if a client disconnects. A transient
+reservation error releases the batch after a one-second pause. A rejected
+source (unrepresentable data, index size or source kind conflict) leaves
+the captured versions available only for manual flush. This also covers
+boards populated outside MCP. No job exists until reservation commits.
+
+Each attempt resolves originals through `ModelMedia`. Images retain their
+encoded bytes. The media adapter reuses its WAV and YUV4MPEG parsers for
+normalized interleaved PCM and RGB8 frames. Model limits can reject a
+valid original. Process one media-bearing entry or up to 32 adjacent text
+entries per inference request. Both summary and document embedding requests
+have a 32-item and 32,768-byte text limit. Count allocated string capacity,
+including namespace and session on every summary batch, topic, key, author,
+content and tags on each note, and heading and body on every passage.
+The model processor measures the formatted chat input, media and completion
+allowance. On a typed context overflow, bisect text groups at entry boundaries
+and process the left branch first under the same job and attempt. A single
+oversized revision fails the job without replay or partial publication.
+Other invalid inputs never trigger splitting. Match the returned UUIDs in
+order and use the snapshot's immutable versions. Join the generated sections into one document.
+Both writers share recursive splitting, vector checks and atomic publication.
+The runtime schedules summary generation and its document batches at background
+priority. Each of the two model stages has a ten-minute deadline. No board
+lock or database transaction spans inference.
+
+A failed attempt records a diagnostic and `retry_at` in `retry_pending`.
+Back off for 250 ms and then 500 ms, retaining the same claim and job.
+PostgreSQL checks the owning backend PID and start time, expected attempt
+number and current job state on each transition. A retry can start only
+when the database clock reaches `retry_at`. An early owner waits for the
+remaining interval. An inactive start cannot authorize a failure update.
+A late result from an older attempt cannot publish or stop a newer one.
+A third failure ends automatic retries. Both writers contain model panics
+within the affected job. If an update fails or publication is uncertain,
+[reconcile the same receipt](../../crates/tachikoma-rag/src/jobs.rs).
+The conditional failure update preserves committed success and deletion.
+A confirmed failure from `UPDATE RETURNING` settles the claim immediately.
+For an unchanged row or uncertain write, read the durable state. Repeat unresolved
+status checks and conditional updates with delays from 100 ms to five
+seconds. Keep the slot occupied through lock timeouts without new inference.
+Only confirmed success acknowledges the captured versions. A confirmed
+failure leaves [manual recovery](#consolidation-triggers) available.
+
+When the PostgreSQL driver exits, both workers stop accepting work and
+cancel outstanding operations. A lost session cannot resolve an uncertain
+commit. Dropping the claim makes the live versions eligible again without
+acknowledging them. On reconnect the store fails unfinished receipts left
+by dead owners and preserves committed ones. Recapturing the same committed
+snapshot reuses its receipt. A process restart loses the live payload.
 
 ---
 
@@ -148,16 +213,52 @@ outside the indexed slices and rebuilds all earlier tokens, including long
 ASCII identifiers and context-sensitive Greek lowercase forms. Migration
 processes 128 rows at a time ordered by document ID and position. A failed
 page rolls back the entire upgrade.
+
+[Version 4](../../crates/tachikoma-store-pg/src/v4.sql) adds document
+`source_kind`, job kind, source descriptors and retry time. Existing rows
+default to `direct_save` and `direct_ingest`. A summary source uses
+`blackboard:summary:` followed by a SHA-256 digest of the namespace,
+session and ordered revision descriptors. A [read-only source](../../crates/tachikoma-core/src/consolidation.rs)
+borrows one snapshot and checks order, unique entry IDs and attachment
+ownership. Every attachment must belong to the snapshot namespace before
+serialization, reservation or media access. The wire descriptor omits
+the private namespace. A mismatch suppresses automatic recapture of the
+whole batch and returns a generic error without the descriptor.
+The source digest uses fixed field order for each record, including nested
+attachments, and preserves both array orders. The revision digest covers
+all entry fields, including the volatile body, tags and expiry.
+The trigger does not affect identity. The [reservation](../../crates/tachikoma-store-pg/src/reserve_summary.sql)
+compares the complete citation object on conflict and returns only a job
+UUID. A manual retry after failure reserves a new job on the same document.
+Before first publication, competing reservations can have separate receipts.
+Only one can publish. A subsequent identical capture returns the successful
+receipt. The store rejects a collision across source kinds or revisions. Job receipts
+and searchable document metadata retain the exact entry UUIDs, versions,
+topics, keys, authors and attachment descriptors. Inside the publication
+transaction, `jobs.sources` replaces caller-supplied summary citations.
+Strip `sources` from summary passages before insertion so the right side of
+the metadata merge cannot replace the reserved citations. Direct saves keep
+their original passage-over-document precedence. Raw live text stays volatile.
 Startup verifies each native index against its table, access method,
 column, operator class and readiness. A mismatched index stops startup.
 The search module binds one set of eligibility predicates for all modes.
 Only the demo keeps an exact vector snapshot, keyed by namespace, filters
 and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
-Production sessions share a lock and read PostgreSQL directly.
+Production sessions share a lock and read PostgreSQL directly. To upgrade
+to version 4, the migration transaction also needs the exclusive lock.
+An active v3 writer prevents the upgrade. After two seconds the transaction
+rolls back. Disconnect old writers and retry. Version 4 sessions may coexist.
+After migration the service caps database lock waits at one second and keeps
+shorter configured limits.
 
-Each save reserves the document by namespace and source. The queue holds
-the payload in memory. Startup fails abandoned jobs by checking the owning
+The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
+ordered ingestion and reconciliation. Each save takes one of 16 write slots
+before reserving the document by namespace and source. Disconnecting the
+caller leaves the handoff with the worker. Up to 16 receipts can reconcile
+concurrently without replaying inference. A filled reconciliation stage
+eventually applies backpressure to the same write queue. The payload stays
+in memory. Startup fails abandoned jobs by checking the owning
 PostgreSQL session. A worker can replace only an older generation of the
 reserved ID. It updates the document, swaps the passages and records success
 in one transaction. Deletion locks that same document, cancels outstanding
@@ -360,6 +461,21 @@ and nonblank session while searching the same namespace's durable passages.
 Metadata filters restrict both durable routes before scoring. Live notes
 use lexical coverage. The text service requires enabled models for vector,
 hybrid or reranked queries and limits these requests to 50 results.
+
+The shared runtime ranks the whole candidate pool in one listwise call.
+Charge the query and candidate string capacities against 32,768 bytes.
+Copy exact text into compact strings when only spare capacity exceeds the
+limit. The selected adapter checks borrowed originals before shortening.
+Preserve the complete query. When clipping, remove leading whitespace
+before ordering by byte length and reserve one nonblank character per
+candidate before sharing the remaining bytes, shortest first.
+Each UTF-8 prefix ends at a character
+boundary. The [runtime](local-models-and-mcp.md#b-text-only-jina-reranking)
+can shorten the excerpts further to fit the formatted token budget.
+Only the model sees excerpts.
+Original passages and trace IDs stay aligned with the returned scores.
+Model errors or invalid scores preserve the previous ranking and report
+`reranker_unavailable`. The synchronous evaluation fixture keeps full inputs.
 
 RAG checks every candidate's internal save revision before merging lexical
 and vector evidence. Conflicting revisions of one document, or a selected

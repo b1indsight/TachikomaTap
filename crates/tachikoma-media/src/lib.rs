@@ -110,6 +110,38 @@ impl LocalMedia {
         })
     }
 
+    /// Keep one permit through verification and conversion, even if the
+    /// caller drops its future while the blocking worker is still running.
+    async fn with_original<T: Send + 'static>(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+        max_bytes: usize,
+        convert: impl FnOnce(Vec<u8>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if !attachment.belongs_to(namespace) {
+            return Err(InvalidInput);
+        }
+        MediaError::check(
+            "blob_bytes",
+            attachment.bytes(),
+            max_bytes.min(MAX_BLOB_BYTES),
+        )?;
+        let permit = self.permit()?;
+        let root = self.root.clone();
+        let namespace = namespace.to_owned();
+        let attachment = attachment.clone();
+        blocking(move || {
+            let _permit = permit;
+            let data = storage::read(&root, &namespace, attachment.uri(), max_bytes)?;
+            if data.len() != attachment.bytes() {
+                return Err(Storage);
+            }
+            convert(data)
+        })
+        .await
+    }
+
     /// Import a trusted local stream (for example stdin) above the inline cap.
     /// The caller supplies bytes, never a path received over MCP.
     pub async fn import(
@@ -185,25 +217,21 @@ impl MediaStore for LocalMedia {
         attachment: &Attachment,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        if !attachment.belongs_to(namespace) {
-            return Err(InvalidInput);
-        }
-        MediaError::check(
-            "blob_bytes",
-            attachment.bytes(),
-            max_bytes.min(MAX_BLOB_BYTES),
-        )?;
-        let permit = self.permit()?;
-        let root = self.root.clone();
-        let namespace = namespace.to_owned();
-        let attachment = attachment.clone();
-        blocking(move || {
-            let _permit = permit;
-            let data = storage::read(&root, &namespace, attachment.uri(), max_bytes)?;
-            if data.len() != attachment.bytes() {
-                return Err(Storage);
-            }
-            Ok(data)
+        self.with_original(namespace, attachment, max_bytes, Ok)
+            .await
+    }
+}
+
+#[async_trait]
+impl tachikoma_core::media::ModelMedia for LocalMedia {
+    async fn resolve(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+    ) -> Result<tachikoma_core::models::ModalityPart> {
+        let mime = attachment.mime_type();
+        self.with_original(namespace, attachment, MAX_BLOB_BYTES, move |data| {
+            formats::model_part(mime, data)
         })
         .await
     }

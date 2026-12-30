@@ -25,6 +25,13 @@ impl Embedder for Fixture {
     }
 
     fn documents(&self, passages: Vec<(&str, &str)>) -> Result<Vec<Vec<f32>>> {
+        if passages.iter().any(|(_, text)| *text == "hold documents") {
+            self.encoding.notify_one();
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), self.resume.notified())
+                    .await
+            })?;
+        }
         ensure!(
             !passages.iter().any(|(_, text)| *text == "failure"),
             "injected embedding failure"
@@ -379,3 +386,42 @@ async fn lexical_ties_keep_numeric_positions_across_limits_and_model_profiles() 
 
 #[path = "indexed_memory.rs"]
 mod indexed_memory;
+
+#[tokio::test]
+async fn blocked_text_inference_reports_incomplete_shutdown() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+    let db = Cluster::start()?;
+    let model = Arc::new(Fixture::default());
+    let daemon = Daemon::with_models(&db.database(), Some(model.clone())).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let job = client
+        .call("memory_save", scene("hold documents", "later"))
+        .await?;
+    timeout(Duration::from_secs(3), model.encoding.notified()).await?;
+    client.close().await?;
+    let stopped = timeout(Duration::from_secs(8), daemon.stop()).await?;
+    let retained = Arc::strong_count(&model);
+    model.resume.notify_one();
+    let error = stopped.unwrap_err().to_string();
+    assert!(error.contains("inference"), "{error}");
+    assert!(retained > 1);
+    timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&model) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let daemon = Daemon::with_models(&db.database(), Some(model.clone())).await?;
+    let client = Client::connect(&daemon.url).await?;
+    assert_eq!(
+        client
+            .call("memory_job_status", json!({"job_id":job["job_id"]}))
+            .await?["status"],
+        "failed"
+    );
+    client.save_document(scene("ready", "again")).await?;
+    client.close().await?;
+    daemon.stop().await?;
+    assert_eq!(Arc::strong_count(&model), 1);
+    db.stop()
+}

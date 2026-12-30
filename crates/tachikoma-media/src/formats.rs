@@ -3,6 +3,7 @@
 use image::{ImageDecoder, codecs::webp::WebPDecoder};
 use std::io::Cursor;
 use tachikoma_core::media::MediaError::{self, Unsupported};
+use tachikoma_core::models::ModalityPart;
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, options::DecoderOptions},
@@ -149,8 +150,8 @@ pub fn validate(mime: &str, data: &[u8]) -> Result<()> {
             let mut buffer = vec![0; decoder.total_bytes() as usize];
             decoder.read_image(&mut buffer).map_err(|_| Unsupported)
         }
-        "audio/wav" => wav(riff(data, b"WAVE")?),
-        "video/x-yuv4mpeg" => video(data),
+        "audio/wav" => wav(riff(data, b"WAVE")?).map(drop),
+        "video/x-yuv4mpeg" => video(data).map(drop),
         _ => Err(Unsupported),
     }
 }
@@ -171,7 +172,7 @@ fn riff<'a>(data: &'a [u8], kind: &[u8]) -> Result<&'a [u8]> {
 }
 
 /// Accept 16-bit PCM with optional metadata between fmt and the final data chunk.
-fn wav(mut data: &[u8]) -> Result<()> {
+fn wav(mut data: &[u8]) -> Result<(u32, u8, &[u8])> {
     if data.len() < 24 || &data[..10] != b"fmt \x10\0\0\0\x01\0" {
         return Err(Unsupported);
     }
@@ -198,7 +199,8 @@ fn wav(mut data: &[u8]) -> Result<()> {
             b"data"
                 if size == data.len() - 8 && size > 0 && size.is_multiple_of(align as usize) =>
             {
-                return MediaError::check("audio_seconds", size.div_ceil(per_second), 330);
+                MediaError::check("audio_seconds", size.div_ceil(per_second), 330)?;
+                return Ok((rate as u32, channels as u8, &data[8..]));
             }
             b"LIST" | b"JUNK" => {
                 data = data
@@ -224,7 +226,15 @@ fn ratio(field: &str) -> Result<(u32, u32)> {
 
 /// Progressive 8-bit 4:2:0 frames. Require the actual frame boundaries,
 /// including the last byte, instead of inferring a count from frame rate.
-fn video(data: &[u8]) -> Result<()> {
+struct Video<'a> {
+    w: usize,
+    h: usize,
+    fps: f32,
+    full_range: bool,
+    frames: &'a [u8],
+}
+
+fn video(data: &[u8]) -> Result<Video<'_>> {
     let end = data
         .iter()
         .take(512)
@@ -258,6 +268,7 @@ fn video(data: &[u8]) -> Result<()> {
     }
     let mut color = false;
     let mut aspect = false;
+    let mut full_range = None;
     for field in fields {
         match field {
             "C420jpeg" | "C420" | "C420mpeg2" if !color => color = true,
@@ -269,6 +280,9 @@ fn video(data: &[u8]) -> Result<()> {
                 }
                 aspect = true;
             }
+            "XCOLORRANGE=FULL" if full_range.is_none() => full_range = Some(true),
+            "XCOLORRANGE=LIMITED" if full_range.is_none() => full_range = Some(false),
+            s if s.starts_with("XCOLORRANGE=") => return Err(Unsupported),
             s if s.starts_with('X') => (),
             _ => return Err(Unsupported),
         }
@@ -286,5 +300,78 @@ fn video(data: &[u8]) -> Result<()> {
             .and_then(|frame| frame.get(area * 3 / 2..))
             .ok_or(Unsupported)?;
     }
-    Ok(())
+    Ok(Video {
+        w,
+        h,
+        fps: num as f32 / den as f32,
+        full_range: full_range.unwrap_or(false),
+        frames: &data[end + 1..],
+    })
+}
+
+/// Keep the model's narrower duration and rate checks in the runtime.
+/// A validated original can expand at most twofold to PCM or RGB.
+pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
+    match mime {
+        "audio/wav" => {
+            let (sample_rate, channels, bytes) = wav(riff(&data, b"WAVE")?)?;
+            let pcm = bytes
+                .chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.)
+                .collect();
+            Ok(ModalityPart::Audio {
+                sample_rate,
+                channels,
+                pcm,
+            })
+        }
+        "video/x-yuv4mpeg" => {
+            let Video {
+                w,
+                h,
+                fps,
+                full_range,
+                frames,
+            } = video(&data)?;
+            let area = w * h;
+            // Fixed-point BT.601. Untagged originals retain limited range.
+            let (offset, scale, rv, gu, gv, bu) = if full_range {
+                (0, 65536, 91881, 22554, 46802, 116130)
+            } else {
+                (16, 298 << 8, 409 << 8, 100 << 8, 208 << 8, 516 << 8)
+            };
+            let frames = frames
+                .chunks_exact(6 + area * 3 / 2)
+                .map(|packet| {
+                    let (y, uv) = packet[6..].split_at(area);
+                    let (u, v) = uv.split_at(area / 4);
+                    let mut rgb = Vec::with_capacity(area * 3);
+                    // One chroma pair per 2x2 luma block.
+                    for (i, &value) in y.iter().enumerate() {
+                        let chroma = i / w / 2 * (w / 2) + i % w / 2;
+                        let luma = scale * (i32::from(value) - offset);
+                        let cb = i32::from(u[chroma]) - 128;
+                        let cr = i32::from(v[chroma]) - 128;
+                        for delta in [rv * cr, -gu * cb - gv * cr, bu * cb] {
+                            rgb.push(((luma + delta + 32768) >> 16).clamp(0, 255) as u8);
+                        }
+                    }
+                    rgb
+                })
+                .collect();
+            Ok(ModalityPart::VideoFrames {
+                width: w as u32,
+                height: h as u32,
+                fps,
+                frames,
+            })
+        }
+        _ => {
+            validate(mime, &data)?;
+            Ok(ModalityPart::Image {
+                mime_type: mime.into(),
+                bytes: data,
+            })
+        }
+    }
 }

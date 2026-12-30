@@ -103,10 +103,18 @@ Qwen3 backbone and projector in the same safetensors file. Both runtime
 paths pin the local modeling code and config hashes and reject a local
 `custom_generate` entry before loading any Jina implementation. Both reject
 Qwen turn delimiters, end-of-text tokens and Jina embedding markers in the
-query or any candidate before formatting the prompt. The full path uses
+query or any candidate before formatting the prompt. Both Jina adapters
+inspect the original text in Rust, including tails beyond the excerpt.
+The full runtime checks borrowed strings before queue admission and checks
+the actual excerpts again before inference. Other runtimes can accept
+these literal markers through the default `validate_rerank_text` hook.
+The full path uses
 that revision's prompt and marker positions, checks the formatted token
-count and obtains cosine scores from one listwise forward pass. Split
-oversized batches at the caller or narrow the candidate set.
+count against `rerank_tokens` and obtains cosine scores from one listwise
+forward pass. On overflow, halve Unicode candidate prefixes and measure
+the new prompt with the same tokenizer. Keep the full query, list order
+and markers. Stop when the prompt fits or each candidate is down to one
+nonblank character. Report a context error if that minimum cannot fit.
 
 ### C. Local instruct generation
 
@@ -114,7 +122,9 @@ A configured Transformers Gemma 4 instruct checkpoint with vision, audio
 and a chat template processes attachments directly. The runtime rejects
 tokenizer control strings in user-supplied text before rendering the chat
 template, including in entry fields and caption hints. It reserves
-space for the configured completion in the context window, requests greedy
+space for the configured completion after counting the formatted prompt
+with expanded media placeholders. Overflow raises `ContextLimit` across
+the Python and Rust boundary. A fitting request uses greedy
 generation, decodes only new tokens and validates a single JSON object
 (optionally fenced as JSON). Unknown fields, blank required text and invalid
 tags fail the operation. For summaries, the model supplies only the title,
@@ -182,7 +192,63 @@ Python exceptions during inference stay `Inference`. Callers own backoff and ret
 | `memory_save` | Directly ingest a text or multimodal document | `namespace`, `source_id`, `title`, `agent_id`, `content`, `attachments[]?`, `tags[]?`, `metadata?`, `valid_from?` | `job_id`, `document_id`, `status` |
 | `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
 | `memory_delete` | Remove a long-term document and its chunks | `namespace`, `document_id?`, `source_id?` | `deleted_documents`, `deleted_chunks` |
-| `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `error?` |
+| `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `retry_at?`, `error?`, `sources?` |
+
+**[Consolidation](memory-and-rag.md#backpressure-and-failure-handling).**
+A true `consolidation_scheduled` means the board sent a wake or found one
+already queued. A closed receiver returns false even if the daemon still
+holds a worker handle. Live puts and reads continue after backend loss.
+Thresholds determine when a job is actually created. Only the two runtime
+constructors enable this. Passive profiles return false and reject
+flush with `CONSOLIDATION_DISABLED`. Flush accepts a nonblank namespace and
+session and optional exact topic names. Omit topics to select all eligible
+revisions. An empty array selects none. An empty capture returns
+`{"job_id":null,"entries_captured":0}`. Capacity is checked before selection.
+A successful nonempty capture returns after PostgreSQL reserves the job.
+Use its UUID to poll. The job kind is `blackboard_consolidate` or
+`direct_ingest`. Summary hits carry the original descriptors in
+`metadata.sources.entries[].attachments`. Direct multimodal save and query
+and the separate media index are still planned.
+
+Runtime-enabled puts reject U+0000 in namespace, session, topic, key or
+agent ID before publishing media. PostgreSQL cannot persist those fields.
+A permanent source rejection on flush returns `INVALID_INPUT`. A direct
+save targeting a summary source in the same namespace also returns
+`INVALID_INPUT`. Other database failures retain `STORAGE_ERROR`.
+
+Dropping `Daemon` closes the listener and lets accepted calls and jobs drain
+while the Tokio runtime remains active. Only an explicit force signal
+cancels handlers and summary tasks. Use `Daemon::stop` to wait for cleanup
+and check its result.
+
+`Daemon::stop` closes the listener and allows five seconds for HTTP and both
+workers to drain. At the deadline MCP signals every active tool handler,
+including requests waiting on interactive models. A weak HTTP factory
+prevents idle connections from retaining the store. MCP aborts the direct
+writer and signals the scanner to close admission, cancel all summary
+tasks and join them. A shared two-second cleanup deadline covers handler
+and worker exit, failure of remaining reservations on the same backend,
+database closure and outstanding inference. Check that dispatched PostgreSQL commands
+have completed and send a protocol cancellation for a stalled command
+before marking pending jobs failed. Before reporting success, the store
+waits for PostgreSQL to confirm release of this session's advisory locks
+and for the connection driver to exit. Other production writers keep
+their shared locks. A lost connection leaves remote unlock unconfirmed,
+even when the local driver has exited. Shutdown reports incomplete in that
+case or on cleanup timeout. The next startup checks owner liveness again.
+
+Synchronous text embedding and reranking can continue inside a blocking
+thread after cancellation. Each call retains its model reference until it
+exits. FullModels creates a daemon view on the same scheduler and weights.
+A queued cancellation drops its guard immediately. A dispatched operation
+holds the guard through native return or panic even when the reply is
+abandoned. The last scheduler handle also tracks model destruction and
+release of the process slot. Other users can keep their own handles open.
+Shutdown uses the remaining cleanup time to wait for the daemon's work.
+It reports incomplete shutdown if inference is still running or database
+cleanup failed. Callers keep ownership of any shared model handles.
+A new local model load can remain busy until the old call and all other
+holders have released the model.
 
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 
@@ -227,7 +293,11 @@ axis and 8,388,608 pixels per image or frame.
 | `image/png` | One static PNG ending at IEND |
 | `image/webp` | Simple single VP8 or VP8L WebP, without extended canvas |
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
-| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames |
+| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames. Optional `XCOLORRANGE=FULL` or `XCOLORRANGE=LIMITED` once, default limited. Reject conflicting or unknown range declarations. |
+
+Resolution holds one media worker permit from the namespace and identity
+checked read through conversion. It decodes signed little-endian PCM and
+uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its

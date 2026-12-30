@@ -4,6 +4,8 @@
 mod blackboard_tests;
 mod client;
 mod cluster;
+#[cfg(test)]
+mod consolidation_tests;
 mod corpus;
 #[cfg(feature = "models")]
 mod evaluation;
