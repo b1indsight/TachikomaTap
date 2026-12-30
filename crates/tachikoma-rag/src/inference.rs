@@ -4,12 +4,39 @@ use anyhow::{Result, ensure};
 use std::sync::Arc;
 use tachikoma_core::{
     Passage, TextModels,
-    models::{DocumentSource, ModalityInput, ModalityPart, ModelRuntime},
+    models::{
+        DocumentSource, MAX_BATCH_ITEMS, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelRuntime,
+    },
 };
 use tokio::task::spawn_blocking;
 
 /// Bound each background stage without cancelling a database commit.
 pub(super) const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Debug)]
+pub(super) struct OversizedText;
+
+impl std::fmt::Display for OversizedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Single model input exceeds {MAX_TEXT_BYTES} text bytes")
+    }
+}
+impl std::error::Error for OversizedText {}
+
+/// Return a nonempty prefix within both limits. An oversized first item
+/// cannot succeed by repeating the same request or advancing by zero.
+pub(super) fn batch_size(overhead: usize, costs: impl Iterator<Item = usize>) -> Result<usize> {
+    let mut used = overhead;
+    let count = costs
+        .take(MAX_BATCH_ITEMS)
+        .take_while(|bytes| {
+            used = used.saturating_add(*bytes);
+            used <= MAX_TEXT_BYTES
+        })
+        .count();
+    ensure!(count > 0, OversizedText);
+    Ok(count)
+}
 
 #[derive(Clone)]
 pub(super) enum Inference {
@@ -72,7 +99,16 @@ impl Inference {
                 .await?
             }
             Self::Runtime(m) => {
-                for batch in passages.chunks_mut(32) {
+                let mut remaining = passages.as_mut_slice();
+                while !remaining.is_empty() {
+                    let count = batch_size(
+                        0,
+                        remaining
+                            .iter()
+                            .map(|p| p.heading_path.capacity() + p.content.capacity()),
+                    )?;
+                    let (batch, tail) = remaining.split_at_mut(count);
+                    remaining = tail;
                     let inputs = batch
                         .iter()
                         .map(|p| ModalityInput {
@@ -109,4 +145,17 @@ pub fn validate(vector: &[f32]) -> Result<()> {
         "Expected a normalized 768-dimensional vector"
     );
     Ok(())
+}
+
+#[test]
+fn spare_capacity_counts_even_when_the_text_is_short() {
+    let mut body = String::with_capacity(MAX_TEXT_BYTES - 1);
+    body.push('a');
+    let cost = body.capacity();
+    assert_eq!(batch_size(1, [cost, 1].into_iter()).unwrap(), 1);
+    assert!(
+        batch_size(2, [cost].into_iter())
+            .unwrap_err()
+            .is::<OversizedText>()
+    );
 }

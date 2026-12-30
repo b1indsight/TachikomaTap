@@ -6,6 +6,21 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use uuid::Uuid;
 
+/// Shared admission limits for each summary or document embedding call.
+pub const MAX_BATCH_ITEMS: usize = 32;
+pub const MAX_TEXT_BYTES: usize = 32_768;
+
+impl Entry {
+    /// Charge the allocation retained by each textual field, including spare capacity.
+    pub fn summary_text_bytes(&self) -> usize {
+        [&self.topic, &self.key, &self.agent_id, &self.content]
+            .into_iter()
+            .chain(&self.tags)
+            .map(String::capacity)
+            .sum()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error("invalid model input: {0}")]

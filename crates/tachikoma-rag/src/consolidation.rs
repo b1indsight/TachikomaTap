@@ -1,7 +1,7 @@
 //! Automatic and manual admission share the board's finite claim budget.
 
 mod summary;
-use super::{Chunking, Inference, MemoryError, ingest};
+use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
 use serde::Serialize;
@@ -9,7 +9,9 @@ use std::panic::AssertUnwindSafe;
 use std::{sync::Arc, time::Duration};
 use tachikoma_core::{
     LongTermStore,
-    consolidation::{Capture, CaptureError, ConsolidationSource, Flush, SummaryBatch},
+    consolidation::{
+        Capture, CaptureError, ConsolidationSource, Flush, RejectedSource, SummaryBatch,
+    },
     media::ModelMedia,
     models::{DocumentSource, ModelRuntime},
 };
@@ -143,6 +145,13 @@ impl Pipeline {
             Ok(job) => job,
             Err(error) => {
                 eprintln!("Cannot reserve consolidation: {error:#}");
+                if let Some(rejection) = error.downcast_ref::<RejectedSource>() {
+                    batch.fail_permanently();
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(MemoryError::InvalidInput(rejection.0)));
+                    }
+                    return;
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(MemoryError::Store(error)));
                 }
@@ -160,10 +169,10 @@ impl Pipeline {
             }));
         }
         let delays = [Duration::from_millis(250), Duration::from_millis(500)];
-        for attempt in 0..=delays.len() {
+        let mut retries = delays.into_iter();
+        let failure = loop {
             if let Err(error) = self.store.begin(id).await {
-                self.fail(id, &error).await;
-                break;
+                break error;
             }
             // A panicking runtime must consume an attempt. Unwinding through
             // the claim would release it for unlimited automatic recapture.
@@ -198,31 +207,20 @@ impl Pipeline {
                 batch.acknowledge();
                 return;
             };
-            let Some(&delay) = delays.get(attempt) else {
-                self.fail(id, &error).await;
-                break;
+            let Some(delay) = retries
+                .next()
+                .filter(|_| !error.is::<super::inference::OversizedText>())
+            else {
+                break error;
             };
-            if let Err(error) = self.store.retry(id, &diagnostic(&error), delay).await {
-                self.fail(id, &error).await;
-                break;
+            if let Err(error) = self.store.retry(id, &jobs::diagnostic(&error), delay).await {
+                break error;
             }
             sleep(delay).await;
-        }
-        batch.fail_permanently();
-    }
-
-    async fn fail(&self, id: Uuid, error: &anyhow::Error) {
-        if let Err(write) = self.store.fail(id, &diagnostic(error)).await {
-            eprintln!("Cannot mark consolidation {id} failed: {write:#}");
+        };
+        match jobs::settle(self.store.as_ref(), id, &failure).await {
+            jobs::Outcome::Committed => batch.acknowledge(),
+            jobs::Outcome::Failed => batch.fail_permanently(),
         }
     }
-}
-
-fn diagnostic(error: &anyhow::Error) -> String {
-    error
-        .to_string()
-        .chars()
-        .filter(|&c| c != '\0')
-        .take(512)
-        .collect()
 }

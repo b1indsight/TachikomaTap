@@ -54,12 +54,19 @@ pub(super) async fn distill(
     };
     let mut remaining = snapshot.entries.as_slice();
     while !remaining.is_empty() {
-        let count = remaining
-            .iter()
-            .take(32)
-            .take_while(|e| e.attachments.is_empty())
-            .count()
-            .max(1);
+        // Never mix an attachment-bearing revision with another entry.
+        let namespace = snapshot.namespace.clone();
+        let session_id = snapshot.session_id.clone();
+        let first = &remaining[0];
+        let costs = std::iter::once(first).chain(
+            remaining[1..]
+                .iter()
+                .take_while(|e| first.attachments.is_empty() && e.attachments.is_empty()),
+        );
+        let count = crate::inference::batch_size(
+            namespace.capacity() + session_id.capacity(),
+            costs.map(|e| e.summary_text_bytes()),
+        )?;
         let (group, tail) = remaining.split_at(count);
         remaining = tail;
         let mut entries = Vec::with_capacity(count);
@@ -82,8 +89,8 @@ pub(super) async fn distill(
         }
         let summary = models
             .summarize_blackboard(SummarizationBatch {
-                namespace: snapshot.namespace.clone(),
-                session_id: snapshot.session_id.clone(),
+                namespace,
+                session_id,
                 entries,
             })
             .await?;

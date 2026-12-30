@@ -230,6 +230,7 @@ struct Video<'a> {
     w: usize,
     h: usize,
     fps: f32,
+    full_range: bool,
     frames: &'a [u8],
 }
 
@@ -267,6 +268,7 @@ fn video(data: &[u8]) -> Result<Video<'_>> {
     }
     let mut color = false;
     let mut aspect = false;
+    let mut full_range = None;
     for field in fields {
         match field {
             "C420jpeg" | "C420" | "C420mpeg2" if !color => color = true,
@@ -278,6 +280,9 @@ fn video(data: &[u8]) -> Result<Video<'_>> {
                 }
                 aspect = true;
             }
+            "XCOLORRANGE=FULL" if full_range.is_none() => full_range = Some(true),
+            "XCOLORRANGE=LIMITED" if full_range.is_none() => full_range = Some(false),
+            s if s.starts_with("XCOLORRANGE=") => return Err(Unsupported),
             s if s.starts_with('X') => (),
             _ => return Err(Unsupported),
         }
@@ -299,6 +304,7 @@ fn video(data: &[u8]) -> Result<Video<'_>> {
         w,
         h,
         fps: num as f32 / den as f32,
+        full_range: full_range.unwrap_or(false),
         frames: &data[end + 1..],
     })
 }
@@ -320,22 +326,34 @@ pub fn model_part(mime: &str, data: Vec<u8>) -> Result<ModalityPart> {
             })
         }
         "video/x-yuv4mpeg" => {
-            let Video { w, h, fps, frames } = video(&data)?;
+            let Video {
+                w,
+                h,
+                fps,
+                full_range,
+                frames,
+            } = video(&data)?;
             let area = w * h;
+            // Fixed-point BT.601. Untagged originals retain limited range.
+            let (offset, scale, rv, gu, gv, bu) = if full_range {
+                (0, 65536, 91881, 22554, 46802, 116130)
+            } else {
+                (16, 298 << 8, 409 << 8, 100 << 8, 208 << 8, 516 << 8)
+            };
             let frames = frames
                 .chunks_exact(6 + area * 3 / 2)
                 .map(|packet| {
                     let (y, uv) = packet[6..].split_at(area);
                     let (u, v) = uv.split_at(area / 4);
                     let mut rgb = Vec::with_capacity(area * 3);
-                    // Limited-range BT.601 with one chroma pair per 2x2 luma block.
+                    // One chroma pair per 2x2 luma block.
                     for (i, &value) in y.iter().enumerate() {
                         let chroma = i / w / 2 * (w / 2) + i % w / 2;
-                        let luma = 298 * (i32::from(value) - 16);
+                        let luma = scale * (i32::from(value) - offset);
                         let cb = i32::from(u[chroma]) - 128;
                         let cr = i32::from(v[chroma]) - 128;
-                        for delta in [409 * cr, -100 * cb - 208 * cr, 516 * cb] {
-                            rgb.push(((luma + delta + 128) >> 8).clamp(0, 255) as u8);
+                        for delta in [rv * cr, -gu * cb - gv * cr, bu * cb] {
+                            rgb.push(((luma + delta + 32768) >> 16).clamp(0, 255) as u8);
                         }
                     }
                     rgb

@@ -1644,6 +1644,7 @@ dependencies = [
  "tachikoma-store-pg",
  "tempfile",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

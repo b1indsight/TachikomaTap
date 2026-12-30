@@ -4,12 +4,14 @@ mod chunk;
 pub use chunk::Chunking;
 mod inference;
 mod ingest;
+mod jobs;
 use inference::Inference;
 mod consolidation;
 pub use consolidation::{ConsolidationWorker, FlushReceipt};
 mod retrieve;
+use futures_util::FutureExt;
 pub use retrieve::Response;
-use std::{collections::HashSet, fmt::Write, sync::Arc};
+use std::{collections::HashSet, fmt::Write, panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
     BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
     Search, TextModels, words,
@@ -73,7 +75,7 @@ impl Memory {
         let encoder = models.clone();
         let worker = tokio::spawn(async move {
             while let Some((id, request)) = jobs.recv().await {
-                if let Err(error) = async {
+                let result = AssertUnwindSafe(async {
                     writer.begin(id).await?;
                     ingest::ingest(
                         writer.as_ref(),
@@ -84,13 +86,12 @@ impl Memory {
                         tachikoma_core::models::DocumentSource::DirectSave,
                     )
                     .await
-                }
+                })
+                .catch_unwind()
                 .await
-                {
-                    if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
-                        eprintln!("Cannot mark {id} failed: {write_error:#}");
-                    }
-                    eprintln!("Ingestion {id} failed: {error:#}");
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Direct ingestion panicked")));
+                if let Err(error) = result {
+                    jobs::settle(writer.as_ref(), id, &error).await;
                 }
             }
         });

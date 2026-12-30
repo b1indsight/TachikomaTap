@@ -131,15 +131,21 @@ The [RAG worker](../../crates/tachikoma-rag/src/consolidation.rs) receives
 coalesced wakes on a one-slot Tokio channel and scans every second.
 `Policy::max_batches` bounds all claims, including queued manual requests,
 inference and backoff. A second limit of 16 bounds the manual handoff queue.
-The scanner owns admitted requests even if a client disconnects. A failed
-reservation releases the batch after a one-second pause to limit wake churn.
-MCP receives the job ID after the reservation commits.
+The scanner owns admitted requests even if a client disconnects. A transient
+reservation error releases the batch after a one-second pause. A rejected
+source (unrepresentable data, index size or source kind conflict) leaves
+the captured versions available only for manual flush. This also covers
+boards populated outside MCP. No job exists until reservation commits.
 
 Each attempt resolves originals through `ModelMedia`. Images retain their
 encoded bytes. The media adapter reuses its WAV and YUV4MPEG parsers for
 normalized interleaved PCM and RGB8 frames. Model limits can reject a
 valid original. Process one media-bearing entry or up to 32 adjacent text
-entries per inference request. Match the returned UUIDs in order and use the
+entries per inference request. Both summary and document embedding requests
+have a 32-item and 32,768-byte text limit. Count allocated string capacity,
+including namespace and session on every summary batch, topic, key, author,
+content and tags on each note, and heading and body on every passage.
+A single item over budget fails the job immediately. Match the returned UUIDs in order and use the
 snapshot's immutable versions. Join the generated sections into one document.
 Both writers share recursive splitting, vector checks and atomic publication.
 The runtime schedules summary generation and its document batches at background
@@ -148,9 +154,16 @@ lock or database transaction spans inference.
 
 A failed attempt records a diagnostic and `retry_at` in `retry_pending`.
 Back off for 250 ms and then 500 ms, retaining the same claim and job.
-A third failure ends automatic retries. The [claim outcomes](#consolidation-triggers)
-keep surviving notes readable and permit explicit recovery. A restart loses
-the live payload, so uncommitted jobs from dead backends fail.
+A third failure ends automatic retries. Both writers contain model panics
+within the affected job. If an update fails or publication is uncertain,
+[reconcile the same receipt](../../crates/tachikoma-rag/src/jobs.rs).
+The conditional failure update preserves committed success and deletion.
+Read the durable state before consuming the claim. Repeat unresolved
+status checks and conditional updates with delays from 100 ms to five
+seconds. Keep the slot occupied through lock timeouts without new inference.
+Only confirmed success acknowledges the captured versions. A confirmed
+failure leaves [manual recovery](#consolidation-triggers) available.
+A restart loses the live payload, so uncommitted jobs from dead backends fail.
 
 ---
 

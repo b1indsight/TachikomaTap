@@ -1,4 +1,5 @@
 //! Real PostgreSQL and independent Streamable HTTP clients, with controlled inference.
+mod regressions;
 use super::{Client, Cluster, Daemon};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ struct Models {
     resume: Notify,
     calls: AtomicUsize,
     background: AtomicUsize,
+    documents: AtomicUsize,
+    cancelled: Notify,
 }
 
 fn vector() -> Vec<f32> {
@@ -36,7 +39,18 @@ impl ModelRuntime for Models {
     fn model_id(&self) -> &str {
         "fixture"
     }
-    async fn embed_query(&self, _: ModalityInput) -> Result<Vec<f32>, ModelError> {
+    async fn embed_query(&self, input: ModalityInput) -> Result<Vec<f32>, ModelError> {
+        if matches!(&input.parts[..], [ModalityPart::Text(t)] if t=="pause query") {
+            struct Guard<'a>(&'a Notify);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = Guard(&self.cancelled);
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
         Ok(vector())
     }
     async fn embed_documents(
@@ -44,7 +58,23 @@ impl ModelRuntime for Models {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.documents.fetch_add(1, Ordering::SeqCst);
         assert!(inputs.len() <= 32);
+        let bytes = inputs
+            .iter()
+            .map(|input| {
+                let [ModalityPart::Text(text)] = &input.parts[..] else {
+                    panic!("expected text")
+                };
+                if text == "panic direct" {
+                    panic!("injected direct failure");
+                }
+                text.capacity() + input.title.as_ref().unwrap().capacity()
+            })
+            .sum::<usize>();
+        if bytes > 32768 {
+            return Err(ModelError::Invalid("fixture document overflow".into()));
+        }
         if matches!(source, DocumentSource::Consolidation) {
             self.background.fetch_add(1, Ordering::SeqCst);
             if inputs
@@ -73,6 +103,22 @@ impl ModelRuntime for Models {
     ) -> Result<DistilledMemory, ModelError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(batch.entries.len() <= 32);
+        let bytes = batch.namespace.capacity()
+            + batch.session_id.capacity()
+            + batch
+                .entries
+                .iter()
+                .map(|(e, _)| {
+                    e.topic.capacity()
+                        + e.key.capacity()
+                        + e.agent_id.capacity()
+                        + e.content.capacity()
+                        + e.tags.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>();
+        if bytes > 32768 {
+            return Err(ModelError::Invalid("fixture summary overflow".into()));
+        }
         let (entry, parts) = &batch.entries[0];
         match entry.content.as_str() {
             "pause metric" => {
@@ -95,7 +141,11 @@ impl ModelRuntime for Models {
         }
         Ok(DistilledMemory {
             title: "Decisions".into(),
-            summary_markdown: entry.content.clone(),
+            summary_markdown: if entry.content.len() > 1024 {
+                "metric".into()
+            } else {
+                entry.content.clone()
+            },
             tags: vec!["verified".into()],
             source_entry_ids: ids,
         })
@@ -370,24 +420,42 @@ async fn delete_during_retry_and_stop_during_inference() -> Result<()> {
     let writer = Client::connect(&daemon.url).await?;
     let reader = Client::connect(&daemon.url).await?;
     writer.call("blackboard_put", put("busy")).await?;
+    // Hold Tokio's retry clock through the SQL transition and deletion.
+    // A blocking task prevents automatic clock advances during real HTTP I/O.
+    tokio::time::pause();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
     let receipt = reader.call("blackboard_flush", flush()).await?;
-    let job = wait(&reader, &receipt, "retry_pending").await?;
+    let job = loop {
+        let job = reader
+            .call("memory_job_status", json!({"job_id":receipt["job_id"]}))
+            .await?;
+        if job["status"] == "retry_pending" {
+            break job;
+        }
+        assert!(matches!(job["status"].as_str(), Some("queued" | "running")));
+    };
     reader
         .call(
             "memory_delete",
             json!({"namespace":"shakespeare","document_id":job["document_id"]}),
         )
         .await?;
-    assert_eq!(
-        wait(&reader, &receipt, "failed").await?["error"],
-        "document deleted"
-    );
+    tokio::time::resume();
+    release.send(())?;
+    guard.await??;
+    let deleted = wait(&reader, &receipt, "failed").await?;
+    assert_eq!(deleted["error"], "document deleted");
     let mut edit = put("pause metric");
     edit["expected_version"] = json!(1);
     writer.call("blackboard_put", edit).await?;
     let pending = flush_after_release(&reader).await?;
     timeout(Duration::from_secs(2), models.started.notified()).await?;
-    assert_eq!(models.calls.load(Ordering::SeqCst), 2);
+    // The next paused call proves the previous claim has been released.
+    assert_eq!(
+        models.calls.load(Ordering::SeqCst),
+        deleted["attempt_count"].as_u64().unwrap() as usize + 1
+    );
     // An already running attempt must not recreate its deleted reservation.
     let running = wait(&reader, &pending, "running").await?;
     reader

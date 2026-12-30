@@ -42,6 +42,12 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
 }
 
+/// The store cannot reserve this exact source. Retrying unchanged revisions
+/// automatically would repeat the same data error without creating a job.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RejectedSource(pub &'static str);
+
 /// Hold this claim across inference and persistence. Dropping it releases
 /// surviving revisions for retry, including on task cancellation.
 pub trait SummaryBatch: Send + Sync {

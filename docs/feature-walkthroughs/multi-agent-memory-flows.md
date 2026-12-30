@@ -202,7 +202,7 @@ also needs the [native extensions](postgres-memory.md).
 
 ```sh
 cargo test --locked --example shakespeare consolidation_tests
-cargo test --locked --example shakespeare indexed_automatic_count -- --ignored
+cargo test --locked --example shakespeare consolidation_tests -- --ignored
 ```
 
 The default demo keeps automatic work disabled. For a persistent service,
@@ -254,6 +254,15 @@ clients to `daemon.url`. Follow the [acceptance calls](../feature-record/durable
 5. Call `daemon.stop().await?` and restart with the same database, model
    ID and assets. The live feed starts empty. Search still finds committed
    summaries. A job interrupted by shutdown or owner loss reports failure.
+
+The [failure regressions](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/regressions.rs)
+hold a real job row across two lock timeouts. After release, expect a failed
+receipt at zero attempts and a successful independent edit. Keeping that
+lock through shutdown instead produces a cleanup error and startup recovery.
+Another case stalls a query through the grace period and acquires the
+private store lock from a separate connection before restarting the daemon.
+The indexed tests also commit a job from another connection and check that
+a late error cannot overwrite success.
 
 ---
 

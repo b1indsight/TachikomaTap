@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use tachikoma_core::consolidation::RejectedSource;
 use tachikoma_core::{
     Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Parent, Passage, Provenance, Save,
     Search, Tier,
@@ -47,7 +48,7 @@ impl PgStore {
     ) -> Result<Job> {
         let state = self.0.lock().await;
         ensure!(!state.closing, "Daemon shutting down");
-        let row = state.client.query_one(
+        let row = state.client.query_opt(
             "WITH reserved AS (
                 INSERT INTO documents (namespace, source_id, source_kind)
                 VALUES ($1, $2, CASE WHEN $3::jsonb IS NULL THEN 'direct_save' ELSE 'blackboard_summary' END)
@@ -60,8 +61,24 @@ impl PgStore {
                 CASE WHEN source_kind='direct_save' THEN 'direct_ingest' ELSE 'blackboard_consolidate' END, $3
             FROM reserved, pg_stat_activity WHERE pid=pg_backend_pid() RETURNING *",
             &[&namespace, &source, &sources],
-        ).await?;
-        Ok(job(row))
+        ).await;
+        match row {
+            Ok(Some(row)) => Ok(job(row)),
+            Ok(None) => {
+                Err(RejectedSource("Source already belongs to another document kind").into())
+            }
+            // Class 22 includes unrepresentable JSONB and text (e.g. NUL).
+            // 54000 includes sources too large for the unique index.
+            Err(error)
+                if error.code().is_some_and(|state| {
+                    state.code().starts_with("22") || state.code() == "54000"
+                }) =>
+            {
+                Err(anyhow::Error::new(error)
+                    .context(RejectedSource("PostgreSQL cannot store this source")))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Initialize an isolated schema in the demo's private database.

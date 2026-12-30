@@ -163,7 +163,7 @@ impl ModelRuntime for FullModels {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
-        if inputs.is_empty() || inputs.len() > 32 {
+        if inputs.is_empty() || inputs.len() > MAX_BATCH_ITEMS {
             return Err(ModelError::Invalid("expected 1–32 documents".into()));
         }
         let mut budget = Budget::default();

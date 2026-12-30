@@ -1,7 +1,9 @@
 //! Bound captured request data before admission. Pixel headers and PCM values
 //! are checked on the worker before decoding or allocating model tensors.
 
-use tachikoma_core::models::{ModalityInput, ModalityPart, ModelError, SummarizationBatch};
+use tachikoma_core::models::{
+    MAX_BATCH_ITEMS, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelError, SummarizationBatch,
+};
 
 pub(super) const REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTS: usize = 64;
@@ -62,8 +64,12 @@ impl Budget {
     }
 
     pub fn text(&mut self, text: &String) -> Result<(), ModelError> {
-        self.text += text.capacity();
-        require(self.text <= 32768, "text budget exceeded")
+        self.charge_text(text.capacity())
+    }
+
+    fn charge_text(&mut self, bytes: usize) -> Result<(), ModelError> {
+        self.text += bytes;
+        require(self.text <= MAX_TEXT_BYTES, "text budget exceeded")
     }
 
     pub fn media(&mut self, part: &ModalityPart) -> Result<(), ModelError> {
@@ -148,7 +154,7 @@ impl Budget {
 
     pub fn summary(&mut self, batch: &SummarizationBatch) -> Result<(), ModelError> {
         require(
-            !batch.entries.is_empty() && batch.entries.len() <= 32,
+            !batch.entries.is_empty() && batch.entries.len() <= MAX_BATCH_ITEMS,
             "invalid entry count",
         )?;
         self.container(&batch.entries)?;
@@ -161,15 +167,10 @@ impl Budget {
                     .any(|(other, _)| other.entry_id == entry.entry_id),
                 "duplicate source ID",
             )?;
-            for text in [&entry.topic, &entry.key, &entry.agent_id, &entry.content] {
-                self.text(text)?;
-            }
+            self.charge_text(entry.summary_text_bytes())?;
             self.container(&entry.tags)?;
             self.container(attachments)?;
             require(entry.tags.len() <= 64, "too many entry tags")?;
-            for tag in &entry.tags {
-                self.text(tag)?;
-            }
             self.parts += attachments.len();
             require(self.parts <= MAX_PARTS, "too many attachments")?;
             for attachment in attachments {

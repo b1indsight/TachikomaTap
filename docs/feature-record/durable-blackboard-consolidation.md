@@ -39,6 +39,12 @@ token thresholds, have the first client put a decision and the second flush it.
   pending document and verify no late commit. Stop with stalled work and
   restart. Only committed memories survive. Historical receipts remain
   readable, abandoned work fails, and direct saves still replace atomically.
+  Hold a job lock through both start and failure timeouts. Release it and
+  verify convergence without restart. Block a query across shutdown and
+  verify the private database lock can be acquired independently.
+- Exercise exact and one-byte-over text budgets with UTF-8 and allocated
+  capacity. A single oversized item fails once. Check unrepresentable source
+  fields, panic isolation, permit release, PCM samples and both video ranges.
 
 ### Cross-module interface and behavior
 
@@ -50,7 +56,8 @@ token thresholds, have the first client put a decision and the second flush it.
   Both triggers use the same bounded admission, durable reservation and
   retry lifecycle. Hold one SummaryBatch through exponential backoff,
   acknowledge after commit, release temporary handoff failures and suppress
-  automatic retries after exhaustion. The live board remains volatile.
+  automatic retries after exhaustion. Keep the claim while reconciling
+  uncertain outcomes against the durable job. The live board remains volatile.
 - Core defines job and storage contracts. Media resolves validated originals
   into model parts. Share one ModelRuntime for interactive text, direct
   ingestion and background summarization and embedding. Bind structured

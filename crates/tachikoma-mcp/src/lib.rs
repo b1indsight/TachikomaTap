@@ -24,7 +24,11 @@ pub use tachikoma_rag::Chunking;
 use tachikoma_rag::ConsolidationWorker;
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 
 #[derive(Clone)]
 struct Tools {
@@ -33,6 +37,7 @@ struct Tools {
     consolidation: Option<ConsolidationWorker>,
     media: Arc<dyn MediaStore>,
     tool_router: ToolRouter<Self>,
+    shutdown: watch::Receiver<bool>,
 }
 
 fn invalid(message: &str) -> CallToolResult {
@@ -117,19 +122,21 @@ impl Tools {
         &self,
         Parameters(request): Parameters<Put<AttachmentInput>>,
     ) -> CallToolResult {
-        if [
+        let provenance = [
             &request.namespace,
             &request.session_id,
             &request.topic,
             &request.key,
             &request.agent_id,
-            &request.content,
-        ]
-        .iter()
-        .any(|s| blank(s))
+        ];
+        if provenance.iter().any(|s| blank(s))
+            || blank(&request.content)
             || request.tags.iter().any(|tag| blank(tag))
         {
             return invalid("Note fields and tags must be nonempty");
+        }
+        if self.consolidation.is_some() && provenance.iter().any(|s| s.contains('\0')) {
+            return invalid("NUL in summary provenance");
         }
         let Put {
             namespace,
@@ -277,6 +284,22 @@ impl Tools {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Tools {
+    // rmcp spawns handlers independently of the Axum connection. Cancelling
+    // only the listener would leave their model futures and store alive.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let mut shutdown = self.shutdown.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|closing| *closing) => Err(rmcp::ErrorData::internal_error("Daemon shutdown", None)),
+            result = self.tool_router.call(call) => result,
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
@@ -296,6 +319,7 @@ async fn sweep_until_shutdown(mut shutdown: oneshot::Receiver<()>, mut sweep: im
 pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
+    handlers: watch::Sender<bool>,
     server: JoinHandle<std::io::Result<()>>,
     workers: Vec<JoinHandle<()>>,
     store: Arc<PgStore>,
@@ -413,15 +437,26 @@ impl Daemon {
                 (board, memory, Some(worker), vec![writer, scanner])
             }
         };
-        let tools = Tools {
+        let (handlers, shutdown) = watch::channel(false);
+        let tools = Arc::new(Tools {
+            shutdown,
             consolidation,
             media,
             board: board.clone(),
             memory: Arc::new(memory),
             tool_router: Tools::tool_router(),
-        };
+        });
+        // A stalled HTTP body can retain the factory after the server exits.
+        // Only live MCP handlers should retain database and worker handles.
+        let factory = Arc::downgrade(&tools);
         let service = StreamableHttpService::new(
-            move || Ok(tools.clone()),
+            move || {
+                factory
+                    .upgrade()
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| std::io::Error::other("Daemon shutdown"))
+            },
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)
@@ -430,6 +465,7 @@ impl Daemon {
         let app = axum::Router::new().route_service("/mcp", service);
         let (stop, shutdown) = oneshot::channel();
         let server = tokio::spawn(async move {
+            let _tools = tools;
             axum::serve(listener, app)
                 .with_graceful_shutdown(sweep_until_shutdown(shutdown, move || {
                     board.sweep_expired()
@@ -439,6 +475,7 @@ impl Daemon {
         Ok(Self {
             url,
             stop,
+            handlers,
             server,
             workers,
             store,
@@ -452,18 +489,30 @@ impl Daemon {
         let _ = self.stop.send(());
         let drain = timeout(Duration::from_secs(5), async {
             (&mut self.server).await??;
-            for worker in &mut self.workers {
-                worker.await?;
+            self.handlers.closed().await;
+            while let Some(worker) = self.workers.last_mut() {
+                let result = worker.await;
+                self.workers.pop();
+                result?;
             }
             Ok::<_, anyhow::Error>(())
         })
         .await;
         if !matches!(drain, Ok(Ok(()))) {
+            self.handlers.send_replace(true);
             self.server.abort();
-            for worker in self.workers {
+            for worker in &self.workers {
                 worker.abort();
             }
-            timeout(Duration::from_secs(2), self.store.cancel_pending()).await??;
+            timeout(Duration::from_secs(2), async {
+                // Every Tools clone holds a receiver until the handler exits.
+                self.handlers.closed().await;
+                for worker in self.workers {
+                    let _ = worker.await;
+                }
+                self.store.cancel_pending().await
+            })
+            .await??;
             if let Ok(error) = drain {
                 error?;
             }

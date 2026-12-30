@@ -198,10 +198,17 @@ Use its UUID to poll. The job kind is `blackboard_consolidate` or
 `metadata.sources.entries[].attachments`. Direct multimodal save and query
 and the separate media index are still planned.
 
+Runtime-enabled puts reject U+0000 in namespace, session, topic, key or
+agent ID before publishing media. PostgreSQL cannot persist those fields.
+A permanent source rejection on flush returns `INVALID_INPUT`.
+
 Shutdown closes the listener and allows five seconds for HTTP and both
-workers to drain. On timeout MCP aborts the tasks and allows two seconds
-to fail outstanding jobs on the same PostgreSQL backend. If cleanup fails,
-stop returns an error. Startup checks owner liveness again.
+workers to drain. At the deadline MCP signals every active tool handler,
+including requests waiting on interactive models. A weak HTTP factory
+prevents idle connections from retaining the store. MCP allows two seconds
+to wait for handlers and aborted workers and fail remaining reservations
+on the same backend. If cleanup fails, stop returns an error. Startup
+checks owner liveness again.
 
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 
@@ -246,7 +253,11 @@ axis and 8,388,608 pixels per image or frame.
 | `image/png` | One static PNG ending at IEND |
 | `image/webp` | Simple single VP8 or VP8L WebP, without extended canvas |
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
-| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames |
+| `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames. Optional `XCOLORRANGE=FULL` or `XCOLORRANGE=LIMITED` once, default limited. Reject conflicting or unknown range declarations. |
+
+Resolution holds one media worker permit from the namespace and identity
+checked read through conversion. It decodes signed little-endian PCM and
+uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its

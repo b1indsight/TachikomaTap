@@ -4,7 +4,7 @@ use std::{fs, io::Cursor, os::unix::fs::symlink};
 use tachikoma_core::media::{
     AttachmentInput, MAX_BLOB_BYTES,
     MediaError::{self, *},
-    MediaStore,
+    MediaStore, ModelMedia,
 };
 use tachikoma_media::{INLINE_BYTES, LocalMedia, StorageLimits};
 
@@ -192,7 +192,19 @@ async fn quota_and_concurrent_reopen() {
         store.validate("n", vec![reference(VIDEO, a.uri())]).await,
         Err(Busy)
     ));
-    drop((first, second));
+    assert!(matches!(store.resolve("n", &a).await, Err(Busy)));
+    drop(first);
+    store.resolve("n", &a).await.unwrap();
+    // A failed read must release the last permit too.
+    let missing = tachikoma_core::media::Attachment::validated(
+        "n",
+        VIDEO,
+        "blob://invalid".into(),
+        a.bytes(),
+    );
+    assert!(store.resolve("n", &missing).await.is_err());
+    store.resolve("n", &a).await.unwrap();
+    drop(second);
     assert_eq!(store.read("n", &a, a.bytes()).await.unwrap(), video(1));
 }
 
@@ -405,5 +417,52 @@ async fn video_aspect_ratio_is_optional_and_unique() {
             ),
             "{invalid}"
         );
+    }
+}
+
+#[tokio::test]
+async fn model_parts_preserve_signed_samples_and_declared_video_range() {
+    use tachikoma_core::models::ModalityPart;
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalMedia::open(root.path(), Default::default()).unwrap();
+    let mut samples = wav(6);
+    samples[44..].copy_from_slice(&[0, 128, 0, 64, 1, 0]);
+    let audio = store
+        .import("n", "audio/wav", Cursor::new(samples))
+        .await
+        .unwrap();
+    let ModalityPart::Audio { pcm, .. } = store.resolve("n", &audio).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(pcm, [-1., 0.5, 1. / 32768.]);
+    let clip = |range: &str| {
+        let mut bytes = format!("YUV4MPEG2 W4 H2 F25:1 Ip C420jpeg {range}\nFRAME\n").into_bytes();
+        bytes.extend([16, 235, 128, 128, 16, 235, 128, 128, 128, 192, 128, 64]);
+        bytes
+    };
+    for range in ["", "XCOLORRANGE=LIMITED", "XCOLORRANGE=FULL"] {
+        let asset = store
+            .import("n", VIDEO, Cursor::new(clip(range)))
+            .await
+            .unwrap();
+        let ModalityPart::VideoFrames { frames, .. } = store.resolve("n", &asset).await.unwrap()
+        else {
+            panic!()
+        };
+        let expected = if range.ends_with("FULL") {
+            [16, 16, 16, 235, 235, 235, 38, 152, 241]
+        } else {
+            [0, 0, 0, 255, 255, 255, 28, 157, 255]
+        };
+        assert_eq!(frames[0][..9], expected);
+    }
+    for range in [
+        "XCOLORRANGE=FULL XCOLORRANGE=LIMITED",
+        "XCOLORRANGE=UNKNOWN",
+    ] {
+        assert!(matches!(
+            store.import("n", VIDEO, Cursor::new(clip(range))).await,
+            Err(Unsupported)
+        ));
     }
 }
