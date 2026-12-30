@@ -1,27 +1,6 @@
 //! Exercise worker failure boundaries through independent HTTP and SQL connections.
 use super::*;
 
-pub(super) async fn connect(database: &str) -> Result<tokio_postgres::Client> {
-    let (client, connection) = tokio_postgres::connect(database, tokio_postgres::NoTls).await?;
-    tokio::spawn(connection);
-    Ok(client)
-}
-
-pub(super) async fn start(
-    database: &str,
-    models: Arc<Models>,
-    root: &tempfile::TempDir,
-) -> Result<Daemon> {
-    Daemon::with_runtime(
-        database,
-        models,
-        Arc::new(LocalMedia::open(root.path(), Default::default())?),
-        Default::default(),
-        manual(),
-    )
-    .await
-}
-
 #[tokio::test]
 async fn locked_receipt_converges_after_begin_and_failure_time_out() -> Result<()> {
     let db = Cluster::start()?;
@@ -80,10 +59,6 @@ async fn shutdown_cancels_blocked_query_and_releases_backend() -> Result<()> {
     restarted.stop().await?;
     let _ = timeout(Duration::from_secs(2), query).await??;
     db.stop()
-}
-
-pub(super) fn direct(text: &str) -> Value {
-    json!({"namespace":"shakespeare","source_id":"direct","agent_id":"a","title":"D","content":text})
 }
 
 async fn direct_failure(client: &Client, request: Value) -> Result<Value> {

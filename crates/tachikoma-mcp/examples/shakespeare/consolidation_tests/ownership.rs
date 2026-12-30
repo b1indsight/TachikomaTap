@@ -1,31 +1,9 @@
 //! Competing PostgreSQL backends must agree on identity and attempt ownership.
-use super::regressions::connect;
 use super::*;
 use tachikoma_core::{
-    Attempt, Entry, FailureUpdate, LongTermStore, Passage, Save, Start,
-    consolidation::{RejectedSource, Snapshot, Trigger},
+    Attempt, FailureUpdate, LongTermStore, Passage, Save, Start, consolidation::RejectedSource,
 };
 use tachikoma_store_pg::PgStore;
-
-pub(super) fn snapshot() -> Snapshot {
-    Snapshot {
-        namespace: "shakespeare".into(),
-        session_id: "s".into(),
-        trigger: Trigger::Flush,
-        entries: vec![Entry {
-            entry_id: "764716fa-9494-463b-8d2e-b88781c2ade2".parse().unwrap(),
-            version: 1,
-            session_cursor: 1,
-            topic: "db".into(),
-            key: "metric".into(),
-            agent_id: "a".into(),
-            content: "volatile body".into(),
-            expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
-            tags: vec![],
-            attachments: vec![],
-        }],
-    }
-}
 
 async fn publish(store: &PgStore, attempt: Attempt, id: &str) -> Result<()> {
     let request: Save = serde_json::from_value(json!({"namespace":"shakespeare","source_id":id,
@@ -230,7 +208,7 @@ async fn context_splits_preserve_one_job_and_single_overflow_is_terminal() -> Re
     let db = Cluster::start()?;
     let root = tempfile::tempdir()?;
     let models = Arc::new(Models::default());
-    let daemon = super::regressions::start(&db.database(), models.clone(), &root).await?;
+    let daemon = start(&db.database(), models.clone(), &root).await?;
     let client = Client::connect(&daemon.url).await?;
     let mut ids = vec![];
     for i in 0..4 {

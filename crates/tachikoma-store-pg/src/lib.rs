@@ -1,6 +1,6 @@
 //! Versioned PostgreSQL memory with private exact and indexed production modes.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tachikoma_core::consolidation::{RejectedSource, SummarySource};
@@ -58,14 +58,14 @@ impl PgStore {
     /// Closing the local socket alone can race a replacement backend.
     pub async fn close(self) -> Result<()> {
         let client = self.state.into_inner().client;
-        if !client.is_closed() {
-            client
-                .batch_execute("SELECT pg_advisory_unlock_all()")
-                .await?;
-        }
+        // A dead local driver cannot confirm release on the server.
+        let unlock = client
+            .batch_execute("SELECT pg_advisory_unlock_all()")
+            .await
+            .context("Shutdown incomplete: PostgreSQL advisory unlock unconfirmed");
         drop(client);
         self.connection.closed().await;
-        Ok(())
+        unlock
     }
 
     /// Initialize an isolated schema in the demo's private database.

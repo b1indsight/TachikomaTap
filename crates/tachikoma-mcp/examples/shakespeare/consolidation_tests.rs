@@ -31,7 +31,23 @@ struct Models {
     cancelled: Notify,
     rankings: AtomicUsize,
     invalid_sources_left: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    cleanup: std::sync::Mutex<Option<lifecycle::Cleanup>>,
+    cleanup: std::sync::Mutex<Option<Cleanup>>,
+}
+
+/// Hold cancellation inside the actual summary future's destructor until
+/// the test releases it. Dropping a JoinSet alone would detach this work.
+struct Cleanup {
+    started: Arc<Notify>,
+    release: std::sync::mpsc::Receiver<()>,
+    finished: Arc<Notify>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.started.notify_one();
+        let _ = self.release.recv_timeout(Duration::from_secs(6));
+        self.finished.notify_one();
+    }
 }
 
 fn vector() -> Vec<f32> {
@@ -204,6 +220,51 @@ impl ModelRuntime for Models {
             tags: vec!["verified".into()],
             source_entry_ids: ids,
         })
+    }
+}
+
+async fn connect(database: &str) -> Result<tokio_postgres::Client> {
+    let (client, connection) = tokio_postgres::connect(database, tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+async fn start(database: &str, models: Arc<Models>, root: &tempfile::TempDir) -> Result<Daemon> {
+    Daemon::with_runtime(
+        database,
+        models,
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await
+}
+
+fn direct(text: &str) -> Value {
+    json!({"namespace":"shakespeare","source_id":"direct","agent_id":"a","title":"D","content":text})
+}
+
+fn snapshot() -> tachikoma_core::consolidation::Snapshot {
+    use tachikoma_core::{
+        Entry,
+        consolidation::{Snapshot, Trigger},
+    };
+    Snapshot {
+        namespace: "shakespeare".into(),
+        session_id: "s".into(),
+        trigger: Trigger::Flush,
+        entries: vec![Entry {
+            entry_id: "764716fa-9494-463b-8d2e-b88781c2ade2".parse().unwrap(),
+            version: 1,
+            session_cursor: 1,
+            topic: "db".into(),
+            key: "metric".into(),
+            agent_id: "a".into(),
+            content: "volatile body".into(),
+            expires_at: "2030-01-01T00:00:00Z".parse().unwrap(),
+            tags: vec![],
+            attachments: vec![],
+        }],
     }
 }
 

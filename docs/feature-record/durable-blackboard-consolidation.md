@@ -58,6 +58,8 @@ token thresholds, have the first client put a decision and the second flush it.
   descriptor leaves the snapshot. Check both automatic and manual claims.
   Release manual claims outside the requested namespace, session or topic
   set before reserving, reading media or running inference.
+  Return an empty receipt for no match. Reject a malformed empty claim
+  permanently on both trigger paths.
   Verify a fixed source ID across JSON map implementations and reproduce
   the original receipt after publication.
 - Terminate a backend with both workers active. Verify bounded exit,
@@ -65,6 +67,9 @@ token thresholds, have the first client put a decision and the second flush it.
   A put reports a sent or coalesced wake only while the scanner is live.
   Hold a cancelled summary through cleanup. Check immediate lock acquisition
   after successful shutdown and an explicit error beyond the deadline.
+  Report an unconfirmed unlock after disconnection and preserve other
+  sessions' shared locks. Drop the daemon while a summary and query are
+  paused, resume both and verify publication, query success and lock release.
 - Block a direct reservation, a receipt and a synchronous model call
   independently. Check cancellation, continued ingestion, bounded shutdown
   and recovery. Track dispatched work through native completion. Verify

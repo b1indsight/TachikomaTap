@@ -282,6 +282,14 @@ impl Tools {
     }
 }
 
+/// Only an explicit stop past its grace period cancels accepted work.
+/// Dropping the sender closes the listener but lets active calls drain.
+async fn forced_shutdown(mut signal: watch::Receiver<bool>) {
+    if signal.wait_for(|closing| *closing).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Tools {
     // rmcp spawns handlers independently of the Axum connection. Cancelling
@@ -292,10 +300,9 @@ impl ServerHandler for Tools {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let mut shutdown = self.shutdown.clone();
         tokio::select! {
             biased;
-            _ = shutdown.wait_for(|closing| *closing) => Err(rmcp::ErrorData::internal_error("Daemon shutdown", None)),
+            () = forced_shutdown(self.shutdown.clone()) => Err(rmcp::ErrorData::internal_error("Daemon shutdown", None)),
             result = self.tool_router.call(call) => result,
         }
     }
@@ -432,7 +439,6 @@ impl Daemon {
                 let board = Arc::new(board);
                 let (memory, writer) =
                     Memory::with_runtime(board.clone(), store.clone(), models.clone(), chunking);
-                let mut force = shutdown.clone();
                 let (worker, scanner) = ConsolidationWorker::start_until(
                     board.clone(),
                     wakes,
@@ -440,9 +446,7 @@ impl Daemon {
                     models,
                     originals,
                     chunking,
-                    async move {
-                        let _ = force.wait_for(|closing| *closing).await;
-                    },
+                    forced_shutdown(shutdown.clone()),
                 );
                 (board, memory, Some(worker), writer, Some(scanner), calls)
             }
@@ -528,7 +532,11 @@ impl Daemon {
                         return Err(error.into());
                     }
                 }
-                self.store.cancel_pending().await
+                self.store.cancel_pending().await.map_err(|error| {
+                    error.context(
+                        "Shutdown incomplete: pending job cleanup and database unlock unconfirmed",
+                    )
+                })
             })
             .await
             .map_err(|_| {
@@ -543,7 +551,9 @@ impl Daemon {
         tokio::time::timeout_at(deadline, store.close())
             .await
             .map_err(|_| {
-                anyhow::anyhow!("Shutdown incomplete: database connection still open")
+                anyhow::anyhow!(
+                    "Shutdown incomplete: database connection close or unlock unconfirmed"
+                )
             })??;
         tokio::time::timeout_at(deadline, self.blocking.drained())
             .await

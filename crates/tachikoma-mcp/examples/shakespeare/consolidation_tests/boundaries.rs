@@ -1,9 +1,5 @@
 //! Exercise untrusted producer, model and backend boundaries independently.
-use super::{
-    ownership::snapshot,
-    regressions::{connect, direct, start},
-    *,
-};
+use super::*;
 use tachikoma_blackboard::Blackboard;
 use tachikoma_core::{
     BlackboardStore, LongTermStore, Put,
@@ -297,16 +293,29 @@ async fn manual_claim_must_match_the_complete_selector() -> Result<()> {
     let sql = connect(&db.database()).await?;
     let reads = Arc::new(Reads::default());
     let models = Arc::new(Models::default());
+    let counts = async || -> Result<(i64, i64)> {
+        let row = sql
+            .query_one(
+                "SELECT (SELECT count(*) FROM shakespeare_demo.jobs),
+                    (SELECT count(*) FROM shakespeare_demo.documents)",
+                &[],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1)))
+    };
     // The producer ignores the selector. One matching entry must never
     // authorize a second entry from a topic the caller did not request.
     for (namespace, session, topics, valid) in [
+        ("shakespeare", "s", json!(["notes", "db"]), true),
         ("other", "s", json!(["db", "notes"]), false),
         ("shakespeare", "other", json!(["db", "notes"]), false),
         ("shakespeare", "s", json!([]), false),
         ("shakespeare", "s", json!(["other"]), false),
         ("shakespeare", "s", json!(["db"]), false),
-        ("shakespeare", "s", json!(["notes", "db"]), true),
     ] {
+        let (jobs, documents) = counts().await?;
+        let reads_before = reads.0.load(Ordering::SeqCst);
+        let calls_before = models.calls.load(Ordering::SeqCst);
         let mut snap = snapshot();
         snap.entries[0].attachments.push(Attachment::validated(
             "shakespeare",
@@ -343,15 +352,11 @@ async fn manual_claim_must_match_the_complete_selector() -> Result<()> {
         );
         drop(worker);
         timeout(Duration::from_secs(2), task).await??;
-        let rows = sql.query_one("SELECT (SELECT count(*) FROM shakespeare_demo.jobs), (SELECT count(*) FROM shakespeare_demo.documents)",&[]).await?;
-        for index in 0..2 {
-            assert_eq!(rows.get::<_, i64>(index), i64::from(valid));
-        }
-        assert_eq!(reads.0.load(Ordering::SeqCst), if valid { 2 } else { 0 });
-        assert_eq!(
-            models.calls.load(Ordering::SeqCst),
-            if valid { 2 } else { 0 }
-        );
+        let added = i64::from(valid);
+        assert_eq!(counts().await?, (jobs + added, documents + added));
+        let expected = if valid { 2 } else { 0 };
+        assert_eq!(reads.0.load(Ordering::SeqCst) - reads_before, expected);
+        assert_eq!(models.calls.load(Ordering::SeqCst) - calls_before, expected);
     }
     db.stop()
 }
@@ -394,13 +399,80 @@ async fn put_reports_live_wake_channel_after_backend_loss_and_in_passive_mode() 
         "still live"
     );
     client.close().await?;
-    daemon.stop().await?;
+    let error = timeout(Duration::from_secs(3), daemon.stop())
+        .await?
+        .unwrap_err();
+    assert!(error.to_string().contains("unlock unconfirmed"), "{error}");
 
     let passive = Daemon::start(&db.database()).await?;
     let client = Client::connect(&passive.url).await?;
+    assert_eq!(
+        wait(&client, &receipt, "succeeded").await?["attempt_count"],
+        1
+    );
     let saved = client.call("blackboard_put", put("passive")).await?;
     assert_eq!(saved["consolidation_scheduled"], false);
     client.close().await?;
     passive.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn empty_claim_is_invalid_but_absent_claim_is_a_noop() -> Result<()> {
+    let db = Cluster::start()?;
+    let store = Arc::new(PgStore::connect(&db.database()).await?);
+    let sql = connect(&db.database()).await?;
+    let reads = Arc::new(Reads::default());
+    let models = Arc::new(Models::default());
+    // A producer that returns an empty claim must not be asked to retry
+    // the malformed batch, even when the selector matches no topics.
+    for (auto, topics) in [
+        (true, json!(null)),
+        (false, json!(["db"])),
+        (false, json!([])),
+    ] {
+        let mut snap = snapshot();
+        snap.entries.clear();
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let producer = Arc::new(Producer {
+            auto,
+            claim: std::sync::Mutex::new(Some(Claim(snap, finish, AtomicUsize::new(0)))),
+        });
+        let (wake, wakes) = mpsc::channel(1);
+        let (worker, task) = ConsolidationWorker::start(
+            producer,
+            wakes,
+            store.clone(),
+            models.clone(),
+            reads.clone(),
+            Default::default(),
+        );
+        let mut request = flush();
+        request["topics"] = topics;
+        if auto {
+            wake.send(()).await?;
+        } else {
+            assert!(matches!(
+                worker.flush(serde_json::from_value(request.clone())?).await,
+                Err(MemoryError::InvalidInput("Empty summary scope or batch"))
+            ));
+        }
+        assert_eq!(timeout(Duration::from_secs(2), done).await??, "manual only");
+        let receipt = worker
+            .flush(serde_json::from_value(request)?)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(receipt.job_id, None);
+        assert_eq!(receipt.entries_captured, 0);
+        drop(worker);
+        timeout(Duration::from_secs(2), task).await??;
+    }
+    assert_eq!(reads.0.load(Ordering::SeqCst), 0);
+    assert_eq!(models.calls.load(Ordering::SeqCst), 0);
+    let rows = sql
+        .query_one("SELECT count(*) FROM shakespeare_demo.jobs", &[])
+        .await?;
+    assert_eq!(rows.get::<_, i64>(0), 0);
     db.stop()
 }

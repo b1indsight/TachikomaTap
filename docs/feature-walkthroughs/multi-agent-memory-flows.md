@@ -295,11 +295,21 @@ cargo test --locked -p tachikoma-core --test summary_source
   committed history, interrupted receipts and the released revision.
 - After a backend disconnect, wait until flush returns `STORAGE_ERROR`.
   A new note must be readable with `consolidation_scheduled=false`.
+  Expect `stop` to report an unconfirmed unlock. Reopen the database and
+  verify an earlier successful receipt. With two indexed stores, closing
+  one must leave the other store's shared lock in place.
   Check false in passive mode and true on a live or coalesced wake.
 - Have a custom producer ignore namespace, session and topic filters.
-  Include an empty topic list and a partially matching batch. Expect a
-  released claim, no job, no media reads and no inference. Select both
-  topics and verify a single committed snapshot.
+  First select both topics and verify a single committed snapshot. Then
+  try an empty topic list and a partially matching batch. Expect a released
+  claim, no additional jobs, no media reads and no inference.
+- Return an empty claim in the requested session, including for `topics=[]`.
+  Both capture paths must suppress automatic retry. With no claim, the same
+  flush must return a null job ID and zero entries.
+- Drop the daemon after receiving a job UUID and pausing a separate query.
+  Wait for the listener to close, release both model calls and verify query
+  success. Take the private lock from a separate connection and check that
+  the original receipt succeeded on the first attempt.
 - On a four-thread runtime, hold a summary destructor through forced
   shutdown. Release it inside the cleanup window and immediately acquire
   the private lock from another connection. Repeat beyond the deadline

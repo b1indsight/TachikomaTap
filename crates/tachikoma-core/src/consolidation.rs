@@ -12,12 +12,10 @@ pub struct Flush {
 }
 
 impl Flush {
-    /// Verify a complete capture before accepting it from a producer.
+    /// Check only selector membership. Snapshot::source rejects malformed
+    /// claims, including empty batches, on both manual and automatic paths.
     pub fn includes(&self, snapshot: &Snapshot) -> bool {
-        if snapshot.entries.is_empty()
-            || self.namespace != snapshot.namespace
-            || self.session_id != snapshot.session_id
-        {
+        if self.namespace != snapshot.namespace || self.session_id != snapshot.session_id {
             return false;
         }
         self.topics.as_ref().is_none_or(|topics| {

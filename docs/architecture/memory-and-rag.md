@@ -65,6 +65,10 @@ reading media, the worker checks the actual namespace, session and every
 entry topic against the original request. The same snapshot reference
 supplies the reservation and inference inputs. A mismatch releases the
 entire claim without acknowledging any version or suppressing future work.
+Returning `None` means no match and gives a manual caller a null job ID
+and zero captured entries. If the producer instead returns an empty claim
+within scope, `Snapshot::source` rejects it permanently on either path.
+No media, inference or database work starts for that claim.
 
 Completion frees the slot and signals the worker to check for more work.
 It applies only to surviving captured `(entry_id, version)` pairs and leaves

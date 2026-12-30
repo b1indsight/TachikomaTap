@@ -1,5 +1,4 @@
 //! Coordinate real database clients independently of the HTTP requests.
-use super::regressions::{connect, direct, start};
 use super::*;
 use tachikoma_core::LongTermStore;
 use tachikoma_store_pg::PgStore;
@@ -303,22 +302,6 @@ async fn disconnected_direct_save_still_has_one_owner() -> Result<()> {
     db.stop()
 }
 
-/// Hold cancellation inside the actual summary future's destructor until
-/// the test releases it. Dropping a JoinSet alone would detach this work.
-pub(super) struct Cleanup {
-    started: Arc<Notify>,
-    release: std::sync::mpsc::Receiver<()>,
-    finished: Arc<Notify>,
-}
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        self.started.notify_one();
-        let _ = self.release.recv_timeout(Duration::from_secs(6));
-        self.finished.notify_one();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forced_stop_waits_for_summary_cleanup_and_unlocks_before_return() -> Result<()> {
     forced_summary_stop(false).await
@@ -384,5 +367,88 @@ async fn forced_summary_stop(exceed_deadline: bool) -> Result<()> {
     );
     client.close().await?;
     restarted.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn dropping_daemon_drains_accepted_summary_and_query() -> Result<()> {
+    let db = Cluster::start()?;
+    let observer = connect(&db.database()).await?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Models::default());
+    let daemon = start(&db.database(), models.clone(), &root).await?;
+    let writer = Client::connect(&daemon.url).await?;
+    writer.call("blackboard_put", put("pause metric")).await?;
+    let receipt = writer.call("blackboard_flush", flush()).await?;
+    let id = receipt["job_id"].as_str().unwrap();
+    timeout(Duration::from_secs(2), models.started.notified()).await?;
+    writer.close().await?;
+    let reader = Client::connect(&daemon.url).await?;
+    let in_flight = tokio::spawn(async move {
+        let mut request = query();
+        request["query"] = json!("pause query");
+        reader.call("memory_query", request).await
+    });
+    timeout(Duration::from_secs(2), models.started.notified()).await?;
+    let address = daemon
+        .url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/mcp")
+        .unwrap()
+        .to_owned();
+    drop(daemon);
+    // Synchronize on actual listener shutdown before completing either
+    // paused model call. An owner drop must not force-cancel these tasks.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match tokio::net::TcpStream::connect(&address).await {
+                Ok(_) => tokio::task::yield_now().await,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await??;
+    models.resume.notify_waiters();
+    let query_result = timeout(Duration::from_secs(3), in_flight).await??;
+    observer
+        .batch_execute("SET lock_timeout='3s'; SELECT pg_advisory_xact_lock(78643402)")
+        .await?;
+    let row = observer
+        .query_one(
+            "SELECT status, attempt_count FROM shakespeare_demo.jobs WHERE job_id::text=$1",
+            &[&id],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "succeeded");
+    assert_eq!(row.get::<_, i32>(1), 1);
+    assert_eq!(query_result?["degraded"], false);
+    db.stop()
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
+async fn closing_one_store_releases_only_its_own_advisory_lock() -> Result<()> {
+    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
+    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let probe = connect(&db.database()).await?;
+    let exclusive_available = async || -> Result<bool> {
+        Ok(probe
+            .query_one("SELECT pg_try_advisory_xact_lock(78643402)", &[])
+            .await?
+            .get(0))
+    };
+    let private = PgStore::connect(&db.database()).await?;
+    assert!(!exclusive_available().await?);
+    private.close().await?;
+    assert!(exclusive_available().await?);
+    let first = PgStore::production(&db.database(), "fixture").await?;
+    let second = PgStore::production(&db.database(), "fixture").await?;
+    first.close().await?;
+    assert!(!exclusive_available().await?);
+    second.close().await?;
+    assert!(exclusive_available().await?);
     db.stop()
 }
