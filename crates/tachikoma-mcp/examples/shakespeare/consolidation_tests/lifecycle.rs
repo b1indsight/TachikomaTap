@@ -72,7 +72,7 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
             &[],
         )
         .await?;
-    assert_eq!(version.get::<_, Vec<i32>>(0), [4, 5]);
+    assert_eq!(version.get::<_, Vec<i32>>(0), [4, 5, 6]);
     let rows = check
         .query_one(
             "SELECT count(*),count(DISTINCT document_id)
@@ -281,7 +281,7 @@ async fn disconnected_direct_save_still_has_one_owner() -> Result<()> {
     invalid["source_id"] = json!("bad\0source");
     assert_eq!(
         client.rejection("memory_save", invalid).await?["code"],
-        "STORAGE_ERROR"
+        "INVALID_INPUT"
     );
     client.save_document(direct("existing")).await?;
     let lock = observer.transaction().await?;

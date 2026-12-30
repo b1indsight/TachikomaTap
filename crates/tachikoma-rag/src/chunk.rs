@@ -84,7 +84,7 @@ impl Chunking {
         })
     }
 
-    pub(super) fn split(self, request: &Save, mut budget: Budget) -> Result<Vec<Passage>> {
+    pub(super) fn split(self, request: &Save, budget: &mut Budget) -> Result<Vec<Passage>> {
         ensure!(!request.content.trim().is_empty(), "Empty document");
         let mut children = Vec::new();
         let mut parent_order = 0;

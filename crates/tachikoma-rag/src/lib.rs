@@ -111,16 +111,7 @@ impl Memory {
 
     /// Reserve capacity before creating a durable job to avoid orphaning rejected requests.
     pub async fn save(&self, mut request: Save) -> Result<Job, MemoryError> {
-        if request.tags.iter().any(|tag| tag.trim().is_empty())
-            || request
-                .valid_from
-                .zip(request.valid_until)
-                .is_some_and(|(from, until)| from >= until)
-        {
-            return Err(MemoryError::InvalidInput(
-                "Invalid tags or validity interval",
-            ));
-        }
+        validate_document(&request)?;
         let batch = if request.attachments.is_empty() {
             None
         } else {
@@ -266,6 +257,57 @@ impl Memory {
                 .map_err(Store)?;
         Ok(response)
     }
+}
+
+/// PostgreSQL rejects U+0000 in text columns and in JSONB keys or values.
+/// Check the complete direct document before touching the blob store.
+fn validate_document(request: &Save) -> Result<(), MemoryError> {
+    use MemoryError::InvalidInput;
+    use serde_json::{Map, Value};
+    fn invalid_object(object: &Map<String, Value>) -> bool {
+        object
+            .iter()
+            .any(|(key, value)| key.contains('\0') || invalid(value))
+    }
+    fn invalid(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.contains('\0'),
+            Value::Array(items) => items.iter().any(invalid),
+            Value::Object(object) => invalid_object(object),
+            _ => false,
+        }
+    }
+    let fields = [
+        &request.namespace,
+        &request.source_id,
+        &request.agent_id,
+        &request.title,
+        &request.content,
+    ];
+    if fields.iter().any(|s| s.trim().is_empty()) {
+        return Err(InvalidInput("Document fields must be nonempty"));
+    }
+    if fields
+        .into_iter()
+        .chain(&request.tags)
+        .any(|s| s.contains('\0'))
+        || invalid_object(&request.metadata)
+        || request.spans.iter().any(|span| {
+            span.heading_path.as_ref().is_some_and(|s| s.contains('\0'))
+                || invalid_object(&span.metadata)
+        })
+    {
+        return Err(InvalidInput("Document fields cannot contain U+0000"));
+    }
+    if request.tags.iter().any(|tag| tag.trim().is_empty())
+        || request
+            .valid_from
+            .zip(request.valid_until)
+            .is_some_and(|(from, until)| from >= until)
+    {
+        return Err(InvalidInput("Invalid tags or validity interval"));
+    }
+    Ok(())
 }
 
 fn escape(value: &str) -> String {

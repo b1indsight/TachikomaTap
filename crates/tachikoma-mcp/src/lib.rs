@@ -227,18 +227,6 @@ impl Tools {
         description = "Queue text and optional original images, WAV audio or Y4M video for durable storage"
     )]
     async fn memory_save(&self, Parameters(request): Parameters<Save>) -> CallToolResult {
-        if [
-            &request.namespace,
-            &request.source_id,
-            &request.title,
-            &request.agent_id,
-            &request.content,
-        ]
-        .iter()
-        .any(|s| s.trim().is_empty())
-        {
-            return invalid("Document fields must be nonempty");
-        }
         match self.memory.save(request).await {
             Ok(job) => CallToolResult::structured(json!(job)),
             Err(error) => memory_error(error),

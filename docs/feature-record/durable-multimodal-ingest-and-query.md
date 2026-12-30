@@ -22,13 +22,15 @@ poll the save job to completion before querying.
 {"name":"memory_query","arguments":{"namespace":"team","scope":"long_term","mode":"hybrid","query_modality":"image","query_attachments":[{"mime_type":"image/png","base64":"<PNG>"}],"filters":{"source_id":"design"},"top_k":5,"rerank":true}}
 ```
 
-Repeat with a WAV memo and a Y4M clip. Today saves accept only text and queries
-reject media. Expect native vector and caption BM25 evidence, text rerank scores,
+Repeat with a WAV memo and a Y4M clip. Expect native vector and heading or
+caption BM25 evidence, text rerank scores,
 escaped caption context and original references tied to selected passages.
 A pure media query must use filtered vectors alone with degraded=false and
 rerank_skipped_reason=non_text_query_without_text_surrogate. Companion text
 or enable_query_captioning=true enables hybrid retrieval and text reranking.
 Check explicit diagnostics for caption, embedding and rerank failures.
+Mix several originals in one query and verify session-scoped live results
+when a text surrogate is available.
 
 Reject malformed, mismatched, oversized, overlong and cross-namespace inputs
 before publication, job creation or model execution. Exercise legacy migration,
@@ -43,12 +45,15 @@ Follow the [module map](../architecture/overview.md) and [MCP contract](../archi
 Core defines wire inputs, validated handles, media limits and typed passage
 evidence. MCP wires the same media adapter and scheduled runtime into direct
 and consolidation flows. The adapter owns bounded decoding, verification and
-namespace-scoped publication. Query originals stay transient.
+namespace-scoped publication. Query originals stay transient. Captioning
+and embedding share immutable buffers that retain query admission until
+the last owner releases them.
 
 [RAG](../architecture/memory-and-rag.md) preserves text chunking, adds one
 separate parent and child per original and calls the runtime for unprefixed
-native embeddings and Markdown descriptions. Caption text feeds lexical and
-reranking paths. Query media supplies the dense input even with companion text.
+native embeddings and Markdown descriptions. All children share one document
+preparation budget. Media headings and captions feed BM25. Captions also
+support reranking. Query media supplies the dense input even with companion text.
 Only a usable surrogate enables lexical search and text reranking. A failed
 optional caption can fall back to native retrieval with an explicit reason.
 

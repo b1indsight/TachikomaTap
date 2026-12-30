@@ -7,7 +7,7 @@ use tachikoma_core::{
     models::{
         CaptionPurpose, DocumentSource, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelRuntime,
     },
-    words,
+    passage_tokens, words,
 };
 
 async fn caption(
@@ -21,7 +21,9 @@ async fn caption(
         .context("Media caption failed")?;
     let text = description.caption_markdown;
     ensure!(
-        text.len() <= MAX_TEXT_BYTES && !text.contains('\0') && !words(&text).is_empty(),
+        text.len() <= MAX_TEXT_BYTES
+            && !text.contains('\0')
+            && text.chars().any(char::is_alphanumeric),
         "Invalid media caption"
     );
     Ok(text)
@@ -35,8 +37,10 @@ pub(super) async fn encode(
     part: ModalityPart,
     parent_order: usize,
     title: &str,
+    budget: &mut super::chunk::Budget,
 ) -> Result<Passage> {
     let content = caption(runtime, &part, CaptionPurpose::DirectSave).await?;
+    budget.charge(title, title, content.len())?;
     let input = ModalityInput {
         title: None,
         parts: vec![part],
@@ -58,7 +62,7 @@ pub(super) async fn encode(
         start_byte: 0,
         end_byte: 0,
         overlap_prefix_len: 0,
-        tokens: words(&content),
+        tokens: passage_tokens(title, &content),
         content,
         metadata: Default::default(),
         vector: Some(vector),

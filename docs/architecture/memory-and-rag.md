@@ -246,9 +246,9 @@ Only the demo keeps an exact vector snapshot, keyed by namespace, filters
 and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
 Production sessions share a lock and read PostgreSQL directly. To upgrade
-to version 5, the migration transaction also needs the exclusive lock.
+to version 6, the migration transaction also needs the exclusive lock.
 An active older writer prevents the upgrade. After two seconds the transaction
-rolls back. Disconnect old writers and retry. Version 5 sessions may coexist.
+rolls back. Disconnect old writers and retry. Version 6 sessions may coexist.
 After migration the service caps database lock waits at one second and keeps
 shorter configured limits.
 
@@ -305,7 +305,10 @@ shared path per section and checks explicit spans before copying titles.
 The 64 MiB preparation budget charges the source byte length once and,
 per child, 4,096 bytes for descriptors and a vector, the parent title
 length, and 32 times the combined heading and child byte lengths including
-overlap. This conservative estimate covers text and term expansion.
+overlap. Text spans, implicit chunks and media children spend the same
+budget. On receiving each caption, RAG charges the document title as both
+parent title and heading, plus the caption body and child overhead, before
+building terms or requesting the native vector.
 It excludes request metadata, allocator overhead and model workspace.
 Over-budget jobs fail before replacement.
 
@@ -327,8 +330,10 @@ handles after publication. It reopens one verified original at a time.
 The shared runtime produces Markdown and a separate native vector. Text spans
 and implicit chunks retain their positions. Each subsequent media passage has
 its own parent, null text offsets, zero overlap and caption as both content
-and `media_caption`. Caption terms feed BM25. Text reranking sees the same
-caption. Parent expansion checks the revision and escapes the caption just
+and `media_caption`. BM25 indexes heading and caption as two separate
+runs with the same tokenizer as text passages. The [v6 migration](../../crates/tachikoma-store-pg/src/migration.rs)
+updates only the media token arrays of v5 databases, preserving child IDs,
+original links, text tokens and vectors. Text reranking sees the caption. Parent expansion checks the revision and escapes the caption just
 like text. Only selected media passages expose references. Summary provenance
 remains in the immutable receipt and the corresponding document metadata.
 
@@ -462,12 +467,28 @@ sequenceDiagram
             RAG->>PG: query_metadata_exact(filters, top_k)
             PG-->>RAG: ParentHits
         else mode == lexical_bm25 | vector | hybrid
-            opt mode includes vector
-                RAG->>Models: embed_query(modality_input) [EmbeddingGemma 2 740M]
-                Models-->>RAG: Normalized 768-dim query vector
+            alt media hybrid with lexical terms
+                par Native encoding
+                    RAG->>Models: embed_query(media)
+                    Models-->>RAG: Normalized 768-dim query vector
+                and Lexical search
+                    RAG->>PG: BM25(terms, filters, limit)
+                    PG-->>RAG: Lexical children
+                end
+            else other routes
+                opt mode includes BM25
+                    RAG->>PG: BM25(terms, filters, limit)
+                    PG-->>RAG: Lexical children
+                end
+                opt mode includes vector
+                    RAG->>Models: embed_query(modality_input)
+                    Models-->>RAG: Normalized 768-dim query vector
+                end
             end
-            RAG->>PG: query_candidates(enabled routes, filters, limit)
-            PG-->>RAG: Ranked children with original references
+            opt vector available
+                RAG->>PG: Vector search(vector, filters, limit)
+                PG-->>RAG: Dense children
+            end
             opt both routes active
                 RAG->>RAG: rrf_fuse(k=60) -> Top-50 child candidates
             end
@@ -498,6 +519,10 @@ sequenceDiagram
 [Query preparation](../../crates/tachikoma-rag/src/media.rs) sends only
 the original media parts to the dense encoder. Companion text or generated
 captions supply the lexical terms and the optional reranking query.
+For media hybrid requests, BM25 can finish and release the store lock
+while the encoder runs. Vector search uses the same connection after both
+complete. A database error cancels the pending call. A model error still
+allows lexical fallback. Text queries keep their lexical-first order.
 Without either, `both` skips live lexical matching and uses the same filtered
 durable vector path as `long_term`. Intentional bypass reports
 `non_text_query_without_text_surrogate` without degradation. A failed

@@ -1,5 +1,6 @@
 """Offline processor and generation boundary tests, without pretrained weights."""
 
+import base64
 import io
 import json
 import struct
@@ -170,6 +171,20 @@ class BoundaryTests(unittest.TestCase):
                 ImageBudget(256).decode("image/webp", raw[:24])
         with self.assertRaises(InvalidInput):
             ImageBudget(256).decode("image/jpeg", b"broken")
+
+    def test_png_metadata_shared_with_mcp(self):
+        cases = Path(__file__).parents[3] / "fixtures" / "png-metadata.json"
+        for group, fixtures in json.loads(cases.read_text()).items():
+            for name, encoded in fixtures.items():
+                with self.subTest(name=name):
+                    data = base64.b64decode(encoded)
+                    if group == "valid":
+                        self.assertEqual(
+                            ImageBudget().decode("image/png", data).size, (8, 8)
+                        )
+                    else:
+                        with self.assertRaises(InvalidInput):
+                            ImageBudget().decode("image/png", data)
 
     def test_png_metadata_is_bounded_before_decode_and_across_images(self):
         def png(*sizes):
@@ -364,7 +379,8 @@ class BoundaryTests(unittest.TestCase):
         calls = []
 
         class Ranker:
-            special_tokens = {}
+            def __init__(self):
+                self.special_tokens = {}
 
             def _tokenizer(self, prompt, **kwargs):
                 return BatchFeature({"input_ids": torch.zeros(1, len(prompt))})
@@ -380,8 +396,12 @@ class BoundaryTests(unittest.TestCase):
             seen.append((query, docs))
             return query + "|" + "|".join(docs)
 
-        with patch.object(sys.modules[__name__], "format_docs_prompts_func",
-                          create=True, side_effect=format_prompt):
+        with patch.object(
+            sys.modules[__name__],
+            "format_docs_prompts_func",
+            create=True,
+            side_effect=format_prompt,
+        ):
             self.model.rank_limit = 8
             self.model.rerank("全文", ["文🧭ab", "字图xy"])
             self.assertEqual(seen[-1], ("全文", ["文🧭", "字图"]))

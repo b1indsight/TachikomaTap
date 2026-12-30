@@ -318,7 +318,11 @@ class OmniRuntime:
         validate_ranking(query, candidates)
         # Use the verified package's own prompt, checking its exact size before forward.
         module = sys.modules[type(self.ranker).__module__]
-        if not query.strip() or not candidates or any(not doc.strip() for doc in candidates):
+        if (
+            not query.strip()
+            or not candidates
+            or any(not doc.strip() for doc in candidates)
+        ):
             raise InvalidInput("Blank rerank text")
         # Validate originals before shortening. Keep the full query and every
         # marker. Halving Unicode prefixes reaches one character in <=16 steps

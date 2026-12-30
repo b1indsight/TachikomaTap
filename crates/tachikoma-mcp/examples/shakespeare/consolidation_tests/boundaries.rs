@@ -40,7 +40,7 @@ impl ModelMedia for Reads {
         }
         Ok(ModalityPart::Image {
             mime_type: "image/png".into(),
-            bytes: vec![1],
+            bytes: vec![1].into(),
         })
     }
 }

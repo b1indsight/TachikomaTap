@@ -1,0 +1,122 @@
+//! Hybrid scheduling and live notes with mixed query media.
+use super::*;
+
+// Observe the SQL running while the encoder is paused. A serial implementation
+// cannot reach the database until the model has been resumed.
+#[tokio::test]
+async fn hybrid_overlaps_native_encoding_and_bm25() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    client.save_document(save(vec![image()])).await?;
+    let (observer, connection) =
+        tokio_postgres::connect(&db.database(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    models.pause.store(true, SeqCst);
+    let mut query = native("image", &image());
+    query["query"] = json!("diagram");
+    let observe = async {
+        models.started.notified().await;
+        let sql = "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+            AND state='idle' AND query LIKE '%WITH corpus AS%')";
+        while !observer.query_one(sql, &[]).await?.get::<_, bool>(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        models.resume.notify_one();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (hits, ()) = timeout(Duration::from_secs(4), async {
+        tokio::try_join!(client.call("memory_query", query), observe)
+    })
+    .await??;
+    assert!(hits["trace"]["design:2"]["lexical_score"].is_number());
+    assert!(hits["trace"]["design:2"]["vector_score"].is_number());
+    client.close().await?;
+    daemon.stop().await?;
+    drop(observer);
+    db.stop()
+}
+
+pub(super) async fn mixed_both(
+    writer: &Client,
+    reader: &Client,
+    models: &Runtime,
+    items: &[Value],
+    root: &std::path::Path,
+    saved: &Value,
+) -> Result<()> {
+    for (namespace, session, content) in [
+        ("team", "s", "diagram note"),
+        ("other", "s", "diagram foreign"),
+        ("team", "elsewhere", "diagram private"),
+    ] {
+        writer
+            .call(
+                "blackboard_put",
+                json!({"namespace":namespace,"session_id":session,
+            "topic":"design","key":"diagram","content":content,"agent_id":"writer",
+            "expected_version":0,"ttl_seconds":1800}),
+            )
+            .await?;
+    }
+    let files = || std::fs::read_dir(root).unwrap().count();
+    let before = files();
+    // A distinct inline PNG detects accidental publication even with dedup.
+    let fixtures = png_fixtures();
+    let mut q = search();
+    q["scope"] = json!("both");
+    q["session_id"] = json!("s");
+    q["query_modality"] = json!("mixed");
+    q["query_attachments"] =
+        json!([{"mime_type":"image/png","base64":fixtures["valid"]["text"]},items[1],items[2]]);
+    let pure = reader.call("memory_query", q.clone()).await?;
+    assert_eq!(pure["degraded"], false);
+    assert_eq!(
+        pure["rerank_skipped_reason"],
+        "non_text_query_without_text_surrogate"
+    );
+    assert!(
+        pure["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["tier"] == "long_term")
+    );
+    assert_eq!(pure["media_attachments"], saved["media_attachments"]);
+    for key in ["query", "enable_query_captioning"] {
+        let mut request = q.clone();
+        request[key] = if key == "query" {
+            json!("diagram")
+        } else {
+            json!(true)
+        };
+        let hits = reader.call("memory_query", request).await?;
+        assert_eq!(hits["degraded"], false);
+        assert!(hits["rerank_skipped_reason"].is_null());
+        assert_eq!(hits["media_attachments"], saved["media_attachments"]);
+        let blocks = hits["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[3]["tier"], "short_term");
+        assert_eq!(blocks[3]["content"], "diagram note");
+        assert!(
+            blocks[..3]
+                .iter()
+                .chain(&blocks[4..])
+                .all(|b| b["tier"] == "long_term" && b["source"] == "design")
+        );
+        assert_eq!(hits["trace"]["design:2"]["rerank_score"], 0.9);
+    }
+    assert_eq!(models.mixed_queries.load(SeqCst), 3);
+    assert_eq!(files(), before);
+    Ok(())
+}

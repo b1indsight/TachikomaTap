@@ -1,12 +1,11 @@
-use super::Inference;
+use super::{Inference, chunk::Budget};
 use anyhow::{Result, ensure};
 use tachikoma_core::Attempt;
 use tachikoma_core::models::DocumentSource;
 use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
 
-fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
+fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Result<Vec<Passage>> {
     let mut start = 0;
-    let mut budget = super::chunk::Budget::new(request)?;
     if request.spans.is_empty() {
         return config.split(request, budget);
     }
@@ -96,7 +95,8 @@ pub async fn ingest(
     config: super::Chunking,
     source: DocumentSource,
 ) -> Result<()> {
-    let mut passages = split(&mut request, config)?;
+    let mut budget = Budget::new(&request)?;
+    let mut passages = split(&mut request, config, &mut budget)?;
     if let Some(models) = models {
         let encode = models.encode(passages, source);
         passages = match source {
@@ -118,9 +118,15 @@ pub async fn ingest(
                 .resolve(&request.namespace, &original.attachment)
                 .await
                 .map_err(|err| anyhow::anyhow!("Cannot resolve original: {err:?}"))?;
-            let child =
-                super::media::encode(runtime.as_ref(), original, part, first + i, &request.title)
-                    .await?;
+            let child = super::media::encode(
+                runtime.as_ref(),
+                original,
+                part,
+                first + i,
+                &request.title,
+                &mut budget,
+            )
+            .await?;
             passages.push(child);
         }
     }

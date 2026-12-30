@@ -301,12 +301,21 @@ before publication, job creation, PCM/RGB conversion or inference. Each
 document attachment is encoded separately. Query attachments share one
 input with up to 16 MiB of encoded image bytes and MIME strings, decoded
 f32 PCM and RGB frames combined. Still images share 16 million pixels and
-1 MiB of PNG ancillary data including inflated profiles and text. Audio
+1 MiB of PNG ancillary data including inflated profiles and text.
+[PNG preflight](../../crates/tachikoma-media/src/png_metadata.rs) scans through
+IEND before pixel decoding, checks CRCs and keyword separators, and bounds
+zlib output by the remaining allowance plus one detection byte. The
+[shared fixtures](../../fixtures/png-metadata.json) exercise both the adapter
+and the independent model decoder. Audio
 must be 16–48 kHz and 10 ms to 30 s per clip, up to 60 s combined. Video
 must be at least 8 by 8 and yield at most 32 sampled frames combined.
 The runtime checks actual allocation capacities and processor context again.
 A format error or exceeded limit rejects the entire batch, including valid
 items before the offending one.
+
+A save containing U+0000 in a document field, tag, span heading or nested
+metadata key or value returns `INVALID_INPUT` before publishing any original
+or reserving a job.
 
 Use `image`, `audio`, `video` or `mixed` for `query_modality`. All inputs
 must match the named kind unless using `mixed`. Supply one to four inputs,
@@ -323,7 +332,10 @@ uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
 
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its
-permit through publication or drop. Reads verify the digest and enforce
+permit through publication or drop. Transient queries reuse the validated
+image and share immutable image, PCM and RGB buffers between captioning and
+embedding. The final buffer owner releases the batch permit, even when a
+cancelled caller leaves a model worker running. Reads verify the digest and enforce
 the caller's byte ceiling. Complete validation and board preflight precede
 publication. The final atomic board write repeats version and capacity checks.
 See the [operator walkthrough](../feature-walkthroughs/blackboard-sync.md#share-original-media)

@@ -434,7 +434,16 @@ async fn model_parts_preserve_signed_samples_and_declared_video_range() {
     let ModalityPart::Audio { pcm, .. } = store.resolve("n", &audio).await.unwrap() else {
         panic!()
     };
-    assert_eq!(pcm, [-1., 0.5, 1. / 32768.]);
+    assert_eq!(pcm.as_slice(), [-1., 0.5, 1. / 32768.]);
+    // A stored handle with a stale MIME type must not fall through to
+    // the fast path for previously validated image bytes.
+    let stale = tachikoma_core::media::Attachment::validated(
+        "n",
+        "text/plain",
+        audio.uri().into(),
+        audio.bytes(),
+    );
+    assert!(matches!(store.resolve("n", &stale).await, Err(Unsupported)));
     let clip = |range: &str| {
         let mut bytes = format!("YUV4MPEG2 W4 H2 F25:1 Ip C420jpeg {range}\nFRAME\n").into_bytes();
         bytes.extend([16, 235, 128, 128, 16, 235, 128, 128, 128, 192, 128, 64]);
@@ -496,4 +505,46 @@ async fn compressed_png_profiles_use_the_combined_query_budget() {
     ));
     let documents = media.validate("team", inputs()).await.unwrap();
     assert_eq!(documents.publish_documents().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn query_buffers_share_storage_and_hold_admission_until_last_use() {
+    use tachikoma_core::models::ModalityPart;
+    let dir = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut clip = b"YUV4MPEG2 W8 H8 F25:1 Ip C420jpeg\nFRAME\n".to_vec();
+    clip.extend([128; 96]);
+    let batch = || media.validate("n", vec![inline(VIDEO, &clip)]);
+    let first = batch().await.unwrap().into_query().await.unwrap();
+    let second = batch().await.unwrap().into_query().await.unwrap();
+    let worker = first[0].clone();
+    let address = |part: &ModalityPart| match part {
+        ModalityPart::VideoFrames { frames, .. } => frames[0].as_ptr(),
+        _ => unreachable!(),
+    };
+    assert_eq!(address(&worker), address(&first[0]));
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        paused.await.unwrap();
+        drop(worker);
+        Err::<(), _>(Busy)
+    });
+    // The caller times out, but a submitted caption still owns its input.
+    let caller = async move {
+        std::future::pending::<()>().await;
+        drop(first);
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(1), caller)
+            .await
+            .is_err()
+    );
+    assert!(matches!(batch().await, Err(Busy)));
+    resume.send(()).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Busy)));
+    let third = batch().await.unwrap();
+    assert!(matches!(batch().await, Err(Busy)));
+    drop(second);
+    drop(third);
+    batch().await.unwrap();
 }

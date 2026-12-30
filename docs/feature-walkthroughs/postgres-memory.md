@@ -117,7 +117,8 @@ HF_HUB_OFFLINE=1 cargo test --locked --example shakespeare --features models loc
 ```
 
 The test starts `Daemon::production_with_runtime` and connects a writer and
-reader to `daemon.url`. To follow along on an existing runtime daemon, send
+reader to `daemon.url`. It saves a PNG and queries with text, the same PNG,
+a PCM WAV and a Y4M clip. To follow along on an existing runtime daemon, send
 each object below as MCP tool name and arguments. Poll `memory_job_status`
 with the returned `job_id` after saving. Wait for `succeeded` and two embeddings.
 
@@ -135,6 +136,15 @@ The final call uses native scores alone with `degraded: false` and
 `"query":"red square"` or `"enable_query_captioning":true` to enable hybrid
 ranking. For audio or video, [import a WAV or Y4M original](blackboard-sync.md#share-original-media)
 and send only its MIME and URI with the corresponding modality.
+
+To query several originals, set `query_modality` to `mixed` and pass the
+image, WAV and Y4M entries together in `query_attachments`. Set `scope` to
+`both` and supply the session ID of a matching live note. With companion
+text or a generated caption, expect that note alongside durable hits.
+Without text, expect only native durable scores. See the
+[mixed query test](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/query.rs)
+and the [admission tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/admission.rs)
+for the exact calls and failure cases.
 
 Restart with the same database, model ID and blob root. The media child
 and URI remain available. Replace the source without attachments or delete

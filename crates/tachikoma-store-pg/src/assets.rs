@@ -23,7 +23,7 @@ pub(super) async fn register(
             .rsplit_once('-')
             .ok_or_else(|| anyhow::anyhow!("Invalid media URI"))?;
         let (dimensions, duration) = match original.layout {
-            Layout::Image { width, height } => (Some((width, height)), None),
+            Layout::Image { width, height, .. } => (Some((width, height)), None),
             Layout::Video {
                 width,
                 height,

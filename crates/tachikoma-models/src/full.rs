@@ -287,28 +287,28 @@ mod tests {
         for media in [
             ModalityPart::Image {
                 mime_type: "image/gif".into(),
-                bytes: vec![1],
+                bytes: vec![1].into(),
             },
             ModalityPart::Image {
                 mime_type: "image/png".into(),
-                bytes: vec![0; REQUEST_BYTES + 1],
+                bytes: vec![0; REQUEST_BYTES + 1].into(),
             },
             ModalityPart::Audio {
                 sample_rate: 16000,
                 channels: 1,
-                pcm: vec![0.; 480001],
+                pcm: vec![0.; 480001].into(),
             },
             ModalityPart::VideoFrames {
                 width: 8,
                 height: 8,
                 fps: 1.,
-                frames: vec![vec![0; 192]; 33],
+                frames: vec![vec![0; 192]; 33].into(),
             },
             ModalityPart::VideoFrames {
                 width: 8,
                 height: 8,
                 fps: 2.,
-                frames: vec![vec![0; 191]],
+                frames: vec![vec![0; 191]].into(),
             },
         ] {
             assert!(matches!(

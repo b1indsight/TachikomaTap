@@ -131,6 +131,7 @@ pub trait ModelMedia: MediaStore {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layout {
     Image {
+        metadata_bytes: usize,
         width: u32,
         height: u32,
     },
@@ -147,6 +148,7 @@ pub enum Layout {
     },
 }
 
+pub const PNG_METADATA_BYTES: usize = 1 << 20;
 pub const REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Select the first frame in each populated second of the source timeline.
@@ -162,6 +164,7 @@ pub struct MediaBudget {
     bytes: usize,
     frames: usize,
     pixels: usize,
+    image_metadata: usize,
     audio: Vec<(u128, u128)>,
 }
 
@@ -223,7 +226,13 @@ impl MediaBudget {
     /// Compute the exact size of compact PCM, RGB or encoded image buffers.
     pub fn original(&mut self, item: &ValidatedMedia) -> Result<(), MediaError> {
         let size = match item.layout {
-            Layout::Image { width, height } => {
+            Layout::Image {
+                width,
+                height,
+                metadata_bytes,
+            } => {
+                self.image_metadata += metadata_bytes;
+                MediaError::check("png_metadata", self.image_metadata, PNG_METADATA_BYTES)?;
                 self.pixels += (width * height) as usize;
                 MediaError::check("model_pixels", self.pixels, 16_000_000)?;
                 item.data.len() + item.attachment.mime_type().len()

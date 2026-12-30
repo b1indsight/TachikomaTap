@@ -79,7 +79,7 @@ impl Budget {
                     .video(*width, *height, *fps, frames.len())
                     .map_err(invalid)?;
                 self.container(frames)?;
-                for frame in frames {
+                for frame in frames.iter() {
                     require(
                         frame.len() == (*width * *height * 3) as usize,
                         "invalid RGB frame length",
@@ -181,7 +181,7 @@ mod tests {
             budget.media(&ModalityPart::Audio {
                 sample_rate,
                 channels,
-                pcm: vec![0.; frames * usize::from(channels)],
+                pcm: vec![0.; frames * usize::from(channels)].into(),
             })?;
         }
         Ok(())

@@ -1,9 +1,16 @@
 //! Direct ingestion and query acceptance through independent HTTP clients.
+mod admission;
+mod query;
+
 use super::{Client, Cluster, Daemon, consolidation_tests::manual};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tachikoma_mcp::LocalMedia;
+
+fn png_fixtures() -> Value {
+    serde_json::from_str(include_str!("../../../../fixtures/png-metadata.json")).unwrap()
+}
 
 fn image() -> Value {
     // Solid red 8x8 PNG from the local runtime smoke test.
@@ -48,10 +55,11 @@ async fn local_packages_multimodal() -> Result<()> {
     .await?;
     let db = indexed()?;
     let root = tempfile::tempdir()?;
+    let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
     let daemon = Daemon::production_with_runtime(
         &db.database(),
         Arc::new(models),
-        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        media.clone(),
         Default::default(),
         manual(),
     )
@@ -70,15 +78,33 @@ async fn local_packages_multimodal() -> Result<()> {
     let mut q = search();
     q["query_modality"] = json!("image");
     q["query_attachments"] = json!([image()]);
-    let native = reader.call("memory_query", q).await?;
-    assert_eq!(native["degraded"], false);
+    let result = reader.call("memory_query", q).await?;
+    assert_eq!(result["degraded"], false);
     assert!(
-        native["trace"]["design:2"]["vector_score"]
+        result["trace"]["design:2"]["vector_score"]
             .as_f64()
             .unwrap()
             > 0.99
     );
-    assert!(native["trace"]["design:2"]["rerank_score"].is_null());
+    assert!(result["trace"]["design:2"]["rerank_score"].is_null());
+    let mut clip = b"YUV4MPEG2 W96 H96 F5:2 Ip C420jpeg\n".to_vec();
+    for gray in [64, 96, 128, 160] {
+        clip.extend(b"FRAME\n");
+        clip.extend([gray; 96 * 96]);
+        clip.extend([128; 96 * 48]);
+    }
+    for (kind, item) in [
+        ("audio", import(&media, "audio/wav", wav(16000)).await),
+        ("video", import(&media, "video/x-yuv4mpeg", clip).await),
+    ] {
+        let hits = reader.call("memory_query", native(kind, &item)).await?;
+        assert_eq!(hits["degraded"], false);
+        assert_eq!(
+            hits["rerank_skipped_reason"],
+            "non_text_query_without_text_surrogate"
+        );
+        assert!(hits["trace"]["design:2"]["vector_score"].is_number());
+    }
     reader.close().await?;
     writer.close().await?;
     daemon.stop().await?;
@@ -91,7 +117,9 @@ use tachikoma_core::models::*;
 #[derive(Default)]
 struct Runtime {
     calls: AtomicUsize,
+    native_documents: AtomicUsize,
     native_queries: AtomicUsize,
+    mixed_queries: AtomicUsize,
     rankings: AtomicUsize,
     query_captions: AtomicUsize,
     caption_failure: AtomicBool,
@@ -127,6 +155,9 @@ impl ModelRuntime for Runtime {
                 };
                 let native = !matches!(part, ModalityPart::Text(_));
                 assert_eq!(input.title.is_none(), native);
+                if native {
+                    self.native_documents.fetch_add(1, SeqCst);
+                }
                 vector(native)
             })
             .collect())
@@ -143,6 +174,20 @@ impl ModelRuntime for Runtime {
                         .all(|p| !matches!(p, ModalityPart::Text(_)))
             );
             self.native_queries.fetch_add(1, SeqCst);
+            if matches!(
+                input.parts.as_slice(),
+                [
+                    ModalityPart::Image { .. },
+                    ModalityPart::Audio { .. },
+                    ModalityPart::VideoFrames { .. }
+                ]
+            ) {
+                self.mixed_queries.fetch_add(1, SeqCst);
+            }
+            if self.pause.swap(false, SeqCst) {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
         }
         if self.embedding_failure.load(SeqCst) {
             return Err(ModelError::Busy);
@@ -268,8 +313,11 @@ async fn cross_modal(db: Cluster, indexed: bool) -> Result<()> {
         import(&media, "audio/wav", wav(160)).await,
         import(&media, "video/x-yuv4mpeg", clip).await,
     ];
-    let job = writer.save_document(save(attachments.clone())).await?;
+    let mut request = save(attachments.clone());
+    request["title"] = json!("設計 Atlas");
+    let job = writer.save_document(request).await?;
     assert_eq!(job["embedding_count"], 4);
+    title_hits(&reader).await?;
     let mut shared = save(vec![image()]);
     shared["source_id"] = json!("shared");
     writer.save_document(shared).await?;
@@ -352,6 +400,7 @@ async fn cross_modal(db: Cluster, indexed: bool) -> Result<()> {
     }
     assert_eq!(models.native_queries.load(SeqCst), 5);
     assert_eq!(models.query_captions.load(SeqCst), 1);
+    query::mixed_both(&writer, &reader, &models, &attachments, root.path(), &hits).await?;
     models.embedding_failure.store(true, SeqCst);
     assert_eq!(
         reader.rejection("memory_query", pure).await?["code"],
@@ -389,6 +438,24 @@ async fn cross_modal(db: Cluster, indexed: bool) -> Result<()> {
     let daemon = start().await?;
     let reader = Client::connect(&daemon.url).await?;
     assert_eq!(reader.call("memory_query", text.clone()).await?, hits);
+    reader.close().await?;
+    daemon.stop().await?;
+    // Upgrade a v5 database whose media children were caption-only.
+    db.sql(
+        "SET search_path TO shakespeare_demo,public;
+        UPDATE passages SET tokens=ARRAY['diagram',modality] WHERE asset_id IS NOT NULL;
+        UPDATE memory_schema SET version=5",
+    )?;
+    let daemon = start().await?;
+    let reader = Client::connect(&daemon.url).await?;
+    let upgraded = reader.call("memory_query", text.clone()).await?;
+    assert_eq!(upgraded["blocks"], hits["blocks"]);
+    assert_eq!(upgraded["media_attachments"], hits["media_attachments"]);
+    title_hits(&reader).await?;
+    db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.passages p
+        JOIN shakespeare_demo.documents d USING(document_id)
+        WHERE d.title='設計 Atlas' AND asset_id IS NOT NULL AND tokens<>ARRAY['設','計','atlas','diagram',modality])
+        THEN RAISE EXCEPTION 'heading or caption indexed incorrectly'; END IF; END $$")?;
     let reference = hits["media_attachments"]
         .as_array()
         .unwrap()
@@ -434,93 +501,6 @@ async fn cross_modal(db: Cluster, indexed: bool) -> Result<()> {
     );
     reader.save_document(save(vec![handle])).await?;
     reader.close().await?;
-    daemon.stop().await?;
-    db.stop()
-}
-
-#[tokio::test]
-async fn reject_before_admission_and_discard_query_bytes() -> Result<()> {
-    let db = Cluster::start()?;
-    let root = tempfile::tempdir()?;
-    let media = Arc::new(LocalMedia::open(root.path(), Default::default())?);
-    let models = Arc::new(Runtime::default());
-    let daemon = Daemon::with_runtime(
-        &db.database(),
-        models.clone(),
-        media.clone(),
-        Default::default(),
-        manual(),
-    )
-    .await?;
-    let client = Client::connect(&daemon.url).await?;
-    let long = import(&media, "audio/wav", wav(480001)).await;
-    let full = import(&media, "audio/wav", wav(480000)).await;
-    let mut clip = b"YUV4MPEG2 W8 H8 F1:1 Ip C420jpeg\n".to_vec();
-    for _ in 0..33 {
-        clip.extend(b"FRAME\n");
-        clip.resize(clip.len() + 96, 128);
-    }
-    let slow = import(&media, "video/x-yuv4mpeg", clip).await;
-    let mut large = b"YUV4MPEG2 W2400 H2400 F25:1 Ip C420jpeg\nFRAME\n".to_vec();
-    large.resize(large.len() + 2400 * 2400 * 3 / 2, 128);
-    let large = import(&media, "video/x-yuv4mpeg", large).await;
-    let files = || std::fs::read_dir(root.path()).unwrap().count();
-    let before = files();
-    for (bad, code, limit) in [
-        (vec![image(); 5], "MEDIA_PAYLOAD_TOO_LARGE", "attachments"),
-        (
-            vec![image(), long],
-            "MEDIA_PAYLOAD_TOO_LARGE",
-            "model_audio_seconds",
-        ),
-        (vec![large], "MEDIA_PAYLOAD_TOO_LARGE", "model_bytes"),
-        (
-            vec![slow],
-            "MEDIA_PAYLOAD_TOO_LARGE",
-            "sampled_video_frames",
-        ),
-        (
-            vec![image(), json!({"mime_type":"image/gif","base64":"AAAA"})],
-            "UNSUPPORTED_MEDIA_FORMAT",
-            "",
-        ),
-        (
-            vec![json!({"mime_type":"image/png","base64":"AAAA"})],
-            "UNSUPPORTED_MEDIA_FORMAT",
-            "",
-        ),
-    ] {
-        let mut q = search();
-        q["query_modality"] = json!("mixed");
-        q["query_attachments"] = json!(bad);
-        q["enable_query_captioning"] = json!(true);
-        for (tool, args) in [("memory_save", save(bad)), ("memory_query", q)] {
-            let err = client.rejection(tool, args).await?;
-            assert_eq!(err["code"], code);
-            if !limit.is_empty() {
-                assert_eq!(err["limit"], limit);
-            }
-        }
-    }
-    let mut q = native("audio", &full);
-    q["query_attachments"] = json!([full, full, full]);
-    assert_eq!(
-        client.rejection("memory_query", q).await?["limit"],
-        "batch_audio_seconds"
-    );
-    assert_eq!(
-        client
-            .rejection("memory_query", native("video", &image()))
-            .await?["code"],
-        "INVALID_QUERY_ROUTING"
-    );
-    assert_eq!(models.calls.load(SeqCst), 0);
-    db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.jobs) THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
-    client
-        .call("memory_query", native("image", &image()))
-        .await?;
-    assert_eq!(files(), before);
-    client.close().await?;
     daemon.stop().await?;
     db.stop()
 }
@@ -586,4 +566,24 @@ async fn rollback_and_delete_during_media_ingest() -> Result<()> {
     client.close().await?;
     daemon.stop().await?;
     db.stop()
+}
+
+async fn title_hits(client: &Client) -> Result<()> {
+    for (word, mode) in [("設", "lexical_bm25"), ("atlas", "hybrid")] {
+        let mut q = search();
+        q["mode"] = json!(mode);
+        q["rerank"] = json!(false);
+        q["query"] = json!(word);
+        let hits = client.call("memory_query", q).await?;
+        assert_eq!(hits["media_attachments"].as_array().unwrap().len(), 3);
+        for i in 2..=4 {
+            assert!(
+                hits["trace"][format!("design:{i}")]["lexical_score"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.
+            );
+        }
+    }
+    Ok(())
 }

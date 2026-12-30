@@ -804,9 +804,9 @@ async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
         "SET search_path TO shakespeare_demo, public;
         DO $$ BEGIN
         IF (SELECT last_value FROM token_writes) <> 257
-            OR (SELECT version FROM memory_schema) <> 5
+            OR (SELECT version FROM memory_schema) <> 6
             OR (SELECT count(*) FROM passages WHERE tokens = ARRAY['title','ος']) <> 257 THEN
-            RAISE EXCEPTION 'incomplete version 5 migration';
+            RAISE EXCEPTION 'incomplete version 6 migration';
         END IF;
         END $$",
     )?;

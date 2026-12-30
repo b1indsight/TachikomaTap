@@ -1,6 +1,7 @@
 //! Local validation and content-addressed storage for original media.
 
 mod formats;
+mod png_metadata;
 mod storage;
 
 use async_trait::async_trait;
@@ -86,10 +87,16 @@ impl ValidatedBatch for Batch {
     async fn into_query(self: Box<Self>) -> Result<Vec<tachikoma_core::models::ModalityPart>> {
         blocking(move || {
             preflight(&self.originals)?;
-            let _permit = self._permit;
+            let permit = Arc::new(self._permit);
             self.originals
                 .into_iter()
-                .map(|item| formats::model_part(item.attachment.mime_type(), item.data))
+                .map(|item| {
+                    formats::validated_part(
+                        item.attachment.mime_type(),
+                        item.data,
+                        Some(permit.clone()),
+                    )
+                })
                 .collect()
         })
         .await
@@ -107,12 +114,8 @@ impl ValidatedBatch for Batch {
 /// Preflight one complete encoder request before allocating PCM or RGB.
 fn preflight(items: &[ValidatedMedia]) -> Result<()> {
     let mut budget = MediaBudget::default();
-    let mut metadata = 0;
     for item in items {
         budget.original(item)?;
-        if item.attachment.mime_type() == "image/png" {
-            formats::png_metadata(&item.data, &mut metadata)?;
-        }
     }
     Ok(())
 }
@@ -283,9 +286,12 @@ impl tachikoma_core::media::ModelMedia for LocalMedia {
         namespace: &str,
         attachment: &Attachment,
     ) -> Result<tachikoma_core::models::ModalityPart> {
-        let mime = attachment.mime_type();
+        let mime = formats::mime(attachment.mime_type())?;
         self.with_original(namespace, attachment, MAX_BLOB_BYTES, move |data| {
-            formats::model_part(mime, data)
+            if mime.starts_with("image/") {
+                formats::validate(mime, &data)?;
+            }
+            formats::validated_part(mime, data.into_boxed_slice().into_vec(), None)
         })
         .await
     }

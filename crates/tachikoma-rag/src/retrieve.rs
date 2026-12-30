@@ -157,20 +157,24 @@ pub(super) async fn ranked(
     }
     let models = models.ok_or(InvalidRoute("Start with local models enabled"))?;
     let text = query.query.clone().unwrap_or_default();
-    // Submit decoded buffers to the bounded scheduler before waiting for a
-    // database connection. Keep the existing lexical-first text path.
-    let native = if parts.is_empty() {
-        None
-    } else {
-        Some(embed(models.clone(), String::new(), parts).await)
-    };
-    let lexical = if query.mode != "vector" {
+    let lexical = async {
+        if query.mode == "vector" {
+            return Ok(vec![]);
+        }
         store
             .search(&query.namespace, &query.filters, Search::Bm25(terms), POOL)
             .await
-            .map_err(Store)?
+            .map_err(Store)
+    };
+    // Only overlap independent work. The store releases its connection
+    // after BM25, and vector SQL starts after both futures finish.
+    let (native, lexical) = if parts.is_empty() {
+        (None, lexical.await?)
     } else {
-        vec![]
+        // A store error cancels the encoder. An encoder error still allows
+        // hybrid fallback, so preserve its result until BM25 completes.
+        let encode = async { Ok(Some(embed(models.clone(), String::new(), parts).await)) };
+        tokio::try_join!(biased; encode, lexical)?
     };
     let mut result = if query.mode == "lexical_bm25" {
         fuse(lexical, vec![], false).map_err(Store)?
