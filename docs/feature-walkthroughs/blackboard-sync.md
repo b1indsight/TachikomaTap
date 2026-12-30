@@ -79,6 +79,10 @@ let daemon = Daemon::with_media(database, media.clone()).await?;
    Restart with that directory. The live cursor returns to zero and both
    URIs work in a new put. The [two-client test](../../crates/tachikoma-mcp/examples/shakespeare/blackboard_tests.rs)
    exercises this sequence. See [formats and limits](../architecture/local-models-and-mcp.md#attachment-input-contract).
+   With the default temporary store, the [shutdown test](../../crates/tachikoma-mcp/src/shutdown_tests.rs)
+   holds publication behind a directory lock and drops the daemon during a
+   PNG put. Release the lock and expect version 1, followed by removal of
+   the temporary directory. Explicit stop also removes its directory.
 3. Use [core media contracts](../../crates/tachikoma-core/src/media.rs)
    from other Rust callers. Await `MediaStore::validate` with a namespace
    and inputs. Inspect `batch.originals()` and await `batch.publish()` before

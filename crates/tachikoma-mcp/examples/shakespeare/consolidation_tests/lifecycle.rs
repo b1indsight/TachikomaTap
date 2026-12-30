@@ -6,8 +6,7 @@ use tachikoma_store_pg::PgStore;
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed()?;
     drop(PgStore::production(&db.database(), "fixture").await?);
     let old = connect(&db.database()).await?;
     old.batch_execute(
@@ -343,7 +342,10 @@ async fn forced_summary_stop(exceed_deadline: bool) -> Result<()> {
         let error = timeout(Duration::from_secs(3), stopping)
             .await??
             .unwrap_err();
-        assert!(error.to_string().contains("Shutdown incomplete"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Shutdown incomplete: worker cleanup timed out"
+        );
         release.send(())?;
     } else {
         assert!(
@@ -434,11 +436,62 @@ async fn dropping_daemon_drains_accepted_summary_and_query() -> Result<()> {
     db.stop()
 }
 
+// A replacement can see the previous backend in pg_stat_activity after
+// unlock. Observe the receipts before startup recovery gets a chance to run.
+#[tokio::test]
+async fn standalone_close_settles_pending_jobs_before_restart() -> Result<()> {
+    use tachikoma_core::{Attempt, Start};
+    let db = Cluster::start()?;
+    let store = PgStore::connect(&db.database()).await?;
+    let observer = connect(&db.database()).await?;
+    let request = serde_json::from_value(direct("accepted"))?;
+    let queued = store.enqueue(&request).await?.job_id;
+    let running = store.enqueue(&request).await?.job_id;
+    assert_eq!(store.begin(Attempt::first(running)).await?, Start::Started);
+    let retry = store.enqueue_summary(&snapshot().source()?).await?;
+    let attempt = Attempt::first(retry);
+    assert_eq!(store.begin(attempt).await?, Start::Started);
+    store
+        .retry(attempt, "later", Duration::from_secs(60))
+        .await?;
+    let terminal = store.enqueue(&request).await?.job_id;
+    store.fail(Attempt::first(terminal), "original").await?;
+
+    timeout(Duration::from_secs(3), store.close()).await??;
+    let receipts = async || -> Result<Vec<String>> {
+        let rows = observer
+            .query(
+                "SELECT job_id, status, error, retry_at IS NULL, xmin::text
+             FROM shakespeare_demo.jobs ORDER BY job_id",
+                &[],
+            )
+            .await?;
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            let id = row.get(0);
+            let reason = if terminal == id {
+                "original"
+            } else {
+                assert!([queued, running, retry].contains(&id));
+                "daemon shutdown"
+            };
+            assert_eq!(row.get::<_, &str>(1), "failed");
+            assert_eq!(row.get::<_, &str>(2), reason);
+            assert!(row.get::<_, bool>(3));
+        }
+        Ok(rows.iter().map(|row| row.get(4)).collect())
+    };
+    let versions = receipts().await?;
+    let next = PgStore::connect(&db.database()).await?;
+    assert_eq!(receipts().await?, versions);
+    next.close().await?;
+    db.stop()
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn closing_one_store_releases_only_its_own_advisory_lock() -> Result<()> {
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed()?;
     let probe = connect(&db.database()).await?;
     let exclusive_available = async || -> Result<bool> {
         Ok(probe
@@ -452,8 +505,13 @@ async fn closing_one_store_releases_only_its_own_advisory_lock() -> Result<()> {
     assert!(exclusive_available().await?);
     let first = PgStore::production(&db.database(), "fixture").await?;
     let second = PgStore::production(&db.database(), "fixture").await?;
+    let request = serde_json::from_value(direct("live"))?;
+    let live = second.enqueue(&request).await?;
+    let old = first.enqueue(&request).await?;
     first.close().await?;
     assert!(!exclusive_available().await?);
+    assert_eq!(second.status(old.job_id).await?.status, "failed");
+    assert_eq!(second.status(live.job_id).await?.status, "queued");
     second.close().await?;
     assert!(exclusive_available().await?);
     db.stop()
@@ -513,8 +571,7 @@ async fn origin_policy_uses_the_assigned_loopback_port() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> {
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed()?;
     let database = db.database();
     let root = tempfile::tempdir()?;
     let models = Arc::new(Models::default());

@@ -17,6 +17,4 @@ tachikoma-core.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 zune-jpeg = "0.5"
-
-[dev-dependencies]
 tempfile = "3"

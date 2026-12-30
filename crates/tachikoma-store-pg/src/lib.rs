@@ -55,18 +55,26 @@ impl PgStore {
         Ok(())
     }
 
-    /// Relinquish this session's store lock before reporting a clean stop.
-    /// Closing the local socket alone can race a replacement backend.
+    /// Fail this session's unfinished jobs before releasing its store lock.
+    /// Allow at most two seconds for cleanup, unlock and driver exit together.
     pub async fn close(self) -> Result<()> {
-        let client = self.state.into_inner().client;
-        // A dead local driver cannot confirm release on the server.
-        let unlock = client
-            .batch_execute("SELECT pg_advisory_unlock_all()")
-            .await
-            .context("Shutdown incomplete: PostgreSQL advisory unlock unconfirmed");
-        drop(client);
-        self.connection.closed().await;
-        unlock
+        tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+            // Startup can still see our backend in pg_stat_activity after
+            // unlock, so it cannot reliably recover these jobs for us.
+            self.cancel_pending().await.context(
+                "Shutdown incomplete: pending job cleanup and database unlock unconfirmed",
+            )?;
+            let client = self.state.into_inner().client;
+            let unlock = client
+                .batch_execute("SELECT pg_advisory_unlock_all()")
+                .await
+                .context("Shutdown incomplete: PostgreSQL advisory unlock unconfirmed");
+            drop(client);
+            self.connection.closed().await;
+            unlock
+        })
+        .await
+        .context("Shutdown incomplete: database connection close or unlock unconfirmed")?
     }
 
     /// Initialize an isolated schema in the demo's private database.

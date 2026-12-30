@@ -225,7 +225,10 @@ save targeting a summary source in the same namespace also returns
 Dropping `Daemon` closes the listener and lets accepted calls and jobs drain
 while the Tokio runtime remains active. Only an explicit force signal
 cancels handlers and summary tasks. Use `Daemon::stop` to wait for cleanup
-and check its result.
+and check its result. The default local media adapter keeps its temporary
+directory alive through the last handler, batch or blocking file operation.
+Explicit stop reports incomplete cleanup if a file operation still owns
+the directory. Caller-provided directories remain under caller control.
 
 `Daemon::stop` closes the listener and allows five seconds for HTTP and both
 workers to drain. At the deadline MCP signals every active tool handler,
@@ -234,9 +237,10 @@ prevents idle connections from retaining the store. MCP aborts the direct
 writer and signals the scanner to close admission, cancel all summary
 tasks and join them. A shared two-second cleanup deadline covers handler
 and worker exit, failure of remaining reservations on the same backend,
-database closure and outstanding inference. Check that dispatched PostgreSQL commands
-have completed and send a protocol cancellation for a stalled command
-before marking pending jobs failed. Before reporting success, the store
+database closure and outstanding inference. `PgStore::close` also enforces a
+two-second limit when used alone. It checks that dispatched PostgreSQL commands
+have completed and sends a protocol cancellation for a stalled command
+before failing its own queued, running and retrying jobs. Before reporting success, the store
 waits for PostgreSQL to confirm release of this session's advisory locks
 and for the connection driver to exit. Other production writers keep
 their shared locks. A lost connection leaves remote unlock unconfirmed,
