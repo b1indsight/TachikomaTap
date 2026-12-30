@@ -39,11 +39,15 @@ image, metadata selection, pure media search, replacement and deletion.
 Signal the process during work and restart on the same endpoint. Expect a
 bounded stop, empty live state, retained committed originals and jobs,
 and no abandoned running receipt. Exercise invalid startup and forced drain.
+A concurrent startup must leave the final upload slot available. An occupied
+port must fail explicitly. Verify that an admitted save with more than four
+attachments always reports the count limit before layout or clock checks.
 
 ### Cross-module interface and behavior
 
 The models-gated Rust binary in tachikoma-mcp reads environment settings,
-opens LocalMedia, loads FullModels once and passes shared handles, Chunking
+opens LocalMedia, checks writability under its publication lock,
+loads FullModels once and passes shared handles, Chunking
 and Policy to the existing service. Add a configurable loopback endpoint to
 the production runtime constructor path while keeping existing constructors
 on ephemeral ports. PgStore::production owns migrations, locking, checkpoint

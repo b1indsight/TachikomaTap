@@ -9,6 +9,7 @@ models = ["dep:tachikoma-models", "tokio/signal"]
 
 [dependencies]
 tempfile = "3"
+thiserror = "2"
 tachikoma-media = { path = "../tachikoma-media" }
 tachikoma-models = { path = "../tachikoma-models", optional = true, features = ["pyo3"] }
 tachikoma-core.workspace = true

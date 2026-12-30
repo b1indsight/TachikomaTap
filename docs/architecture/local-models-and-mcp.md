@@ -381,6 +381,12 @@ Resolution holds one media worker permit from the namespace and identity
 checked read through conversion. It decodes signed little-endian PCM and
 uses the declared BT.601 range when converting 4:2:0 frames to RGB8.
 
+Before loading models, the binary runs `LocalMedia::check_writable` on
+a blocking worker. Both the probe and publication open a separate lock
+handle relative to the same pinned directory and hold its exclusive
+lock through staging and cleanup. The quota scan counts all files,
+including any abandoned stages.
+
 The [media adapter](../../crates/tachikoma-media/src/lib.rs) admits two
 blocking operations per shared instance. A validated batch retains its
 permit through publication or drop. Transient queries reuse the validated

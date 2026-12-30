@@ -7,6 +7,7 @@ mod inference;
 mod ingest;
 mod jobs;
 use inference::Inference;
+use tachikoma_core::media::{MAX_ATTACHMENTS, MediaError};
 use tachikoma_core::models::BlockingCalls;
 mod consolidation;
 pub use consolidation::{ConsolidationWorker, FlushReceipt};
@@ -23,7 +24,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub enum MemoryError {
-    Media(tachikoma_core::media::MediaError),
+    Media(MediaError),
     InvalidInput(&'static str),
     InvalidRoute(&'static str),
     Saturated,
@@ -132,6 +133,9 @@ impl Memory {
                     "Attachments require a full local runtime",
                 ));
             };
+            // Layout charges the title per attachment before the adapter runs.
+            MediaError::check("attachments", request.attachments.len(), MAX_ATTACHMENTS)
+                .map_err(MemoryError::Media)?;
             let config = self.chunking;
             let (admission, request) = admission
                 .blocking(&self.blocking, move || {

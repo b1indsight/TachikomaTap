@@ -74,6 +74,28 @@ fn invalid_settings_fail_before_loading_or_announcing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn unwritable_assets_fail_before_readiness() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir()?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500))?;
+    let output = command()
+        .env("TACHIKOMA_DATABASE", "invalid")
+        .env("TACHIKOMA_MODEL_ID", "test")
+        .envs(
+            ["ASSETS", "EMBED", "RERANK", "INSTRUCT"]
+                .map(|k| (format!("TACHIKOMA_{k}"), root.path())),
+        )
+        .output()?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("TACHIKOMA_ASSETS must be writable"));
+    assert_eq!(root.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
 struct Process(Child);
 
 impl Drop for Process {
@@ -84,21 +106,36 @@ impl Drop for Process {
 }
 
 impl Process {
-    async fn launch(command: &mut Command, url: &str) -> Result<Self> {
+    /// None means the binary reported an occupied listener. All other
+    /// failures, including a readiness timeout, abort the test immediately.
+    async fn launch(command: &mut Command, addr: SocketAddr) -> Result<Option<Self>> {
         let log = tempfile::NamedTempFile::new()?;
-        let mut process = Self(command.stdout(log.reopen()?).spawn()?);
+        let mut process = Self(
+            command
+                .env("TACHIKOMA_LISTEN", addr.to_string())
+                .stdout(log.reopen()?)
+                .spawn()?,
+        );
+        let ready = format!("Listening on http://{addr}/mcp");
         timeout(Duration::from_secs(180), async {
-            while !fs::read_to_string(log.path())?.contains(&format!("Listening on {url}\n")) {
-                ensure!(
-                    process.0.try_wait()?.is_none(),
-                    "daemon exited before readiness"
-                );
+            loop {
+                if let Some(status) = process.0.try_wait()? {
+                    ensure!(
+                        status.code() == Some(98),
+                        "daemon exited before readiness with {status}"
+                    );
+                    return Ok(None);
+                }
+                if fs::read_to_string(log.path())?
+                    .lines()
+                    .any(|line| line == ready)
+                {
+                    return Ok(Some(process));
+                }
                 sleep(Duration::from_millis(100)).await;
             }
-            Ok::<_, anyhow::Error>(())
         })
-        .await??;
-        Ok(process)
+        .await?
     }
 
     async fn stop(mut self, signal: &str, address: SocketAddr) -> Result<()> {
@@ -285,17 +322,28 @@ async fn offline_process() -> Result<()> {
     let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
     db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
     let assets = tempfile::tempdir()?;
-    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let url = format!("http://{addr}/mcp");
     let mut command = command();
     command
         .env("TACHIKOMA_DATABASE", db.database())
-        .env("TACHIKOMA_LISTEN", addr.to_string())
         .env("TACHIKOMA_PATH", "/mcp")
         .env("TACHIKOMA_MODEL_ID", "embeddinggemma2-f9972ac2-omni-768")
         .env("TACHIKOMA_SUMMARY_COUNT", "2")
         .env("TACHIKOMA_ASSETS", assets.path());
-    let first = Process::launch(&mut command, &url).await?;
+    // Force the first collision. A real race can also occur between
+    // releasing a candidate port and binding it after loading the models.
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let mut addr = occupied.local_addr()?;
+    let mut retries = 3;
+    let first = loop {
+        if let Some(process) = Process::launch(&mut command, addr).await? {
+            break process;
+        }
+        ensure!(retries > 0, "no free port after three retries");
+        retries -= 1;
+        addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    };
+    assert_ne!(addr, occupied.local_addr()?);
+    let url = format!("http://{addr}/mcp");
     let (receipt, document) = live_and_durable(&url).await?;
     // Wait for HTTP admission, then leave the body unfinished through SIGTERM.
     let mut stalled = TcpStream::connect(addr)?;
@@ -308,7 +356,9 @@ async fn offline_process() -> Result<()> {
     BufReader::new(&stalled).read_line(&mut line)?;
     assert!(line.starts_with("HTTP/1.1 100"), "{line}");
     first.stop("-TERM", addr).await?;
-    let second = Process::launch(&mut command, &url).await?;
+    let second = Process::launch(&mut command, addr)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("listener still occupied on restart"))?;
     after_restart(&url, receipt, document).await?;
     second.stop("-INT", addr).await?;
     db.stop()

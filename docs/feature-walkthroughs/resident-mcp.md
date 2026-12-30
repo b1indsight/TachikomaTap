@@ -60,7 +60,7 @@ initdb -D "$state/pg" -U postgres -E UTF8 --no-locale --auth-local=trust --auth-
 pg_ctl -D "$state/pg" -w -l "$state/postgres.log" \
   -o "-c listen_addresses='' -k . -p 5432 -c shared_preload_libraries=pg_textsearch" start
 export TACHIKOMA_DATABASE="host='$state/pg' port=5432 user=postgres dbname=postgres"
-psql -X -v ON_ERROR_STOP=1 -h "$state/pg" -U postgres -d postgres \
+psql -X -v ON_ERROR_STOP=1 -h "$state/pg" -p 5432 -U postgres -d postgres \
   -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch'
 ```
 
@@ -90,6 +90,9 @@ environment above, run the built binary in the foreground.
 Expect `Listening on http://127.0.0.1:8787/mcp` after the asset directory
 opens for read and write, the shared model runtime loads and the indexed
 store opens. Configure every MCP client for Streamable HTTP at this URL.
+The process probes the opened asset directory on a blocking worker under
+the same exclusive lock as media publication. An active writer can delay
+startup. Failure to create, write, sync or remove the probe stops startup.
 The binary uses the environment only. Missing optional settings use these
 defaults. Empty or malformed values fail startup.
 
@@ -128,14 +131,25 @@ Each test starts its own disposable cluster. Stop any resident service first
 to free model memory. The first command uses deterministic model doubles,
 including [retry and shutdown cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs).
 The second also needs native indexes and auto_explain. The last launches the
-[actual executable](../../crates/tachikoma-mcp/tests/resident.rs) twice with
+[actual executable](../../crates/tachikoma-mcp/tests/resident.rs) with
 the local packages and a fresh private asset directory. Allow several minutes.
+The test occupies the first port and expects the binary to exit with code 98
+for a listener address in use. Only this failure permits the test to select
+another port, up to three times. After readiness, restart must succeed on
+the same address on the first attempt. The binary never changes ports itself.
 
 ```sh
 cargo test --locked --example shakespeare
 cargo test --locked --example shakespeare -- --ignored --test-threads=2
 cargo test --locked -p tachikoma-mcp --features models --test resident -- --include-ignored --nocapture
 ```
+
+The [admission tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/admission.rs)
+also send 5 and 1800 identical PNGs with a 1024-byte title. Once a writer
+slot is available, both requests return `MEDIA_PAYLOAD_TOO_LARGE` with
+`limit=attachments` and `max=4` even if the database clock is unavailable.
+No file, job or model call results. A full queue still returns
+`JOB_QUEUE_SATURATED` first.
 
 The process test lowers the automatic threshold to two, checks the captured
 sources, saves a PNG with metadata and retrieves the original by URI after

@@ -4,14 +4,21 @@ mod config;
 use anyhow::{Context, Result};
 use config::Config;
 use std::{process::ExitCode, sync::Arc, time::Duration};
-use tachikoma_mcp::{Daemon, LocalMedia};
+use tachikoma_mcp::{BindError, Daemon, LocalMedia};
 use tachikoma_models::FullModels;
 use tokio::signal::unix::{SignalKind, signal};
 
 async fn start(config: Config) -> Result<Daemon> {
-    let media = LocalMedia::open(&config.assets, Default::default())
-        .context("Cannot open TACHIKOMA_ASSETS")?;
-    tempfile::tempfile_in(&config.assets).context("TACHIKOMA_ASSETS must be writable")?;
+    let media = tokio::task::spawn_blocking(move || {
+        let media = LocalMedia::open(config.assets, Default::default())
+            .context("Cannot open TACHIKOMA_ASSETS")?;
+        media
+            .check_writable()
+            .context("TACHIKOMA_ASSETS must be writable")?;
+        Ok::<_, anyhow::Error>(media)
+    })
+    .await
+    .context("Asset startup worker failed")??;
     let models = FullModels::load(config.models).await.context(
         "Local model startup failed (packages, Python environment or inference budgets)",
     )?;
@@ -59,7 +66,16 @@ fn main() -> ExitCode {
         Err(error) => {
             // Only the outer stage is safe. Driver and Python causes may contain secrets.
             eprintln!("tachikoma-tap: {error}");
-            ExitCode::FAILURE
+            // Reserve 98 for listener collisions so launchers can distinguish
+            // them from database, model or other startup failures.
+            if error
+                .downcast_ref::<BindError>()
+                .is_some_and(|bind| bind.0.kind() == std::io::ErrorKind::AddrInUse)
+            {
+                ExitCode::from(98)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

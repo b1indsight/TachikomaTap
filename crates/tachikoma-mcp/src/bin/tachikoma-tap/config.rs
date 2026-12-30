@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, num::NonZeroUsize, path::PathBuf, str::FromStr, time::Duration};
-use tachikoma_mcp::{Chunking, Endpoint, Policy};
+use tachikoma_mcp::{Chunking, Endpoint, EndpointError, Policy};
 use tachikoma_models::{FullConfig, Precision};
 
 pub struct Config {
@@ -44,7 +44,14 @@ impl Config {
             endpoint: Endpoint::new(
                 setting("TACHIKOMA_LISTEN", "127.0.0.1:8787")?,
                 setting("TACHIKOMA_PATH", "/mcp")?,
-            )?,
+            )
+            .map_err(|error| {
+                let key = match error {
+                    EndpointError::Listen => "TACHIKOMA_LISTEN",
+                    EndpointError::Path => "TACHIKOMA_PATH",
+                };
+                anyhow::anyhow!("Invalid {key}, {error}")
+            })?,
             database: setting("TACHIKOMA_DATABASE", "")?,
             assets: directory("TACHIKOMA_ASSETS")?,
             models: FullConfig {

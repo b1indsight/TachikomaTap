@@ -154,7 +154,28 @@ async fn quota_and_concurrent_reopen() {
             .await
             .unwrap()
     };
-    let (a, b) = tokio::join!(import(open()), import(open()));
+    // A startup probe in another instance must neither consume the last
+    // available file slot nor race the writer's directory scan.
+    let probe = open();
+    let lock = fs::File::open(dir.path()).unwrap();
+    lock.lock().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let mut check = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        probe.check_writable()
+    });
+    ready.await.unwrap();
+    let a = tokio::spawn(import(open()));
+    let b = tokio::spawn(import(open()));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut check)
+            .await
+            .is_err()
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    drop(lock);
+    check.await.unwrap().unwrap();
+    let (a, b) = (a.await.unwrap(), b.await.unwrap());
     assert_eq!(a, b);
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     assert_eq!(open().read("n", &a, data.len()).await.unwrap(), data);

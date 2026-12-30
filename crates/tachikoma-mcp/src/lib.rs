@@ -352,23 +352,40 @@ pub struct Endpoint {
     path: String,
 }
 
+/// Invalid configuration of a resident listener.
+#[derive(Debug, thiserror::Error)]
+pub enum EndpointError {
+    #[error("expected 127.0.0.1 or [::1] with a nonzero port")]
+    Listen,
+    #[error("expected a literal absolute path such as /mcp")]
+    Path,
+}
+
+/// Distinguish an occupied MCP port from errors opening other dependencies.
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot bind MCP listener ({})", .0.kind())]
+pub struct BindError(#[source] pub std::io::Error);
+
 impl Endpoint {
     /// Require a stable port and a static path without Axum route parameters.
-    pub fn new(listen: SocketAddr, path: String) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            listen.port() != 0
-                && (listen.ip() == std::net::Ipv4Addr::LOCALHOST
-                    || listen.ip() == std::net::Ipv6Addr::LOCALHOST),
-            "TACHIKOMA_LISTEN requires 127.0.0.1 or [::1] with a nonzero port"
-        );
-        anyhow::ensure!(
-            path.strip_prefix('/')
-                .is_some_and(|route| route.split('/').all(|part| !part.is_empty()
+    pub fn new(listen: SocketAddr, path: String) -> Result<Self, EndpointError> {
+        if listen.port() == 0
+            || (listen.ip() != std::net::Ipv4Addr::LOCALHOST
+                && listen.ip() != std::net::Ipv6Addr::LOCALHOST)
+        {
+            return Err(EndpointError::Listen);
+        }
+        let valid = path.strip_prefix('/').is_some_and(|route| {
+            route.split('/').all(|part| {
+                !part.is_empty()
                     && part
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))),
-            "TACHIKOMA_PATH requires a literal absolute path such as /mcp"
-        );
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        });
+        if !valid {
+            return Err(EndpointError::Path);
+        }
         Ok(Self { listen, path })
     }
 
@@ -504,7 +521,7 @@ impl Daemon {
         };
         let listener = TcpListener::bind(endpoint.listen)
             .await
-            .context("Cannot bind MCP listener")?;
+            .map_err(BindError)?;
         let url = format!("http://{}{}", listener.local_addr()?, endpoint.path);
         let store = Arc::new(store);
         let (handlers, shutdown) = watch::channel(false);
