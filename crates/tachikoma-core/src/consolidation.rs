@@ -2,6 +2,15 @@
 
 use crate::Entry;
 
+/// Manual capture selector. Omitted topics include all live pending entries.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Flush {
+    pub namespace: String,
+    pub session_id: String,
+    pub topics: Option<Vec<String>>,
+}
+
 /// Automatic polls select one due session. A flush bypasses trigger thresholds.
 #[derive(Clone, Copy)]
 pub enum Capture<'a> {

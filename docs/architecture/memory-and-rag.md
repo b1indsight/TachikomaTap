@@ -93,28 +93,32 @@ sequenceDiagram
     Agent->>MCP: blackboard_put(namespace, session, topic, key, content, attachments)
     MCP->>BB: put_cas(entry)
     BB-->>MCP: Ok(version, session_cursor)
-    MCP-->>Agent: Sub-ms ack
+    MCP-->>Agent: Version and scheduling flag
 
     BB-->>Worker: Coalesced wake (also poll on timer)
     Worker->>BB: capture(Automatic or scoped Flush)
     BB-->>Worker: Exclusive batch of eligible revisions
-    Worker->>PG: create_job(blackboard_consolidate, status=running)
-    Worker->>Models: summarize_blackboard(batch) [multimodal local LLM]
-    Models-->>Worker: DistilledMemory(title, summary_markdown, tags, source_refs)
+    Worker->>PG: Reserve scoped document and queued job
+    Worker->>PG: Start attempt
     opt Media attachments present
-        Worker->>Blob: persist_content_addressed(bytes) -> storage_uri
-        Worker->>Models: describe_media(media) -> MediaDescription
+        Worker->>Blob: Read and verify original handles
+        Blob-->>Worker: Encoded images, PCM and RGB frames
     end
-    Worker->>Worker: recursive_parent_child_chunk + heading/metadata framing
-    Worker->>Models: embed_documents(modality_inputs) [EmbeddingGemma 2 740M]
-    Models-->>Worker: L2-normalized 768-dim vectors
-    Worker->>PG: upsert_document_tx(doc, parents, children, media_assets, vectors, lexical_tokens)
-    PG-->>Worker: Committed(document_id)
+    Worker->>Models: summarize_blackboard(batch)
+    Models-->>Worker: DistilledMemory with ordered source UUIDs
+    Worker->>Worker: Validate sources and split Markdown recursively
+    Worker->>Models: embed_documents(text, Consolidation)
+    Models-->>Worker: Normalized vectors
+    Worker->>PG: Replace document and passages and mark succeeded
+    PG-->>Worker: Committed
     Worker->>BB: batch.acknowledge()
-    Worker->>PG: update_job(status=succeeded, document_id)
 ```
 
-### Ingestion Stages (Module Boundary)
+### Target ingestion stages
+
+Direct multimodal saves, captions and media indexes below remain separate
+from the implemented summary path.
+
 1. **Media validation & blob persistence:** Validate MIME types, byte caps, audio duration (~5.5 min per 8K chunk window), and video frame limits before tensor allocation. Persist validated raw assets to the local content-addressed blob directory (keyed by SHA-256) before writing PostgreSQL metadata.
 2. **Media description (blog §1.1):** Invoke the in-process multimodal LLM (`Summarizer::describe_media`) to turn charts/tables into Markdown and generate precise textual descriptions/transcripts (`media_caption`) for images, audio, and video.
 3. **Recursive Parent-Child chunking (blog §1.2–§1.3):** Split documents along structural boundaries (headings, paragraphs, lists) with configurable overlap into larger `parent_chunks` and smaller `child_chunks`. Record `chunk_order`, `overlap_prefix_len`, and `heading_path` on every child chunk.
@@ -123,9 +127,30 @@ sequenceDiagram
 6. **Atomic replacement (blog §3.3):** Upsert by `(namespace, source_id)` inside a single PostgreSQL transaction. When `content_hash` changes, old `parent_chunks` and `child_chunks` for that document are replaced atomically, preventing orphaned vectors or stale lexical entries.
 
 ### Backpressure and Failure Handling
-- `ConsolidationWorker` pulls jobs from a bounded queue (`memory_jobs`).
-- If the local LLM or embedder fails or produces invalid structured output, the job transitions to `retry_pending` with bounded exponential backoff and eventually `failed` with diagnostics visible via `memory_job_status`.
-- Blackboard writes remain non-blocking throughout, and unconsolidated entries stay untouched on the blackboard until consolidation commits or TTL expires.
+The [RAG worker](../../crates/tachikoma-rag/src/consolidation.rs) receives
+coalesced wakes on a one-slot Tokio channel and scans every second.
+`Policy::max_batches` bounds all claims, including queued manual requests,
+inference and backoff. A second limit of 16 bounds the manual handoff queue.
+The scanner owns admitted requests even if a client disconnects. A failed
+reservation releases the batch after a one-second pause to limit wake churn.
+MCP receives the job ID after the reservation commits.
+
+Each attempt resolves originals through `ModelMedia`. Images retain their
+encoded bytes. The media adapter reuses its WAV and YUV4MPEG parsers for
+normalized interleaved PCM and RGB8 frames. Model limits can reject a
+valid original. Process one media-bearing entry or up to 32 adjacent text
+entries per inference request. Match the returned UUIDs in order and use the
+snapshot's immutable versions. Join the generated sections into one document.
+Both writers share recursive splitting, vector checks and atomic publication.
+The runtime schedules summary generation and its document batches at background
+priority. Each of the two model stages has a ten-minute deadline. No board
+lock or database transaction spans inference.
+
+A failed attempt records a diagnostic and `retry_at` in `retry_pending`.
+Back off for 250 ms and then 500 ms, retaining the same claim and job.
+A third failure ends automatic retries. The [claim outcomes](#consolidation-triggers)
+keep surviving notes readable and permit explicit recovery. A restart loses
+the live payload, so uncommitted jobs from dead backends fail.
 
 ---
 
@@ -148,6 +173,15 @@ outside the indexed slices and rebuilds all earlier tokens, including long
 ASCII identifiers and context-sensitive Greek lowercase forms. Migration
 processes 128 rows at a time ordered by document ID and position. A failed
 page rolls back the entire upgrade.
+
+[Version 4](../../crates/tachikoma-store-pg/src/v4.sql) adds document
+`source_kind`, job kind, source descriptors and retry time. Existing rows
+default to `direct_save` and `direct_ingest`. A summary source uses
+`blackboard:summary:` followed by a SHA-256 digest of the namespace,
+session and ordered revision descriptors. Repeated attempts target one
+document. The store rejects a collision across source kinds. Job receipts
+and searchable document metadata retain the exact entry UUIDs, versions,
+topics, keys, authors and attachment descriptors. Raw live text stays volatile.
 Startup verifies each native index against its table, access method,
 column, operator class and readiness. A mismatched index stops startup.
 The search module binds one set of eligibility predicates for all modes.

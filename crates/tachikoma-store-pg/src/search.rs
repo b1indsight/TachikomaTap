@@ -9,7 +9,7 @@ use tokio_postgres::{
 
 const FILTER: &str = "namespace=$1 AND d.metadata @> $2 AND tags @> $3
     AND ($4::uuid IS NULL OR document_id=$4) AND ($5::text IS NULL OR source_id=$5)";
-const COLUMNS: &str = "document_id, revision, source_id, position, parent_id, heading_path,
+const COLUMNS: &str = "document_id, revision, source_id, source_kind, position, parent_id, heading_path,
     parent_order, start_byte, end_byte, overlap_prefix_len,
     content, d.metadata || p.metadata AS provenance, agent_id, tags, valid_from, valid_until, recorded_at";
 

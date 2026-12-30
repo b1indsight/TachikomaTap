@@ -19,6 +19,7 @@ pub struct PgStore(Mutex<State>);
 
 struct State {
     client: Client,
+    closing: bool,
     checkpoint: Option<String>,
     // Only this daemon writes the private schema. Keep at most one filtered
     // snapshot to avoid transferring the full embedding matrix per query.
@@ -26,6 +27,43 @@ struct State {
 }
 
 impl PgStore {
+    /// Cancel unfinished reservations on this daemon's connection only.
+    pub async fn cancel_pending(&self) -> Result<()> {
+        let mut state = self.0.lock().await;
+        state.closing = true;
+        state.client.execute(
+            "UPDATE jobs SET status='failed', error='daemon shutdown', retry_at=NULL
+             WHERE owner_pid=pg_backend_pid() AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
+             AND status IN ('queued','running','retry_pending')", &[]).await?;
+        Ok(())
+    }
+
+    /// A direct save may replace a direct save, never a generated summary.
+    async fn reserve(
+        &self,
+        namespace: &str,
+        source: &str,
+        sources: Option<&serde_json::Value>,
+    ) -> Result<Job> {
+        let state = self.0.lock().await;
+        ensure!(!state.closing, "Daemon shutting down");
+        let row = state.client.query_one(
+            "WITH reserved AS (
+                INSERT INTO documents (namespace, source_id, source_kind)
+                VALUES ($1, $2, CASE WHEN $3::jsonb IS NULL THEN 'direct_save' ELSE 'blackboard_summary' END)
+                ON CONFLICT (namespace, source_id) DO UPDATE SET source_id = excluded.source_id
+                  WHERE documents.source_kind = excluded.source_kind
+                RETURNING document_id, source_kind
+            )
+            INSERT INTO jobs (document_id, owner_pid, owner_start, job_kind, sources)
+            SELECT document_id, pid, backend_start,
+                CASE WHEN source_kind='direct_save' THEN 'direct_ingest' ELSE 'blackboard_consolidate' END, $3
+            FROM reserved, pg_stat_activity WHERE pid=pg_backend_pid() RETURNING *",
+            &[&namespace, &source, &sources],
+        ).await?;
+        Ok(job(row))
+    }
+
     /// Initialize an isolated schema in the demo's private database.
     pub async fn connect(database: &str) -> Result<Self> {
         Self::open(database, None).await
@@ -46,6 +84,7 @@ impl PgStore {
         migration::initialize(&mut client, model).await?;
         Ok(Self(Mutex::new(State {
             client,
+            closing: false,
             vectors: None,
             checkpoint: model.map(str::to_owned),
         })))
@@ -55,6 +94,9 @@ impl PgStore {
 fn job(row: Row) -> Job {
     Job {
         job_id: row.get("job_id"),
+        job_kind: row.get("job_kind"),
+        sources: row.get("sources"),
+        retry_at: row.get("retry_at"),
         document_id: row.get("document_id"),
         status: row.get("status"),
         attempt_count: row.get("attempt_count"),
@@ -70,6 +112,7 @@ fn block(row: Row) -> Block {
     Block {
         parent_id: Some(row.get("parent_id")),
         provenance: Some(Provenance {
+            source_kind: row.get("source_kind"),
             parent_order: row.get("parent_order"),
             start_byte: row.get("start_byte"),
             end_byte: row.get("end_byte"),
@@ -96,24 +139,34 @@ fn block(row: Row) -> Block {
 #[async_trait]
 impl LongTermStore for PgStore {
     async fn enqueue(&self, request: &Save) -> Result<Job> {
-        let row = self
+        self.reserve(&request.namespace, &request.source_id, None)
+            .await
+    }
+
+    async fn enqueue_summary(
+        &self,
+        namespace: &str,
+        source_id: &str,
+        sources: &serde_json::Value,
+    ) -> Result<Job> {
+        self.reserve(namespace, source_id, Some(sources)).await
+    }
+
+    async fn retry(&self, id: Uuid, reason: &str, delay: std::time::Duration) -> Result<()> {
+        let updated = self
             .0
             .lock()
             .await
             .client
-            .query_one(
-                "WITH reserved AS (
-                INSERT INTO documents (namespace, source_id) VALUES ($1, $2)
-                ON CONFLICT (namespace, source_id) DO UPDATE SET source_id = excluded.source_id
-                RETURNING document_id
-            )
-            INSERT INTO jobs (document_id, owner_pid, owner_start)
-            SELECT document_id, pid, backend_start FROM reserved, pg_stat_activity
-            WHERE pid=pg_backend_pid() RETURNING *",
-                &[&request.namespace, &request.source_id],
+            .execute(
+                "UPDATE jobs SET status='retry_pending', error=$2,
+                retry_at=clock_timestamp()+$3 * interval '1 second'
+             WHERE job_id=$1 AND status='running' AND job_kind='blackboard_consolidate'",
+                &[&id, &reason, &delay.as_secs_f64()],
             )
             .await?;
-        Ok(job(row))
+        ensure!(updated == 1, "Job no longer running");
+        Ok(())
     }
 
     async fn begin(&self, id: Uuid) -> Result<()> {
@@ -122,7 +175,7 @@ impl LongTermStore for PgStore {
             .await
             .client
             .execute(
-                "UPDATE jobs SET status = 'running', attempt_count = 1 WHERE job_id = $1 AND status='queued'",
+                "UPDATE jobs SET status = 'running', attempt_count = attempt_count + 1, retry_at=NULL WHERE job_id = $1 AND status IN ('queued','retry_pending')",
                 &[&id],
             )
             .await?;
@@ -136,7 +189,7 @@ impl LongTermStore for PgStore {
             .await
             .client
             .execute(
-                "UPDATE jobs SET status = 'failed', error = $2 WHERE job_id = $1 AND status IN ('queued','running')",
+                "UPDATE jobs SET status = 'failed', retry_at=NULL, error = $2 WHERE job_id = $1 AND status IN ('queued','running','retry_pending')",
                 &[&id, &reason],
             )
             .await?;
@@ -191,15 +244,17 @@ impl LongTermStore for PgStore {
             &[&parent, &Json(passages), &model],
         )
         .await?;
-        tx.execute(
-            "UPDATE jobs SET status = 'succeeded',
+        let updated = tx
+            .execute(
+                "UPDATE jobs SET status = 'succeeded', error=NULL,
                 passage_ids = (SELECT array_agg($2::text || ':' || position ORDER BY position)
                                FROM passages WHERE document_id = $3),
                 embedding_count = (SELECT count(embedding) FROM passages WHERE document_id = $3)
-             WHERE job_id = $1",
-            &[&id, &request.source_id, &parent],
-        )
-        .await?;
+             WHERE job_id = $1 AND status='running'",
+                &[&id, &request.source_id, &parent],
+            )
+            .await?;
+        ensure!(updated == 1, "Job cancelled before commit");
         tx.commit().await?;
         Ok(())
     }
@@ -239,8 +294,8 @@ impl LongTermStore for PgStore {
             let id: Uuid = row.get(0);
             counts.deleted_documents = u64::from(row.get::<_, Option<Uuid>>(1).is_some());
             tx.execute(
-                "UPDATE jobs SET status='failed', error='document deleted'
-                WHERE document_id=$1 AND status IN ('queued','running')",
+                "UPDATE jobs SET status='failed', retry_at=NULL, error='document deleted'
+                WHERE document_id=$1 AND status IN ('queued','running','retry_pending')",
                 &[&id],
             )
             .await?;

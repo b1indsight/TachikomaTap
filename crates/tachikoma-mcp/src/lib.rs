@@ -1,4 +1,4 @@
-//! Loopback Streamable HTTP MCP server for the Shakespeare text demo.
+//! Loopback Streamable HTTP MCP server for dual-tier memory and the text demo.
 
 use rmcp::{
     ServerHandler,
@@ -12,13 +12,16 @@ use rmcp::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tachikoma_blackboard::Blackboard;
+pub use tachikoma_blackboard::Policy;
 use tachikoma_core::media::{AttachmentInput, MediaError, MediaStore};
 use tachikoma_core::{
     BlackboardError, BlackboardStore, Delete, JobRequest, MemoryDelete, Put, Query, Save,
     SyncRequest, TextModels,
 };
+use tachikoma_core::{consolidation::Flush, media::ModelMedia, models::ModelRuntime};
 pub use tachikoma_media::{LocalMedia, StorageLimits};
 pub use tachikoma_rag::Chunking;
+use tachikoma_rag::ConsolidationWorker;
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -27,6 +30,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 struct Tools {
     board: Arc<Blackboard>,
     memory: Arc<Memory>,
+    consolidation: Option<ConsolidationWorker>,
     media: Arc<dyn MediaStore>,
     tool_router: ToolRouter<Self>,
 }
@@ -89,6 +93,25 @@ fn memory_error(error: MemoryError) -> CallToolResult {
 
 #[tool_router]
 impl Tools {
+    #[tool(
+        description = "Summarize pending revisions in this session, optionally restricted to exact topics"
+    )]
+    async fn blackboard_flush(&self, Parameters(request): Parameters<Flush>) -> CallToolResult {
+        if blank(&request.namespace)
+            || blank(&request.session_id)
+            || request.topics.iter().flatten().any(|s| blank(s))
+        {
+            return invalid("Provide namespace, session and nonempty topic names");
+        }
+        let Some(worker) = &self.consolidation else {
+            return CallToolResult::structured_error(json!({"code":"CONSOLIDATION_DISABLED"}));
+        };
+        match worker.flush(request).await {
+            Ok(receipt) => CallToolResult::structured(json!(receipt)),
+            Err(error) => memory_error(error),
+        }
+    }
+
     #[tool(description = "Create or conditionally update a live session note")]
     async fn blackboard_put(
         &self,
@@ -153,7 +176,7 @@ impl Tools {
         match self.board.put(note) {
             Ok(entry) => CallToolResult::structured(json!({
                 "entry_id": entry.entry_id, "version": entry.version, "session_cursor": entry.session_cursor,
-                "expires_at": entry.expires_at, "consolidation_scheduled": false
+                "expires_at": entry.expires_at, "consolidation_scheduled": self.consolidation.is_some()
             })),
             Err(error) => blackboard_error(error),
         }
@@ -228,11 +251,7 @@ impl Tools {
         Parameters(request): Parameters<JobRequest>,
     ) -> CallToolResult {
         match self.memory.status(request.job_id).await {
-            Ok(job) => {
-                let mut result = json!(job);
-                result["job_kind"] = json!("direct_ingest");
-                CallToolResult::structured(result)
-            }
+            Ok(job) => CallToolResult::structured(json!(job)),
             Err(error) => memory_error(error),
         }
     }
@@ -278,11 +297,45 @@ pub struct Daemon {
     pub url: String,
     stop: oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
-    worker: JoinHandle<()>,
+    workers: Vec<JoinHandle<()>>,
+    store: Arc<PgStore>,
     temporary: Option<tempfile::TempDir>,
 }
 
+enum Mode {
+    Text(Option<Arc<dyn TextModels>>, Option<Arc<dyn MediaStore>>),
+    Runtime(Arc<dyn ModelRuntime>, Arc<dyn ModelMedia>, Policy),
+}
+
 impl Daemon {
+    /// Start the full service with native indexes and persistent originals.
+    pub async fn production_with_runtime(
+        database: &str,
+        models: Arc<dyn ModelRuntime>,
+        media: Arc<dyn ModelMedia>,
+        chunks: Chunking,
+        policy: Policy,
+    ) -> anyhow::Result<Self> {
+        let store = PgStore::production(database, models.model_id()).await?;
+        Self::serve(store, chunks, Mode::Runtime(models, media, policy)).await
+    }
+
+    /// Exercise the same worker on a private, exact-search PostgreSQL database.
+    pub async fn with_runtime(
+        database: &str,
+        models: Arc<dyn ModelRuntime>,
+        media: Arc<dyn ModelMedia>,
+        chunks: Chunking,
+        policy: Policy,
+    ) -> anyhow::Result<Self> {
+        Self::serve(
+            PgStore::connect(database).await?,
+            chunks,
+            Mode::Runtime(models, media, policy),
+        )
+        .await
+    }
+
     /// Start on an available loopback port using a private PostgreSQL database.
     pub async fn start(database: &str) -> anyhow::Result<Self> {
         Self::with_models(database, None).await
@@ -295,9 +348,8 @@ impl Daemon {
     ) -> anyhow::Result<Self> {
         Self::serve(
             PgStore::connect(database).await?,
-            models,
             Chunking::default(),
-            None,
+            Mode::Text(models, None),
         )
         .await
     }
@@ -309,29 +361,24 @@ impl Daemon {
         chunking: Chunking,
     ) -> anyhow::Result<Self> {
         let store = PgStore::production(database, models.model_id()).await?;
-        Self::serve(store, Some(models), chunking, None).await
+        Self::serve(store, chunking, Mode::Text(Some(models), None)).await
     }
 
     /// Run the model-free daemon with a caller-owned persistent media store.
     pub async fn with_media(database: &str, media: Arc<dyn MediaStore>) -> anyhow::Result<Self> {
         Self::serve(
             PgStore::connect(database).await?,
-            None,
             Chunking::default(),
-            Some(media),
+            Mode::Text(None, Some(media)),
         )
         .await
     }
 
-    async fn serve(
-        store: PgStore,
-        models: Option<Arc<dyn TextModels>>,
-        chunking: Chunking,
-        media: Option<Arc<dyn MediaStore>>,
-    ) -> anyhow::Result<Self> {
-        let (media, temporary) = match media {
-            Some(media) => (media, None),
-            None => {
+    async fn serve(store: PgStore, chunking: Chunking, mode: Mode) -> anyhow::Result<Self> {
+        let (media, temporary): (Arc<dyn MediaStore>, _) = match &mode {
+            Mode::Text(_, Some(media)) => (media.clone(), None),
+            Mode::Runtime(_, media, _) => (media.clone(), None),
+            Mode::Text(_, None) => {
                 tokio::task::spawn_blocking(|| -> std::io::Result<_> {
                     let directory = tempfile::tempdir()?;
                     let store = LocalMedia::open(directory.path(), StorageLimits::default())?;
@@ -342,10 +389,32 @@ impl Daemon {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
-        let board = Arc::new(Blackboard::default());
-        let (memory, worker) =
-            Memory::with_chunking(board.clone(), Arc::new(store), models, chunking);
+        let store = Arc::new(store);
+        let (board, memory, consolidation, workers) = match mode {
+            Mode::Text(models, _) => {
+                let board = Arc::new(Blackboard::default());
+                let (memory, writer) =
+                    Memory::with_chunking(board.clone(), store.clone(), models, chunking);
+                (board, memory, None, vec![writer])
+            }
+            Mode::Runtime(models, originals, policy) => {
+                let (board, wakes) = Blackboard::with_consolidation(Default::default(), policy);
+                let board = Arc::new(board);
+                let (memory, writer) =
+                    Memory::with_runtime(board.clone(), store.clone(), models.clone(), chunking);
+                let (worker, scanner) = ConsolidationWorker::start(
+                    board.clone(),
+                    wakes,
+                    store.clone(),
+                    models,
+                    originals,
+                    chunking,
+                );
+                (board, memory, Some(worker), vec![writer, scanner])
+            }
+        };
         let tools = Tools {
+            consolidation,
             media,
             board: board.clone(),
             memory: Arc::new(memory),
@@ -371,16 +440,34 @@ impl Daemon {
             url,
             stop,
             server,
-            worker,
+            workers,
+            store,
             temporary,
         })
     }
 
     /// Close the listener and drain accepted writes before restarting.
-    pub async fn stop(self) -> anyhow::Result<()> {
+    pub async fn stop(mut self) -> anyhow::Result<()> {
+        use tokio::time::timeout;
         let _ = self.stop.send(());
-        self.server.await??;
-        self.worker.await?;
+        let drain = timeout(Duration::from_secs(5), async {
+            (&mut self.server).await??;
+            for worker in &mut self.workers {
+                worker.await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        if !matches!(drain, Ok(Ok(()))) {
+            self.server.abort();
+            for worker in self.workers {
+                worker.abort();
+            }
+            timeout(Duration::from_secs(2), self.store.cancel_pending()).await??;
+            if let Ok(error) = drain {
+                error?;
+            }
+        }
         if let Some(directory) = self.temporary {
             tokio::task::spawn_blocking(move || directory.close()).await??;
         }

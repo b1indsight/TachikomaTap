@@ -2,7 +2,11 @@
 
 mod chunk;
 pub use chunk::Chunking;
+mod inference;
 mod ingest;
+use inference::Inference;
+mod consolidation;
+pub use consolidation::{ConsolidationWorker, FlushReceipt};
 mod retrieve;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
@@ -24,7 +28,7 @@ pub enum MemoryError {
 pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
-    models: Option<Arc<dyn TextModels>>,
+    models: Option<Inference>,
     queue: mpsc::Sender<(Uuid, Save)>,
 }
 
@@ -45,13 +49,43 @@ impl Memory {
         models: Option<Arc<dyn TextModels>>,
         chunking: Chunking,
     ) -> (Self, JoinHandle<()>) {
+        Self::start_writer(board, store, models.map(Inference::Text), chunking)
+    }
+
+    /// Share the scheduler used by consolidation with interactive and direct calls.
+    pub fn with_runtime(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Arc<dyn tachikoma_core::models::ModelRuntime>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        Self::start_writer(board, store, Some(Inference::Runtime(models)), chunking)
+    }
+
+    fn start_writer(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Option<Inference>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
         let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
         let writer = store.clone();
         let encoder = models.clone();
         let worker = tokio::spawn(async move {
             while let Some((id, request)) = jobs.recv().await {
-                if let Err(error) =
-                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request, chunking).await
+                if let Err(error) = async {
+                    writer.begin(id).await?;
+                    ingest::ingest(
+                        writer.as_ref(),
+                        encoder.as_ref(),
+                        id,
+                        request,
+                        chunking,
+                        tachikoma_core::models::DocumentSource::DirectSave,
+                    )
+                    .await
+                }
+                .await
                 {
                     if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
                         eprintln!("Cannot mark {id} failed: {write_error:#}");

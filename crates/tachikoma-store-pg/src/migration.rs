@@ -50,7 +50,7 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         .await?;
     let version: i32 = row.get(0);
     ensure!(
-        (0..=3).contains(&version),
+        (0..=4).contains(&version),
         "Unsupported memory schema version {version}"
     );
     let checkpoint = row.get::<_, Option<&str>>(1);
@@ -71,6 +71,9 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         tx.batch_execute(include_str!("v3.sql")).await?;
         retokenize(tx).await?;
     }
+    if version < 4 {
+        tx.batch_execute(include_str!("v4.sql")).await?;
+    }
     if let Some(model) = model {
         tx.batch_execute("SET search_path TO shakespeare_demo, public")
             .await?;
@@ -85,8 +88,8 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     }
     // A second production connection must not fail another worker's queue.
     tx.execute(
-        "UPDATE jobs SET status='failed', error='daemon restarted during ingestion'
-                WHERE status IN ('queued','running') AND NOT EXISTS (
+        "UPDATE jobs SET status='failed', retry_at=NULL, error='daemon restarted during ingestion'
+                WHERE status IN ('queued','running','retry_pending') AND NOT EXISTS (
                   SELECT FROM pg_stat_activity WHERE pid=owner_pid AND backend_start=owner_start)",
         &[],
     )

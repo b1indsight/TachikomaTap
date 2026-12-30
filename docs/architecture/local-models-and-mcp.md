@@ -182,7 +182,26 @@ Python exceptions during inference stay `Inference`. Callers own backoff and ret
 | `memory_save` | Directly ingest a text or multimodal document | `namespace`, `source_id`, `title`, `agent_id`, `content`, `attachments[]?`, `tags[]?`, `metadata?`, `valid_from?` | `job_id`, `document_id`, `status` |
 | `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
 | `memory_delete` | Remove a long-term document and its chunks | `namespace`, `document_id?`, `source_id?` | `deleted_documents`, `deleted_chunks` |
-| `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `error?` |
+| `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `retry_at?`, `error?`, `sources?` |
+
+**[Consolidation](memory-and-rag.md#backpressure-and-failure-handling).**
+A true `consolidation_scheduled` means the board signalled a scheduler
+check. Thresholds determine when a job is actually created. Only the two
+runtime constructors enable this. Passive profiles return false and reject
+flush with `CONSOLIDATION_DISABLED`. Flush accepts a nonblank namespace and
+session and optional exact topic names. Omit topics to select all eligible
+revisions. An empty array selects none. An empty capture returns
+`{"job_id":null,"entries_captured":0}`. Capacity is checked before selection.
+A successful nonempty capture returns after PostgreSQL reserves the job.
+Use its UUID to poll. The job kind is `blackboard_consolidate` or
+`direct_ingest`. Summary hits carry the original descriptors in
+`metadata.sources.entries[].attachments`. Direct multimodal save and query
+and the separate media index are still planned.
+
+Shutdown closes the listener and allows five seconds for HTTP and both
+workers to drain. On timeout MCP aborts the tasks and allows two seconds
+to fail outstanding jobs on the same PostgreSQL backend. If cleanup fails,
+stop returns an error. Startup checks owner liveness again.
 
 **[Live text sync](../feature-walkthroughs/blackboard-sync.md).** Omitted tags default to an empty list. Sync combines exact topic equality with all requested tags, case-sensitively. A positive limit defaults to 100. If further matches exist, resume after the last returned entry. Otherwise `next_cursor` covers the session through all skipped entries, including on an empty page. For conditional writes, use the version returned for that entry. Versions can skip numbers and are unique within a session until restart. Delete without a version is unconditional. Missing notes have version zero and return `deleted: false` on an unconditional delete. Blank fields or tags, TTL outside the [board limits](memory-and-rag.md#eviction-and-attachment-bounds) and oversized notes return `INVALID_INPUT`.
 

@@ -1,17 +1,8 @@
+use super::Inference;
 use anyhow::{Result, ensure};
-use std::sync::Arc;
-use tachikoma_core::{LongTermStore, Passage, Save, TextModels, passage_tokens};
+use tachikoma_core::models::DocumentSource;
+use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
 use uuid::Uuid;
-
-/// Verify dimension, finiteness and unit norm before committing or scoring.
-pub fn validate(vector: &[f32]) -> Result<()> {
-    let norm: f32 = vector.iter().map(|v| v * v).sum();
-    ensure!(
-        vector.len() == 768 && (norm - 1.0).abs() < 1e-3,
-        "Expected a normalized 768-dimensional vector"
-    );
-    Ok(())
-}
 
 fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
     let mut start = 0;
@@ -89,33 +80,25 @@ fn split(request: &mut Save, config: super::Chunking) -> Result<Vec<Passage>> {
 /// All model work precedes replacement, so failures leave the previous document intact.
 pub async fn ingest(
     store: &dyn LongTermStore,
-    models: Option<Arc<dyn TextModels>>,
+    models: Option<&Inference>,
     id: Uuid,
     mut request: Save,
     config: super::Chunking,
+    source: DocumentSource,
 ) -> Result<()> {
-    store.begin(id).await?;
     let mut passages = split(&mut request, config)?;
-    let model = models.as_ref().map(|m| m.model_id());
     if let Some(models) = models {
-        passages = tokio::task::spawn_blocking(move || -> Result<_> {
-            let vectors = models.documents(
-                passages
-                    .iter()
-                    .map(|p| (p.heading_path.as_str(), p.content.as_str()))
-                    .collect(),
-            )?;
-            ensure!(
-                passages.len() == vectors.len(),
-                "Incomplete embedding batch"
-            );
-            for (passage, vector) in passages.iter_mut().zip(vectors) {
-                validate(&vector)?;
-                passage.vector = Some(vector);
+        let encode = models.encode(passages, source);
+        passages = match source {
+            DocumentSource::DirectSave => encode.await?,
+            DocumentSource::Consolidation => {
+                tokio::time::timeout(super::inference::BACKGROUND_TIMEOUT, encode)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Summary embedding timed out"))??
             }
-            Ok(passages)
-        })
-        .await??;
+        };
     }
-    store.commit(id, request, passages, model).await
+    store
+        .commit(id, request, passages, models.map(Inference::model_id))
+        .await
 }

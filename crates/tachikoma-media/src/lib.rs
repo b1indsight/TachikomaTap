@@ -208,3 +208,21 @@ impl MediaStore for LocalMedia {
         .await
     }
 }
+
+#[async_trait]
+impl tachikoma_core::media::ModelMedia for LocalMedia {
+    async fn resolve(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+    ) -> Result<tachikoma_core::models::ModalityPart> {
+        let bytes = self.read(namespace, attachment, MAX_BLOB_BYTES).await?;
+        let mime = attachment.mime_type();
+        let permit = self.permit()?;
+        blocking(move || {
+            let _permit = permit;
+            formats::model_part(mime, bytes)
+        })
+        .await
+    }
+}

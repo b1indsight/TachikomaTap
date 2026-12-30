@@ -208,6 +208,7 @@ pub struct Block {
 /// Document attributes kept separate from caller-controlled passage metadata.
 #[derive(Serialize)]
 pub struct Provenance {
+    pub source_kind: String,
     pub parent_order: i32,
     pub start_byte: Option<i64>,
     pub end_byte: Option<i64>,
@@ -241,6 +242,10 @@ pub struct JobRequest {
 
 #[derive(Serialize)]
 pub struct Job {
+    pub job_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Value>,
+    pub retry_at: Option<DateTime<Utc>>,
     pub job_id: Uuid,
     pub document_id: Uuid,
     pub status: String,
@@ -312,6 +317,16 @@ pub enum Search<'a> {
 #[async_trait]
 pub trait LongTermStore: Send + Sync {
     async fn enqueue(&self, request: &Save) -> anyhow::Result<Job>;
+    /// Reserve a scoped summary and record its immutable source revisions.
+    async fn enqueue_summary(
+        &self,
+        namespace: &str,
+        source_id: &str,
+        sources: &Value,
+    ) -> anyhow::Result<Job>;
+    /// Schedule a new attempt only while the current attempt is running.
+    async fn retry(&self, id: Uuid, reason: &str, delay: std::time::Duration)
+    -> anyhow::Result<()>;
     async fn begin(&self, id: Uuid) -> anyhow::Result<()>;
     async fn commit(
         &self,
