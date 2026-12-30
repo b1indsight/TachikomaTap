@@ -168,6 +168,14 @@ allows the save. If a deadline passes after admission or the generated
 captions exhaust the preparation budget, the job reports the failure.
 The previously committed revision stays searchable.
 
+The [concurrent save tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/blocked_save.rs)
+pause the first caption of a two-image job and hold two other saves at the
+PostgreSQL interval check. Resume the caption while both checks still wait.
+Expect the original job to succeed in one attempt with three embeddings.
+Both media permits should be available before the database waits end.
+An adapter panic during validation or publication returns `STORAGE_ERROR`
+without an embedding stage or job receipt. A subsequent save can proceed.
+
 Restart with the same database, model ID and blob root. The media child
 and URI remain available. Replace the source without attachments or delete
 it to remove that hit. Shared references survive. See the [retention rules](../architecture/memory-and-rag.md#durable-media-and-resource-lifetime)

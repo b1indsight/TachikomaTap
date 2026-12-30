@@ -260,11 +260,20 @@ shorter configured limits.
 The [direct worker](../../crates/tachikoma-rag/src/direct.rs) owns reservations,
 ordered ingestion and reconciliation. After basic field checks, `Memory`
 asks the queue for an admission handle backed by one of 16 write slots.
-Saturation rejects the save before any file work. Validation and layout run
-on a blocking worker. The media adapter checks each original's encoder
-budget once and retains the immutable batch and media permit for publication.
-The queue handle stays with the blocking work through cancellation, including
-during publication. A failed check releases the handle without creating a job.
+Saturation rejects the save before any file work. Attachment saves check the
+text layout on a blocking worker, then ask PostgreSQL to check any bounded
+validity interval. Neither step holds a media permit. This leaves both
+media workers available to resolve originals for previously accepted jobs.
+
+After the database check releases the connection, a blocking worker validates
+and publishes the attachments in one operation. The adapter checks each
+original's encoder budget once and retains the immutable batch and media
+permit through publication. Each blocking operation owns the queue handle
+until it exits, even after caller cancellation. A failed check releases the
+handle without creating a job. A blocking worker failure returns
+`STORAGE_ERROR` without forwarding the panic payload to MCP. The host's
+Rust panic hook runs before the task join and may write to stderr.
+Adapters should keep sensitive data out of panic messages.
 
 Only the queue can consume the handle to submit a reservation. After handoff
 the worker reserves the document by namespace and source and completes the

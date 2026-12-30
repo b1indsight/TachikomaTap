@@ -121,10 +121,10 @@ impl Memory {
     }
 
     /// Hold one writer slot from admission through durable reservation.
-    pub async fn save(&self, mut request: Save) -> Result<Job, MemoryError> {
+    pub async fn save(&self, request: Save) -> Result<Job, MemoryError> {
         validation::document(&request)?;
         let admission = self.queue.admit()?;
-        let (admission, request, batch) = if request.attachments.is_empty() {
+        let (admission, request, media) = if request.attachments.is_empty() {
             (admission, request, None)
         } else {
             let Some(Inference::Runtime(_, Some(media))) = self.models.as_ref() else {
@@ -132,16 +132,10 @@ impl Memory {
                     "Attachments require a full local runtime",
                 ));
             };
-            let media = media.clone();
             let config = self.chunking;
-            let (admission, (request, batch)) = admission
+            let (admission, request) = admission
                 .blocking(&self.blocking, move || {
-                    let inputs = std::mem::take(&mut request.attachments);
-                    let count = inputs.len();
-                    let batch = media
-                        .validate_documents(&request.namespace, inputs)
-                        .map_err(MemoryError::Media)?;
-                    ingest::preflight(&request, config, count).map_err(|error| {
+                    ingest::preflight(&request, config).map_err(|error| {
                         // Expose only literal layout diagnostics, never input or adapter data.
                         MemoryError::InvalidInput(
                             error
@@ -150,16 +144,16 @@ impl Memory {
                                 .unwrap_or("Invalid document layout"),
                         )
                     })?;
-                    Ok((request, batch))
+                    Ok(request)
                 })
                 .await?;
-            (admission, request, Some(batch))
+            (admission, request, Some(media.clone()))
         };
 
         // The database clock can differ from this process's. Preserve the
         // text-only default-start contract, which checks at commit.
         if let Some(end) = request.valid_until
-            && (batch.is_some() || request.valid_from.is_some())
+            && (media.is_some() || request.valid_from.is_some())
             && !self
                 .store
                 .valid_interval(request.valid_from, end)
@@ -168,19 +162,29 @@ impl Memory {
         {
             return Err(MemoryError::InvalidInput("Invalid validity interval"));
         }
-        let (admission, originals) = match batch {
-            Some(batch) => {
+
+        // Keep scarce media workers available to accepted jobs while layout
+        // and the database clock check run. Only the writer slot spans both.
+        let mut document = ingest::Document {
+            request,
+            originals: vec![],
+        };
+        let (admission, document) = match media {
+            Some(media) => {
                 admission
                     .blocking(&self.blocking, move || {
-                        batch.publish_documents().map_err(MemoryError::Media)
+                        let inputs = std::mem::take(&mut document.request.attachments);
+                        document.originals = media
+                            .validate_documents(&document.request.namespace, inputs)
+                            .and_then(|batch| batch.publish_documents())
+                            .map_err(MemoryError::Media)?;
+                        Ok(document)
                     })
                     .await?
             }
-            None => (admission, vec![]),
+            None => (admission, document),
         };
-        admission
-            .submit(ingest::Document { request, originals })
-            .await
+        admission.submit(document).await
     }
 
     /// Fail closed on missing, ambiguous or empty deletion selectors.

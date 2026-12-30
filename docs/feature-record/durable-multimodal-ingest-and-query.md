@@ -46,11 +46,17 @@ Core defines wire inputs, validated handles, media limits and typed passage
 evidence. MCP wires the same media adapter and scheduled runtime into direct
 and consolidation flows. The adapter owns bounded decoding, verification and
 namespace-scoped publication. Storage-only adapters can publish validated
-originals without model operations. Model-aware adapters apply the stricter
-inference limits to new requests and reopened originals. A checked document
-batch retains its originals until publication or drop. Query originals
-stay transient. Captioning and embedding share immutable buffers that retain query admission until
-the last owner releases them.
+originals without model operations. New saves check each original against
+the model budget. Transient queries check all originals together. Both paths
+apply these checks to inline bytes and local URIs. A checked document batch
+retains its originals until publication or drop. Captioning and embedding
+share immutable query buffers until the last owner releases them.
+
+When a worker reopens a stored handle, the resolver verifies the original
+and reapplies the PNG metadata ceiling. It parses WAV and Y4M under the
+storage limits and converts them to PCM and RGB. The runtime enforces the
+narrower audio, video and aggregate input limits on the resulting buffers.
+See the [attachment contract](../architecture/local-models-and-mcp.md#attachment-input-contract).
 
 [RAG](../architecture/memory-and-rag.md) preserves text chunking, adds one
 separate parent and child per original and calls the runtime for unprefixed

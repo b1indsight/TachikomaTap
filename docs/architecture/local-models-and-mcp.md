@@ -276,8 +276,9 @@ parameters and PostgreSQL clock as replacement. The driver converts each
 instant to whole microseconds relative to 2000-01-01 UTC. Two endpoints
 that coincide at this precision fail the strict comparison. Omitting the
 end skips the interval query. The statement releases the connection before
-blob publication. PostgreSQL checks the actual recording time again at
-commit, so a deadline can still expire during inference. Validity is provenance
+media validation acquires a worker permit. PostgreSQL checks the actual
+recording time again at commit, so a deadline can still expire during
+attachment processing or inference. Validity is provenance
 for future temporal retrieval and does not exclude results. Long-term hits expose
 `agent_id`, `source`, `tags`, validity and `recorded_at` separately from
 merged document and passage metadata. They also report parent ID, parent
@@ -317,12 +318,13 @@ axis and 8,388,608 pixels per image or frame.
 | `audio/wav` | Little-endian RIFF WAVE with 16-byte PCM fmt, 16-bit mono or stereo at 8–96 kHz, optional LIST/JUNK and one final data chunk, up to 330 seconds |
 | `video/x-yuv4mpeg` | YUV4MPEG2 with W, H, F and Ip in order, even dimensions, 1–120 fps, at most one positive pixel aspect ratio or `A0:0` for unknown, C420, C420jpeg or C420mpeg2, plain FRAME lines, at most 120 frames. Optional `XCOLORRANGE=FULL` or `XCOLORRANGE=LIMITED` once, default limited. Reject conflicting or unknown range declarations. |
 
-For direct ingestion and search the adapter checks the runtime budget
-before publication, job creation, PCM/RGB conversion or inference. Each
-document attachment is encoded separately. Query attachments share one
-input with up to 16 MiB of encoded image bytes and MIME strings, decoded
-f32 PCM and RGB frames combined. Still images share 16 million pixels and
-1 MiB of PNG ancillary data including inflated profiles and text.
+For `memory_save` and `memory_query`, the adapter checks inline bytes and
+reused local URIs against the same model limits before publication, job
+creation, PCM/RGB conversion or inference. Each saved original has its own
+encoder request. Query attachments share one budget. Each request allows
+up to 16 MiB of encoded image bytes and MIME strings, decoded f32 PCM and
+RGB frames combined. Still images share 16 million pixels and 1 MiB of
+PNG ancillary data including inflated profiles and text.
 [PNG preflight](../../crates/tachikoma-media/src/png_metadata.rs) scans through
 IEND before pixel decoding, checks CRCs and keyword separators, and bounds
 zlib output by the remaining allowance plus one detection byte. The
@@ -333,15 +335,25 @@ Passive imports and blackboard puts use the same streaming checks with a
 64 MiB metadata ceiling per PNG, matching the adapter's decoder allowance.
 They can retain a valid PNG whose metadata exceeds the model limit.
 Reattaching a local URI repeats the checks for the receiving operation.
-A durable save or query over 1 MiB returns `MEDIA_PAYLOAD_TOO_LARGE`
-with limit `png_metadata`. Malformed chunks return `UNSUPPORTED_MEDIA_FORMAT`.
-Summary workers also apply the model ceiling when resolving a live handle.
+Exceeding the 1 MiB PNG metadata budget on a durable save or query returns
+`MEDIA_PAYLOAD_TOO_LARGE` with limit `png_metadata`. Malformed chunks return
+`UNSUPPORTED_MEDIA_FORMAT`.
 
-Audio must be 16–48 kHz and 10 ms to 30 s per clip, up to 60 s combined. Video
-must be at least 8 by 8 and yield at most 32 sampled frames combined.
-The runtime checks actual allocation capacities and processor context again.
-A format error or exceeded limit rejects the entire batch, including valid
-items before the offending one.
+For model input, audio must be 16–48 kHz and 10 ms to 30 s per clip, up to
+60 s combined. Video must be at least 8 by 8 and yield at most 32 sampled
+frames combined. Failure of a format or budget check rejects the entire
+input batch.
+
+**Resolving an existing handle.** Direct ingestion and summary workers use
+`LocalMedia::resolve` to check the namespace, digest and length of a stored
+original. The resolver validates still images again, including the 1 MiB
+PNG metadata ceiling. It parses WAV and Y4M using the storage profiles above
+and converts their payloads to PCM and RGB. A storage-valid 4 by 2 clip can
+therefore resolve successfully. The [runtime](../../crates/tachikoma-models/src/full/input.rs)
+rejects that clip at admission. It independently checks audio rate and
+duration, video geometry and frame counts, and actual buffer capacities.
+The model worker also enforces the image budgets and processor context.
+A live attachment can pass storage validation and still fail consolidation.
 
 A save containing U+0000 in a document field, tag, span heading or nested
 metadata key or value returns `INVALID_INPUT` before publishing any original

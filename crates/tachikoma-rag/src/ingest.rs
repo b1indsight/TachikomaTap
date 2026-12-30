@@ -6,11 +6,11 @@ use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
 
 /// Check input-derived costs before publishing originals. The worker repeats
 /// the layout pass so the queue holds neither passage data nor token buffers.
-pub(super) fn preflight(request: &Save, config: super::Chunking, attachments: usize) -> Result<()> {
+pub(super) fn preflight(request: &Save, config: super::Chunking) -> Result<()> {
     let mut budget = Budget::for_runtime(request)?;
     // Even the shortest valid caption needs one byte. The worker charges
     // actual lengths against its own budget when each description arrives.
-    for _ in 0..attachments {
+    for _ in &request.attachments {
         budget.media(&request.title, 1)?;
     }
     if request.spans.is_empty() {

@@ -1,5 +1,6 @@
 //! Direct ingestion and query acceptance through independent HTTP clients.
 mod admission;
+mod blocked_save;
 mod query;
 
 use super::{Client, Cluster, Daemon, consolidation_tests::manual};

@@ -146,7 +146,8 @@ impl Admission {
             Ok((self, work()?))
         })
         .await
-        .map_err(|error| MemoryError::Inference(error.into()))?
+        // A JoinError can carry the adapter's panic payload.
+        .map_err(|_| MemoryError::Store(anyhow::anyhow!("Document preparation worker failed")))?
     }
 
     /// After this handoff the worker finishes even if the reply is dropped.
