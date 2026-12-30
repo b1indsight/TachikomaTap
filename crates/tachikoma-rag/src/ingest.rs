@@ -4,49 +4,68 @@ use tachikoma_core::Attempt;
 use tachikoma_core::models::DocumentSource;
 use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
 
-fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Result<Vec<Passage>> {
-    let mut start = 0;
-    if request.spans.is_empty() {
-        return config.split(request, budget);
+/// Check input-derived costs before publishing originals. The worker repeats
+/// the layout pass so the queue holds neither passage data nor token buffers.
+pub(super) fn preflight(request: &Save, config: super::Chunking) -> Result<()> {
+    let mut budget = Budget::new(request)?;
+    // Even the shortest valid caption needs one byte. The worker charges
+    // actual lengths against its own budget when each description arrives.
+    for _ in &request.attachments {
+        budget.media(&request.title, 1)?;
     }
-    // Check every explicit child before cloning the shared fallback title.
+    if request.spans.is_empty() {
+        config.preflight(request, &mut budget)
+    } else {
+        check_spans(request, &mut budget)
+    }
+}
+
+fn check_spans(request: &Save, budget: &mut Budget) -> Result<()> {
+    let mut start = 0;
+    let mut previous = None::<&str>;
     for span in &request.spans {
         let text = request
             .content
             .get(start..span.end)
             .ok_or_else(|| anyhow::anyhow!("Invalid speech boundary"))?;
-        budget.charge(
-            span.heading_path.as_deref().unwrap_or(&request.title),
-            &request.title,
-            text.len(),
-        )?;
-        start = span.end + 1;
-    }
-    let mut passages: Vec<Passage> = Vec::with_capacity(request.spans.len());
-    start = 0;
-    for span in request.spans.drain(..) {
-        let text = &request.content[start..span.end];
+        let heading = span.heading_path.as_deref().unwrap_or(&request.title);
+        budget.charge(heading, &request.title, text.len())?;
         ensure!(!text.trim().is_empty(), "Empty passage");
         ensure!(
             span.end == request.content.len() || request.content.as_bytes()[span.end] == b'\n',
             "Expected newline between passages"
         );
-
-        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
-        ensure!(!heading_path.trim().is_empty(), "Empty heading path");
+        ensure!(!heading.trim().is_empty(), "Empty heading path");
         if span.overlap_prefix_len > 0 {
-            let end = text
+            let (end, _) = text
                 .char_indices()
                 .nth(span.overlap_prefix_len)
-                .map(|(offset, _)| offset)
                 .ok_or_else(|| anyhow::anyhow!("Overlap must leave new text"))?;
             ensure!(
-                passages
-                    .last()
-                    .is_some_and(|p| p.content.ends_with(&text[..end])),
+                previous.is_some_and(|last| last.ends_with(&text[..end])),
                 "Overlap must match the previous passage"
             );
         }
+        previous = Some(text);
+        start = span.end + 1;
+    }
+    ensure!(
+        start == request.content.len() + 1,
+        "Unindexed trailing text"
+    );
+    Ok(())
+}
+
+fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Result<Vec<Passage>> {
+    if request.spans.is_empty() {
+        return config.split(request, budget);
+    }
+    check_spans(request, budget)?;
+    let mut passages = Vec::with_capacity(request.spans.len());
+    let mut start = 0;
+    for span in request.spans.drain(..) {
+        let text = &request.content[start..span.end];
+        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
         let tokens = passage_tokens(&heading_path, text);
         passages.push(Passage {
             original: None,
@@ -70,10 +89,6 @@ fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Re
         });
         start = span.end + 1;
     }
-    ensure!(
-        start == request.content.len() + 1,
-        "Unindexed trailing text"
-    );
     Ok(passages)
 }
 

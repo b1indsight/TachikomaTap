@@ -87,14 +87,32 @@ async fn local_packages_multimodal() -> Result<()> {
             > 0.99
     );
     assert!(result["trace"]["design:2"]["rerank_score"].is_null());
-    let mut clip = b"YUV4MPEG2 W96 H96 F5:2 Ip C420jpeg\n".to_vec();
-    for gray in [64, 96, 128, 160] {
+    // A red square moves across a white background. Write planar
+    // limited-range BT.601 samples with one chroma pair per 2x2 pixels.
+    let mut clip = b"YUV4MPEG2 W160 H96 F1:1 Ip C420jpeg\n".to_vec();
+    for x in [8, 40, 72, 104] {
         clip.extend(b"FRAME\n");
-        clip.extend([gray; 96 * 96]);
-        clip.extend([128; 96 * 48]);
+        for (scale, red, white) in [(1, 81, 235), (2, 90, 128), (2, 240, 128)] {
+            for row in 0..96 / scale {
+                for col in 0..160 / scale {
+                    let square =
+                        (24..72).contains(&(row * scale)) && (x..x + 48).contains(&(col * scale));
+                    clip.push(if square { red } else { white });
+                }
+            }
+        }
+    }
+    // Silence can produce an empty description. Use four 1 kHz test
+    // pulses separated by a quarter second of silence.
+    let mut recording = wav(32_000);
+    for (i, sample) in recording[44..].chunks_exact_mut(2).enumerate() {
+        if i % 8000 < 4000 {
+            let phase = std::f32::consts::TAU * (i % 16) as f32 / 16.;
+            sample.copy_from_slice(&((phase.sin() * 12000.) as i16).to_le_bytes());
+        }
     }
     for (kind, item) in [
-        ("audio", import(&media, "audio/wav", wav(16000)).await),
+        ("audio", import(&media, "audio/wav", recording).await),
         ("video", import(&media, "video/x-yuv4mpeg", clip).await),
     ] {
         let hits = reader.call("memory_query", native(kind, &item)).await?;
@@ -104,6 +122,38 @@ async fn local_packages_multimodal() -> Result<()> {
             "non_text_query_without_text_surrogate"
         );
         assert!(hits["trace"]["design:2"]["vector_score"].is_number());
+
+        let mut document = save(vec![item.clone()]);
+        document["source_id"] = json!(kind);
+        eprintln!("Saving {kind} through the installed runtime");
+        let receipt = writer.save_document(document).await?;
+        let id = format!("{kind}:2");
+        assert_eq!(receipt["passage_ids"], json!([format!("{kind}:1"), id]));
+        assert_eq!(receipt["embedding_count"], 2);
+        let mut q = native(kind, &item);
+        q["filters"]["source_id"] = json!(kind);
+        let stored = reader.call("memory_query", q).await?;
+        assert_eq!(stored["degraded"], false);
+        assert!(stored["trace"][&id]["vector_score"].as_f64().unwrap() > 0.99);
+        let block = stored["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["passage_id"] == id)
+            .unwrap();
+        assert_eq!(block["modality"], kind);
+        let caption = block["media_caption"].as_str().unwrap();
+        eprintln!("{kind} caption: {caption}");
+        assert!(!caption.trim().is_empty());
+        assert_eq!(block["content"], caption);
+        let attachments = stored["media_attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 1);
+        let reference = &attachments[0];
+        assert_eq!(reference["passage_id"], id);
+        assert_eq!(reference["doc_id"], receipt["document_id"]);
+        assert_eq!(reference["asset_id"], block["asset_id"]);
+        assert_eq!(reference["mime_type"], item["mime_type"]);
+        assert_eq!(reference["uri"], item["uri"]);
     }
     reader.close().await?;
     writer.close().await?;

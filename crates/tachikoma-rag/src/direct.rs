@@ -3,7 +3,7 @@ use super::{Chunking, Inference, MemoryError, ingest, jobs};
 use futures_util::{FutureExt, StreamExt, stream};
 use std::{panic::AssertUnwindSafe, sync::Arc};
 use tachikoma_core::{
-    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, media::ValidatedBatch,
+    Attempt, Job, LongTermStore, Save, consolidation::RejectedSource, media::ModelBatch,
     models::DocumentSource,
 };
 use tokio::{
@@ -114,7 +114,7 @@ impl Queue {
     pub async fn save(
         &self,
         request: Save,
-        batch: Option<Box<dyn ValidatedBatch>>,
+        batch: Option<Box<dyn ModelBatch>>,
     ) -> Result<Job, MemoryError> {
         // Every reservation owns a write slot before it reaches the database.
         let slot = self

@@ -256,8 +256,12 @@ holders have released the model.
 
 [Indexed memory](../feature-walkthroughs/postgres-memory.md) accepts optional
 `tags`, `valid_from` and `valid_until` on `memory_save`. Times are RFC 3339.
-The start defaults to recording time. Validity is provenance for future
-temporal retrieval and does not exclude results. Long-term hits expose
+The start defaults to recording time. An explicit start must precede the
+end, including for historical intervals. When a save has attachments but
+no explicit start, an already expired end returns `INVALID_INPUT` before
+publication. PostgreSQL checks the actual recording time at commit, so
+a deadline can still expire while a job is queued. Validity is provenance
+for future temporal retrieval and does not exclude results. Long-term hits expose
 `agent_id`, `source`, `tags`, validity and `recorded_at` separately from
 merged document and passage metadata. They also report parent ID, parent
 order, one-based passage position, byte offsets and overlap length.
@@ -306,8 +310,17 @@ f32 PCM and RGB frames combined. Still images share 16 million pixels and
 IEND before pixel decoding, checks CRCs and keyword separators, and bounds
 zlib output by the remaining allowance plus one detection byte. The
 [shared fixtures](../../fixtures/png-metadata.json) exercise both the adapter
-and the independent model decoder. Audio
-must be 16–48 kHz and 10 ms to 30 s per clip, up to 60 s combined. Video
+and the independent model decoder.
+
+Passive imports and blackboard puts use the same streaming checks with a
+64 MiB metadata ceiling per PNG, matching the adapter's decoder allowance.
+They can retain a valid PNG whose metadata exceeds the model limit.
+Reattaching a local URI repeats the checks for the receiving operation.
+A durable save or query over 1 MiB returns `MEDIA_PAYLOAD_TOO_LARGE`
+with limit `png_metadata`. Malformed chunks return `UNSUPPORTED_MEDIA_FORMAT`.
+Summary workers also apply the model ceiling when resolving a live handle.
+
+Audio must be 16–48 kHz and 10 ms to 30 s per clip, up to 60 s combined. Video
 must be at least 8 by 8 and yield at most 32 sampled frames combined.
 The runtime checks actual allocation capacities and processor context again.
 A format error or exceeded limit rejects the entire batch, including valid
@@ -315,7 +328,12 @@ items before the offending one.
 
 A save containing U+0000 in a document field, tag, span heading or nested
 metadata key or value returns `INVALID_INPUT` before publishing any original
-or reserving a job.
+or reserving a job. The [shared query entry point](../../crates/tachikoma-rag/src/validation.rs)
+returns `INVALID_INPUT` for blank namespaces, zero `top_k` or U+0000 in
+namespace, session ID, query text, source ID, tags or nested filter metadata.
+These checks precede attachment processing, captioning and encoding, including
+on text and metadata-only calls. Incompatible routes still return
+`INVALID_QUERY_ROUTING` and database failures return `STORAGE_ERROR`.
 
 Use `image`, `audio`, `video` or `mixed` for `query_modality`. All inputs
 must match the named kind unless using `mixed`. Supply one to four inputs,

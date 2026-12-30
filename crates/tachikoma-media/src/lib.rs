@@ -10,7 +10,7 @@ use std::{fs::File, io::Read, path::Path, sync::Arc};
 use tachikoma_core::media::{
     Attachment, AttachmentInput, MAX_ATTACHMENTS, MAX_BATCH_BYTES, MAX_BLOB_BYTES, MediaBudget,
     MediaError::{self, Busy, InvalidInput, Storage, Unsupported},
-    MediaStore, Original, ValidatedBatch, ValidatedMedia,
+    MediaStore, ModelBatch, Original, PNG_METADATA_BYTES, ValidatedBatch, ValidatedMedia,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -66,6 +66,17 @@ impl ValidatedBatch for Batch {
         &self.originals
     }
 
+    async fn publish(self: Box<Self>) -> Result<Vec<Attachment>> {
+        blocking(move || {
+            self.publish_all()?;
+            Ok(self.originals.into_iter().map(|m| m.attachment).collect())
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl ModelBatch for Batch {
     async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>> {
         blocking(move || {
             for item in &self.originals {
@@ -101,14 +112,6 @@ impl ValidatedBatch for Batch {
         })
         .await
     }
-
-    async fn publish(self: Box<Self>) -> Result<Vec<Attachment>> {
-        blocking(move || {
-            self.publish_all()?;
-            Ok(self.originals.into_iter().map(|m| m.attachment).collect())
-        })
-        .await
-    }
 }
 
 /// Preflight one complete encoder request before allocating PCM or RGB.
@@ -128,8 +131,13 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| Storage)?
 }
 
-fn checked(namespace: &str, mime: &'static str, data: Vec<u8>) -> Result<ValidatedMedia> {
-    let layout = formats::validate(mime, &data)?;
+fn checked(
+    namespace: &str,
+    mime: &'static str,
+    data: Vec<u8>,
+    png_limit: usize,
+) -> Result<ValidatedMedia> {
+    let layout = formats::validate(mime, &data, png_limit)?;
     let data = data.into_boxed_slice().into_vec();
     let attachment =
         Attachment::validated(namespace, mime, storage::uri(namespace, &data), data.len());
@@ -211,21 +219,24 @@ impl LocalMedia {
         let mime = formats::mime(mime)?;
         let batch = blocking(move || {
             let data = storage::bounded(reader, MAX_BLOB_BYTES)?;
-            batch.originals.push(checked(&batch.namespace, mime, data)?);
+            batch.originals.push(checked(
+                &batch.namespace,
+                mime,
+                data,
+                formats::PNG_DECODE_BYTES,
+            )?);
             Ok(batch)
         })
         .await?;
         Ok(Box::new(batch).publish().await?.remove(0))
     }
-}
 
-#[async_trait]
-impl MediaStore for LocalMedia {
-    async fn validate(
+    async fn validate_batch(
         &self,
         namespace: &str,
         inputs: Vec<AttachmentInput>,
-    ) -> Result<Box<dyn ValidatedBatch>> {
+        png_limit: usize,
+    ) -> Result<Box<Batch>> {
         MediaError::check("attachments", inputs.len(), MAX_ATTACHMENTS)?;
         let mut batch = self.batch(namespace)?;
         blocking(move || {
@@ -261,11 +272,26 @@ impl MediaStore for LocalMedia {
                 };
                 total += data.len();
                 MediaError::check("batch_bytes", total, MAX_BATCH_BYTES)?;
-                batch.originals.push(checked(&batch.namespace, mime, data)?);
+                batch
+                    .originals
+                    .push(checked(&batch.namespace, mime, data, png_limit)?);
             }
-            Ok(Box::new(batch) as Box<dyn ValidatedBatch>)
+            Ok(Box::new(batch))
         })
         .await
+    }
+}
+
+#[async_trait]
+impl MediaStore for LocalMedia {
+    async fn validate(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ValidatedBatch>> {
+        Ok(self
+            .validate_batch(namespace, inputs, formats::PNG_DECODE_BYTES)
+            .await?)
     }
 
     async fn read(
@@ -281,6 +307,16 @@ impl MediaStore for LocalMedia {
 
 #[async_trait]
 impl tachikoma_core::media::ModelMedia for LocalMedia {
+    async fn validate_model(
+        &self,
+        namespace: &str,
+        inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ModelBatch>> {
+        Ok(self
+            .validate_batch(namespace, inputs, PNG_METADATA_BYTES)
+            .await?)
+    }
+
     async fn resolve(
         &self,
         namespace: &str,
@@ -289,7 +325,7 @@ impl tachikoma_core::media::ModelMedia for LocalMedia {
         let mime = formats::mime(attachment.mime_type())?;
         self.with_original(namespace, attachment, MAX_BLOB_BYTES, move |data| {
             if mime.starts_with("image/") {
-                formats::validate(mime, &data)?;
+                formats::validate(mime, &data, PNG_METADATA_BYTES)?;
             }
             formats::validated_part(mime, data.into_boxed_slice().into_vec(), None)
         })

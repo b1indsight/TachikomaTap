@@ -92,11 +92,16 @@ pub struct ValidatedMedia {
 #[async_trait]
 pub trait ValidatedBatch: Send {
     fn originals(&self) -> &[ValidatedMedia];
+    async fn publish(self: Box<Self>) -> Result<Vec<Attachment>, MediaError>;
+}
+
+/// Only a model-aware adapter can produce an inference-ready batch.
+#[async_trait]
+pub trait ModelBatch: ValidatedBatch {
     /// Enforce the model budget per original before publishing the batch.
     async fn publish_documents(self: Box<Self>) -> Result<Vec<Original>, MediaError>;
     /// Check the combined model budget and convert transient query bytes without creating a persistent handle.
     async fn into_query(self: Box<Self>) -> Result<Vec<crate::models::ModalityPart>, MediaError>;
-    async fn publish(self: Box<Self>) -> Result<Vec<Attachment>, MediaError>;
 }
 
 /// Validate the whole batch before publishing any originals. Reads enforce
@@ -119,6 +124,16 @@ pub trait MediaStore: Send + Sync {
 /// Resolve a verified original to the runtime's encoded image, PCM or RGB input.
 #[async_trait]
 pub trait ModelMedia: MediaStore {
+    /// Validate incoming originals under model limits. Adapters that only
+    /// resolve existing references for summaries cannot admit new requests.
+    async fn validate_model(
+        &self,
+        _namespace: &str,
+        _inputs: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ModelBatch>, MediaError> {
+        Err(MediaError::Unsupported)
+    }
+
     async fn resolve(
         &self,
         namespace: &str,

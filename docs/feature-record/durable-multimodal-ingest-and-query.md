@@ -45,14 +45,19 @@ Follow the [module map](../architecture/overview.md) and [MCP contract](../archi
 Core defines wire inputs, validated handles, media limits and typed passage
 evidence. MCP wires the same media adapter and scheduled runtime into direct
 and consolidation flows. The adapter owns bounded decoding, verification and
-namespace-scoped publication. Query originals stay transient. Captioning
+namespace-scoped publication. Storage-only adapters can publish validated
+originals without model operations. Model-aware adapters apply the stricter
+inference limits to new requests and reopened originals. Query originals
+stay transient. Captioning
 and embedding share immutable buffers that retain query admission until
 the last owner releases them.
 
 [RAG](../architecture/memory-and-rag.md) preserves text chunking, adds one
 separate parent and child per original and calls the runtime for unprefixed
 native embeddings and Markdown descriptions. All children share one document
-preparation budget. Media headings and captions feed BM25. Captions also
+preparation budget. Attachment saves check the text layout and minimum
+media cost before publication. The worker charges actual caption sizes.
+Media headings and captions feed BM25. Captions also
 support reranking. Query media supplies the dense input even with companion text.
 Only a usable surrogate enables lexical search and text reranking. A failed
 optional caption can fall back to native retrieval with an explicit reason.

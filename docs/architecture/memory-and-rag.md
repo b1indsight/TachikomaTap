@@ -310,7 +310,16 @@ budget. On receiving each caption, RAG charges the document title as both
 parent title and heading, plus the caption body and child overhead, before
 building terms or requesting the native vector.
 It excludes request metadata, allocator overhead and model workspace.
-Over-budget jobs fail before replacement.
+
+Before publishing an attachment or reserving a job, the
+[save path](../../crates/tachikoma-rag/src/ingest.rs) runs the same layout
+checks on the input text and charges the minimum possible media cost
+including a one-byte caption per original. The queue stores only the request
+and original handles. The worker rebuilds the layout and charges actual
+caption lengths. A budget failure that depends on model output fails the
+job before replacement. Text-only layout failures keep their existing
+asynchronous job errors. A failed job cannot safely delete a published
+original because other handles may still reference it.
 
 ### Durable media and resource lifetime
 

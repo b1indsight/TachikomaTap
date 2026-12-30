@@ -27,6 +27,10 @@ impl Budget {
         Ok(Self(MAX_PREPARED - request.content.len()))
     }
 
+    pub fn media(&mut self, title: &str, caption_bytes: usize) -> Result<()> {
+        self.charge(title, title, caption_bytes)
+    }
+
     pub fn charge(&mut self, heading: &str, parent: &str, bytes: usize) -> Result<()> {
         ensure!(
             heading.len() <= MAX_PATH,
@@ -85,6 +89,14 @@ impl Chunking {
     }
 
     pub(super) fn split(self, request: &Save, budget: &mut Budget) -> Result<Vec<Passage>> {
+        Ok(materialize(&request.content, self.layout(request, budget)?))
+    }
+
+    pub(super) fn preflight(self, request: &Save, budget: &mut Budget) -> Result<()> {
+        self.layout(request, budget).map(drop)
+    }
+
+    fn layout(self, request: &Save, budget: &mut Budget) -> Result<Vec<Child>> {
         ensure!(!request.content.trim().is_empty(), "Empty document");
         let mut children = Vec::new();
         let mut parent_order = 0;
@@ -129,7 +141,7 @@ impl Chunking {
             }
             Ok(())
         })?;
-        Ok(materialize(&request.content, children))
+        Ok(children)
     }
 
     /// Shrink the repeated suffix if it would force a hard cut in a word

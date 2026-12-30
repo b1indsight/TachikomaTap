@@ -120,3 +120,84 @@ pub(super) async fn mixed_both(
     assert_eq!(files(), before);
     Ok(())
 }
+
+// Invalid SQL-bound strings must not trigger either stage of media inference.
+#[tokio::test]
+async fn invalid_query_fields_before_inference() -> Result<()> {
+    use tachikoma_rag::{Memory, MemoryError};
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut captioned = native("image", &image());
+    captioned["enable_query_captioning"] = json!(true);
+    let mut text = search();
+    text["query"] = json!("diagram");
+    let mut metadata = search();
+    metadata["mode"] = json!("metadata_exact");
+    metadata["rerank"] = json!(false);
+    let mut cases = vec![];
+    for base in [captioned.clone(), text, metadata.clone()] {
+        for (key, value) in [
+            ("namespace", json!("bad\0team")),
+            ("namespace", json!("  ")),
+            ("session_id", json!("s\0")),
+            ("query", json!("diagram\0")),
+            ("filters", json!({"tags":["bad\0tag"]})),
+            ("filters", json!({"source_id":"bad\0id"})),
+            (
+                "filters",
+                json!({"metadata":{"nested":[{"bad\0key":true}]}}),
+            ),
+            (
+                "filters",
+                json!({"metadata":{"nested":[{"key":"bad\0value"}]}}),
+            ),
+        ] {
+            let mut request = base.clone();
+            request[key] = value;
+            cases.push(request);
+        }
+    }
+    // Prefer input validation even over a malformed attachment.
+    captioned["query_attachments"][0]["base64"] = json!("broken");
+    captioned["namespace"] = json!("bad\0team");
+    cases.push(captioned);
+    for request in &cases {
+        assert_eq!(
+            client.rejection("memory_query", request.clone()).await?["code"],
+            "INVALID_INPUT"
+        );
+    }
+    assert_eq!(models.calls.load(SeqCst), 0);
+    // A valid request still exposes a real database failure.
+    db.sql("ALTER TABLE shakespeare_demo.passages RENAME TO temporarily_missing")?;
+    assert_eq!(
+        client.rejection("memory_query", metadata).await?["code"],
+        "STORAGE_ERROR"
+    );
+    db.sql("ALTER TABLE shakespeare_demo.temporarily_missing RENAME TO passages")?;
+    client.close().await?;
+    daemon.stop().await?;
+    let (board, _) =
+        tachikoma_blackboard::Blackboard::with_consolidation(Default::default(), manual());
+    let store = tachikoma_store_pg::PgStore::connect(&db.database()).await?;
+    let (memory, worker) = Memory::start(Arc::new(board), Arc::new(store), None);
+    for request in cases {
+        assert!(matches!(
+            memory.query(serde_json::from_value(request)?).await,
+            Err(MemoryError::InvalidInput(_))
+        ));
+    }
+    drop(memory);
+    worker.await?;
+    db.stop()
+}

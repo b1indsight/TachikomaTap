@@ -495,7 +495,7 @@ async fn compressed_png_profiles_use_the_combined_query_budget() {
             .unwrap();
     }
     let inputs = || vec![inline("image/png", &png), inline("image/png", &png)];
-    let query = media.validate("team", inputs()).await.unwrap();
+    let query = media.validate_model("team", inputs()).await.unwrap();
     assert!(matches!(
         query.into_query().await,
         Err(TooLarge {
@@ -503,7 +503,7 @@ async fn compressed_png_profiles_use_the_combined_query_budget() {
             ..
         })
     ));
-    let documents = media.validate("team", inputs()).await.unwrap();
+    let documents = media.validate_model("team", inputs()).await.unwrap();
     assert_eq!(documents.publish_documents().await.unwrap().len(), 2);
 }
 
@@ -514,7 +514,7 @@ async fn query_buffers_share_storage_and_hold_admission_until_last_use() {
     let media = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
     let mut clip = b"YUV4MPEG2 W8 H8 F25:1 Ip C420jpeg\nFRAME\n".to_vec();
     clip.extend([128; 96]);
-    let batch = || media.validate("n", vec![inline(VIDEO, &clip)]);
+    let batch = || media.validate_model("n", vec![inline(VIDEO, &clip)]);
     let first = batch().await.unwrap().into_query().await.unwrap();
     let second = batch().await.unwrap().into_query().await.unwrap();
     let worker = first[0].clone();
@@ -547,4 +547,57 @@ async fn query_buffers_share_storage_and_hold_admission_until_last_use() {
     drop(second);
     drop(third);
     batch().await.unwrap();
+}
+
+// The same URI may be passively reattached or resolved by a summary worker.
+// Reopening it must select the budget of the actual operation.
+#[tokio::test]
+async fn large_png_comment_is_storage_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = LocalMedia::open(dir.path(), StorageLimits::default()).unwrap();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder
+            .add_ztxt_chunk("comment".into(), "a".repeat(2 << 20))
+            .unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0])
+            .unwrap();
+    }
+    let mime = "image/png";
+    let original = media
+        .import("team", mime, Cursor::new(png.clone()))
+        .await
+        .unwrap();
+    let input = || vec![reference(mime, original.uri())];
+    let handles = media
+        .validate("team", input())
+        .await
+        .unwrap()
+        .publish()
+        .await
+        .unwrap();
+    assert_eq!(handles[0], original);
+    assert_eq!(
+        media.read("team", &original, MAX_BLOB_BYTES).await.unwrap(),
+        png
+    );
+    let over = TooLarge {
+        limit: "png_metadata",
+        max: 1 << 20,
+    };
+    assert_eq!(
+        media.validate_model("team", input()).await.err(),
+        Some(over)
+    );
+    assert!(matches!(
+        media.resolve("team", &original).await,
+        Err(TooLarge {
+            limit: "png_metadata",
+            ..
+        })
+    ));
 }

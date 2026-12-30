@@ -148,6 +148,39 @@ async fn png_and_invalid_save_fields_never_reach_the_worker() -> Result<()> {
             "{key}"
         );
     }
+    // These errors are knowable without captions. Publishing first would
+    // leak an unlinked file even if the old revision survives.
+    let mut expired = save(vec![image()]);
+    expired["valid_until"] = json!("2000-01-01T00:00:00Z");
+    let mut title = save(vec![image()]);
+    title["title"] = json!("x".repeat(1025));
+    let mut heading = save(vec![image()]);
+    heading["content"] = json!(format!("# {}", "x".repeat(1025)));
+    let mut invalid = vec![expired.clone(), title, heading];
+    for spans in [
+        json!([{"end":999,"metadata":{}}]),
+        json!([{"end":1,"metadata":{}}]),
+        json!([{"end":3,"metadata":{}}]),
+        json!([{"end":7,"metadata":{}}]),
+        json!([{"end":3,"metadata":{}},{"end":4,"metadata":{}}]),
+        json!([{"end":4,"metadata":{}},{"end":8,"metadata":{}}]),
+        json!([{"end":8,"metadata":{},"heading_path":" "}]),
+        json!([{"end":8,"metadata":{},"heading_path":"x".repeat(4097)}]),
+        json!([{"end":8,"metadata":{},"overlap_prefix_len":1}]),
+        json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":1}]),
+        json!([{"end":3,"metadata":{}},{"end":8,"metadata":{},"overlap_prefix_len":2}]),
+    ] {
+        let mut req = save(vec![image()]);
+        req["content"] = json!("月\n星a");
+        req["spans"] = spans;
+        invalid.push(req);
+    }
+    for request in invalid {
+        assert_eq!(
+            client.rejection("memory_save", request).await?["code"],
+            "INVALID_INPUT"
+        );
+    }
     assert_eq!(models.calls.load(SeqCst), before);
     assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
     db.sql("DO $$ BEGIN IF (SELECT count(*) FROM shakespeare_demo.jobs)<>1 THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
@@ -157,6 +190,9 @@ async fn png_and_invalid_save_fields_never_reach_the_worker() -> Result<()> {
             .await?,
         old
     );
+    db.sql(&format!("DO $$ BEGIN IF (SELECT revision FROM shakespeare_demo.documents)<>'{}'::uuid THEN RAISE EXCEPTION 'replaced old revision'; END IF; END $$",old["job_id"].as_str().unwrap()))?;
+    expired["valid_from"] = json!("1999-01-01T00:00:00Z");
+    client.save_document(expired).await?;
     for encoded in fixtures["valid"].as_object().unwrap().values() {
         client
             .save_document(save(vec![
@@ -222,6 +258,16 @@ async fn combined_document_budget() -> Result<()> {
             req["content"] = json!(body);
             req
         };
+        // The fixed charge for a third attachment cannot fit even with
+        // the shortest possible captions, so no job should be created.
+        let mut impossible = document(false);
+        impossible["attachments"] = json!([image(), image(), image()]);
+        assert_eq!(
+            client.rejection("memory_save", impossible).await?["code"],
+            "INVALID_INPUT"
+        );
+        assert_eq!(models.calls.load(SeqCst), 0);
+        assert_eq!(root.path().read_dir()?.count(), 0);
         let job = client.save_document(document(false)).await?;
         assert_eq!(job["embedding_count"], n + 2);
         assert_eq!(models.native_documents.load(SeqCst), 2);
@@ -290,6 +336,62 @@ async fn caption_holds_query_admission() -> Result<()> {
     drop(held);
     first.close().await?;
     second.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+// Live notes can retain a large comment without allowing it into inference.
+#[tokio::test]
+async fn passive_png_round_trip_and_model_rejection() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Runtime::default());
+    let daemon = Daemon::with_runtime(
+        &db.database(),
+        models.clone(),
+        Arc::new(LocalMedia::open(root.path(), Default::default())?),
+        Default::default(),
+        manual(),
+    )
+    .await?;
+    let client = Client::connect(&daemon.url).await?;
+    let fixtures = png_fixtures();
+    let png = |encoded: &Value| json!({"mime_type":"image/png","base64":encoded});
+    let put = |version, item: &Value| {
+        json!({"namespace":"team","session_id":"s","topic":"db","key":"diagram",
+        "agent_id":"a","content":"Layout","ttl_seconds":1800,"expected_version":version,"attachments":[item]})
+    };
+    for bad in fixtures["unsupported"].as_object().unwrap().values() {
+        assert_eq!(
+            client
+                .rejection("blackboard_put", put(0, &png(bad)))
+                .await?["code"],
+            "UNSUPPORTED_MEDIA_FORMAT"
+        );
+    }
+    let item = png(&fixtures["large"]["one_over"]);
+    client.call("blackboard_put", put(0, &item)).await?;
+    let poll = json!({"namespace":"team","session_id":"s","since_cursor":0});
+    let first = client.call("blackboard_sync", poll.clone()).await?;
+    let attachment = &first["entries"][0]["attachments"][0];
+    let reference = json!({"mime_type":"image/png","uri":attachment["uri"]});
+    client.call("blackboard_put", put(1, &reference)).await?;
+    for input in [item, reference] {
+        for (name, request) in [
+            ("memory_save", save(vec![input.clone()])),
+            ("memory_query", native("image", &input)),
+        ] {
+            let error = client.rejection(name, request).await?;
+            assert_eq!(error["code"], "MEDIA_PAYLOAD_TOO_LARGE");
+            assert_eq!(error["limit"], "png_metadata");
+        }
+    }
+    let page = client.call("blackboard_sync", poll).await?;
+    assert_eq!(page["entries"][0]["attachments"][0], *attachment);
+    assert_eq!(models.calls.load(SeqCst), 0);
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.jobs) THEN RAISE EXCEPTION 'unexpected job'; END IF; END $$")?;
+    client.close().await?;
     daemon.stop().await?;
     db.stop()
 }

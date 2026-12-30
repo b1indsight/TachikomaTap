@@ -72,8 +72,12 @@ let daemon = Daemon::with_media(database, media.clone()).await?;
    exercises this sequence. See [formats and limits](../architecture/local-models-and-mcp.md#attachment-input-contract).
 3. Use [core media contracts](../../crates/tachikoma-core/src/media.rs)
    from other Rust callers. Await `MediaStore::validate` with a namespace
-   and inputs. Inspect `batch.originals()` for a transient query, then drop
-   the batch, or await `batch.publish()` before passing handles to a writer.
+   and inputs. Inspect `batch.originals()` and await `batch.publish()` before
+   passing handles to a writer. Storage-only adapters implement just these
+   operations on `ValidatedBatch`. For inference, use `ModelMedia::validate_model`
+   and then `ModelBatch::into_query` or `ModelBatch::publish_documents`.
+   A PNG with a comment that expands to 2 MiB can round-trip as a live note
+   while its URI exceeds the 1 MiB model metadata budget.
    For each snapshot entry, await `media.read(namespace, handle, max_bytes)`
    with `MediaStore` in scope. The result contains the original bytes.
    The [storage tests](../../crates/tachikoma-media/tests/media.rs) cover

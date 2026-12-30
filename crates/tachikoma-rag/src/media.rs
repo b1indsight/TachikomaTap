@@ -40,7 +40,7 @@ pub(super) async fn encode(
     budget: &mut super::chunk::Budget,
 ) -> Result<Passage> {
     let content = caption(runtime, &part, CaptionPurpose::DirectSave).await?;
-    budget.charge(title, title, content.len())?;
+    budget.media(title, content.len())?;
     let input = ModalityInput {
         title: None,
         parts: vec![part],
@@ -95,7 +95,7 @@ pub(super) async fn prepare(
         ));
     }
     let batch = media
-        .validate(
+        .validate_model(
             &query.namespace,
             std::mem::take(&mut query.query_attachments),
         )

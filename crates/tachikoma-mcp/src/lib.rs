@@ -258,9 +258,6 @@ impl Tools {
         description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. For image, audio, video or mixed queries provide query_attachments. Add query text or enable_query_captioning for text ranking. Live notes require session_id. Metadata filters apply to documents."
     )]
     async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
-        if request.namespace.trim().is_empty() || request.top_k == 0 {
-            return invalid("Provide namespace and a positive top_k");
-        }
         match self.memory.query(request).await {
             Ok(result) => {
                 let attachments: Vec<_> = result

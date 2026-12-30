@@ -14,6 +14,9 @@ use zune_jpeg::{
 
 type Result<T> = std::result::Result<T, MediaError>;
 
+/// Passive storage uses the decoder ceiling for streaming metadata checks.
+pub(super) const PNG_DECODE_BYTES: usize = 64 << 20;
+
 pub fn mime(value: &str) -> Result<&'static str> {
     [
         "image/png",
@@ -86,8 +89,8 @@ fn check_indices(frame: &png::OutputInfo, data: &[u8], entries: usize) -> Result
 
 /// Consume ancillary chunks after IDAT as well as the frame. Only the
 /// decoder can distinguish a real IEND from the same bytes in metadata.
-fn png(data: &[u8]) -> Result<Layout> {
-    let metadata_bytes = crate::png_metadata::check(data)?;
+fn png(data: &[u8], png_limit: usize) -> Result<Layout> {
+    let metadata_bytes = crate::png_metadata::check(data, png_limit)?;
     let mut source = Cursor::new(data);
     let mut options = png::DecodeOptions::default();
     // Profiles and text have already been checked, including after IDAT.
@@ -96,7 +99,9 @@ fn png(data: &[u8]) -> Result<Layout> {
     options.set_ignore_adler32(false);
     options.set_skip_ancillary_crc_failures(false);
     let mut decoder = png::Decoder::new_with_options(&mut source, options);
-    decoder.set_limits(png::Limits { bytes: 64 << 20 });
+    decoder.set_limits(png::Limits {
+        bytes: PNG_DECODE_BYTES,
+    });
     decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info().map_err(|_| Unsupported)?;
     let info = reader.info();
@@ -128,9 +133,9 @@ fn png(data: &[u8]) -> Result<Layout> {
 
 /// Check geometry before decoding a still image. Raw audio and video allow
 /// exact duration/frame accounting without codecs or trusting container hints.
-pub fn validate(mime: &str, data: &[u8]) -> Result<Layout> {
+pub fn validate(mime: &str, data: &[u8], png_limit: usize) -> Result<Layout> {
     match mime {
-        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data),
+        "image/png" if data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => png(data, png_limit),
         "image/jpeg" if data.ends_with(&[0xff, 0xd9]) => {
             let options = DecoderOptions::default()
                 .set_strict_mode(true)

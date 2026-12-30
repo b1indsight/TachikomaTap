@@ -84,7 +84,7 @@ Fenced and four-space-indented
 code comments leave the surrounding heading path intact. Saving `ΟΣ`
 and querying `ος` works in both tiers.
 
-Over-limit saves complete with a failed job containing a budget error.
+Over-limit text-only saves complete with a failed job containing a budget error.
 The previous revision stays searchable. The limits are 1 KiB per title
 or Markdown heading, 4 KiB per full path and a 64 MiB preparation estimate
 for either explicit or implicit splitting. See the
@@ -117,9 +117,20 @@ HF_HUB_OFFLINE=1 cargo test --locked --example shakespeare --features models loc
 ```
 
 The test starts `Daemon::production_with_runtime` and connects a writer and
-reader to `daemon.url`. It saves a PNG and queries with text, the same PNG,
-a PCM WAV and a Y4M clip. To follow along on an existing runtime daemon, send
-each object below as MCP tool name and arguments. Poll `memory_job_status`
+reader to `daemon.url`. It queries a saved PNG with text, the original
+image, a WAV recording of four test pulses and a Y4M clip of a moving
+red square. It also saves the audio and video separately and checks
+each receipt, native self-match, stored caption and original reference.
+
+Inspect generated captions against the original bytes. The smoke test
+checks the association and a nonempty description. It cannot establish
+semantic accuracy. In local runs the model described the pulses as a
+table. Silence and nearly uniform grayscale frames produced invalid
+descriptions and failed jobs. These failures leave the prior revision
+intact.
+
+To follow along on an existing runtime daemon, send each object below
+as MCP tool name and arguments. Poll `memory_job_status`
 with the returned `job_id` after saving. Wait for `succeeded` and two embeddings.
 
 ```json
@@ -145,6 +156,13 @@ Without text, expect only native durable scores. See the
 [mixed query test](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/query.rs)
 and the [admission tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests/admission.rs)
 for the exact calls and failure cases.
+
+Try the same save with a 1,025-byte title, an explicit span ending beyond
+the content, or a past `valid_until` without a start. Each returns
+`INVALID_INPUT` with no new job or original. Supplying an earlier explicit
+`valid_from` allows the historical interval. If the document fits until
+generated captions arrive, a later budget failure appears on the job.
+The previously committed revision stays searchable.
 
 Restart with the same database, model ID and blob root. The media child
 and URI remain available. Replace the source without attachments or delete
