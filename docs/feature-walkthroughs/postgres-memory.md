@@ -39,6 +39,13 @@ it to drain accepted saves. A failed job leaves the previous revision
 searchable. A concurrent replacement during retrieval can return
 `STORAGE_ERROR`. Retry the query against the new revision.
 
+Call `store.close().await?` once the worker releases its store reference.
+In the [standalone close test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs),
+leave queued, running and retrying receipts on one connection. An independent
+reader sees them fail with `daemon shutdown` before reopening. Restart leaves
+their row versions unchanged. Terminal receipts and another writer's queue
+keep their previous state.
+
 ## Upgrade and verify
 
 Back up existing data before the one-way upgrade. Missing extensions,

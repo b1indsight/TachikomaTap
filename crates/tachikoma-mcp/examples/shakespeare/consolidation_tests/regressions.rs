@@ -314,8 +314,7 @@ async fn preexisting_unrepresentable_note_stays_manual() -> Result<()> {
 async fn foreign_publication_cannot_advance_the_owner() -> Result<()> {
     use tachikoma_core::{JobRequest, LongTermStore, Passage, Save};
     use tachikoma_store_pg::PgStore;
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed()?;
     let root = tempfile::tempdir()?;
     let models = Arc::new(Models::default());
     let daemon = Daemon::production_with_runtime(

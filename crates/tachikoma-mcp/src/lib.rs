@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod endpoint_tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 use anyhow::Context;
 use rmcp::{
@@ -341,7 +343,7 @@ pub struct Daemon {
     workers: Vec<JoinHandle<()>>,
     abort_writer: tokio::task::AbortHandle,
     store: Arc<PgStore>,
-    temporary: Option<tempfile::TempDir>,
+    temporary: Option<Arc<tempfile::TempDir>>,
 }
 
 enum Mode {
@@ -581,8 +583,9 @@ impl Daemon {
             Mode::Runtime(_, media, _) => (media.clone(), None),
             Mode::Text(_, None) => {
                 tokio::task::spawn_blocking(|| -> std::io::Result<_> {
-                    let directory = tempfile::tempdir()?;
-                    let store = LocalMedia::open(directory.path(), StorageLimits::default())?;
+                    let directory = Arc::new(tempfile::tempdir()?);
+                    let store =
+                        LocalMedia::open_temporary(directory.clone(), StorageLimits::default())?;
                     Ok((Arc::new(store) as Arc<dyn MediaStore>, Some(directory)))
                 })
                 .await??
@@ -725,19 +728,10 @@ impl Daemon {
                         return Err(error.into());
                     }
                 }
-                self.store.cancel_pending().await.map_err(|error| {
-                    error.context(
-                        "Shutdown incomplete: pending job cleanup and database unlock unconfirmed",
-                    )
-                })
+                Ok::<_, anyhow::Error>(())
             })
             .await
-            .map_err(|_| {
-                anyhow::anyhow!("Shutdown incomplete: worker or database cleanup timed out")
-            })??;
-            if let Ok(error) = drain {
-                error?;
-            }
+            .map_err(|_| anyhow::anyhow!("Shutdown incomplete: worker cleanup timed out"))??;
         }
         let store = Arc::try_unwrap(self.store)
             .map_err(|_| anyhow::anyhow!("Shutdown incomplete: database still in use"))?;
@@ -748,6 +742,9 @@ impl Daemon {
                     "Shutdown incomplete: database connection close or unlock unconfirmed"
                 )
             })??;
+        if let Ok(result) = drain {
+            result?;
+        }
         tokio::time::timeout_at(deadline, self.blocking.drained())
             .await
             .map_err(|_| {
@@ -756,6 +753,9 @@ impl Daemon {
                 )
             })?;
         if let Some(directory) = self.temporary {
+            let directory = Arc::try_unwrap(directory).map_err(|_| {
+                anyhow::anyhow!("Shutdown incomplete: temporary media still in use")
+            })?;
             tokio::task::spawn_blocking(move || directory.close()).await??;
         }
         Ok(())

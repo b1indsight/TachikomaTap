@@ -38,9 +38,15 @@ impl Default for StorageLimits {
 /// worker permit through publication, including after async cancellation.
 #[derive(Clone)]
 pub struct LocalMedia {
-    root: Arc<File>,
+    root: Arc<Directory>,
     limits: StorageLimits,
     workers: Arc<Semaphore>,
+}
+
+// A file descriptor alone does not prevent unlinking its directory.
+struct Directory {
+    file: File,
+    _temporary: Option<Arc<tempfile::TempDir>>,
 }
 
 struct Batch {
@@ -53,7 +59,7 @@ struct Batch {
 impl Batch {
     fn publish_all(&self) -> Result<()> {
         storage::publish(
-            &self.store.root,
+            &self.store.root.file,
             &self.namespace,
             self.store.limits,
             &self.originals,
@@ -157,18 +163,34 @@ fn checked(
 impl LocalMedia {
     /// Open an existing private, operator-owned directory at startup.
     pub fn open(root: impl AsRef<Path>, limits: StorageLimits) -> std::io::Result<Self> {
-        let directory = storage::open(root.as_ref())?;
-        Ok(Self {
-            root: Arc::new(directory),
+        Ok(Self::new(storage::open(root.as_ref())?, None, limits))
+    }
+
+    /// Keep the temporary directory alive through the last batch or blocking
+    /// operation, even when its caller has already dropped the request.
+    pub fn open_temporary(
+        directory: Arc<tempfile::TempDir>,
+        limits: StorageLimits,
+    ) -> std::io::Result<Self> {
+        let file = storage::open(directory.path())?;
+        Ok(Self::new(file, Some(directory), limits))
+    }
+
+    fn new(file: File, temporary: Option<Arc<tempfile::TempDir>>, limits: StorageLimits) -> Self {
+        Self {
+            root: Arc::new(Directory {
+                file,
+                _temporary: temporary,
+            }),
             limits,
             workers: Arc::new(Semaphore::new(2)),
-        })
+        }
     }
 
     /// Probe this open directory under the same lock as quota admission.
     /// Call from a blocking worker during startup, before serving clients.
     pub fn check_writable(&self) -> std::io::Result<()> {
-        storage::check_writable(&self.root)
+        storage::check_writable(&self.root.file)
     }
 
     fn permit(&self) -> Result<OwnedSemaphorePermit> {
@@ -211,7 +233,7 @@ impl LocalMedia {
         let attachment = attachment.clone();
         blocking(move || {
             let _permit = permit;
-            let data = storage::read(&root, &namespace, attachment.uri(), max_bytes)?;
+            let data = storage::read(&root.file, &namespace, attachment.uri(), max_bytes)?;
             if data.len() != attachment.bytes() {
                 return Err(Storage);
             }
@@ -273,7 +295,7 @@ impl Batch {
                     data
                 }
                 (None, Some(uri)) => storage::read(
-                    &self.store.root,
+                    &self.store.root.file,
                     &self.namespace,
                     &uri,
                     MAX_BATCH_BYTES - total,

@@ -28,12 +28,6 @@ async fn publish(store: &PgStore, attempt: Attempt, id: &str) -> Result<()> {
         .await
 }
 
-fn indexed() -> Result<Cluster> {
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
-    Ok(db)
-}
-
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn owner_and_ordinal_guard_all_transitions() -> Result<()> {

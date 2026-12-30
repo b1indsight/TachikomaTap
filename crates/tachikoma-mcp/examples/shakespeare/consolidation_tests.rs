@@ -223,6 +223,12 @@ impl ModelRuntime for Models {
     }
 }
 
+fn indexed() -> Result<Cluster> {
+    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
+    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    Ok(db)
+}
+
 async fn connect(database: &str) -> Result<tokio_postgres::Client> {
     let (client, connection) = tokio_postgres::connect(database, tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
@@ -659,8 +665,7 @@ async fn delete_during_retry_and_stop_during_inference() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17 with vector and pg_textsearch"]
 async fn indexed_automatic_count_and_session_isolation() -> Result<()> {
-    let db = Cluster::configured("-c shared_preload_libraries=pg_textsearch")?;
-    db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
+    let db = indexed()?;
     let root = tempfile::tempdir()?;
     let models = Arc::new(Models::default());
     let daemon = Daemon::production_with_runtime(

@@ -134,6 +134,37 @@ async fn limits_before_publication() {
     assert_eq!(batch.originals()[0].data, data);
 }
 
+// A cancelled handler can leave publication running on the blocking pool.
+// Keep the directory locked until the future and its caller are both gone.
+#[tokio::test]
+async fn cancelled_publication_retains_temporary_directory() {
+    let dir = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let path = dir.path().to_owned();
+    let store = LocalMedia::open_temporary(dir.clone(), Default::default()).unwrap();
+    let batch = store
+        .validate("n", vec![inline(VIDEO, &video(1))])
+        .await
+        .unwrap();
+    let lock = fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    tokio::select! {
+        biased;
+        _ = batch.publish() => panic!("publication bypassed the directory lock"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(store);
+    drop(dir);
+    assert!(path.is_dir());
+    drop(lock);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while path.try_exists().unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn quota_and_concurrent_reopen() {
     let dir = tempfile::tempdir().unwrap();
