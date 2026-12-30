@@ -145,6 +145,12 @@ pub trait ModelRuntime: Send + Sync {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError>;
+    /// Inspect each complete query and candidate by reference before the
+    /// caller budgets excerpts. Implementations own any format restrictions.
+    fn validate_rerank_text(&self, _text: &str) -> Result<(), ModelError> {
+        Ok(())
+    }
+
     /// Return scores in candidate order. Supply text or resolved captions only.
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError>;
     async fn summarize_blackboard(

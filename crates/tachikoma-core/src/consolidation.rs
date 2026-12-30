@@ -50,9 +50,36 @@ pub struct SummarySource<'a> {
     citations: serde_json::Value,
 }
 
+// The declaration order is part of the persisted source ID. Keep the
+// original lexicographic field order at every level, independent of the
+// serde_json map backend. Arrays retain the captured and attachment order.
+#[derive(serde::Serialize)]
+struct Citations<'a> {
+    entries: Vec<Revision<'a>>,
+    namespace: &'a str,
+    revision_digest: String,
+    session_id: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct Revision<'a> {
+    agent_id: &'a str,
+    attachments: Vec<Descriptor<'a>>,
+    entry_id: uuid::Uuid,
+    key: &'a str,
+    topic: &'a str,
+    version: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Descriptor<'a> {
+    bytes: usize,
+    mime_type: &'a str,
+    uri: &'a str,
+}
+
 impl Snapshot {
     pub fn source(&self) -> Result<SummarySource<'_>, RejectedSource> {
-        use serde_json::json;
         use sha2::{Digest, Sha256};
         use std::fmt::Write;
         let mut seen = std::collections::HashSet::new();
@@ -72,11 +99,31 @@ impl Snapshot {
             {
                 return Err(RejectedSource("Invalid or unordered summary revision"));
             }
+            // Attachment.namespace is intentionally omitted on the wire.
+            // Validate every handle before serializing any part of the batch.
+            if e.attachments
+                .iter()
+                .any(|item| !item.belongs_to(&self.namespace))
+            {
+                return Err(RejectedSource("Attachment belongs to another namespace"));
+            }
             cursor = e.version;
-            entries.push(json!({
-                "entry_id":e.entry_id,"version":e.version,"topic":e.topic,"key":e.key,
-                "agent_id":e.agent_id,"attachments":e.attachments
-            }));
+            entries.push(Revision {
+                agent_id: &e.agent_id,
+                attachments: e
+                    .attachments
+                    .iter()
+                    .map(|a| Descriptor {
+                        bytes: a.bytes(),
+                        mime_type: a.mime_type(),
+                        uri: a.uri(),
+                    })
+                    .collect(),
+                entry_id: e.entry_id,
+                key: &e.key,
+                topic: &e.topic,
+                version: e.version,
+            });
         }
         // Bind even fields omitted from citations (body, tags, expiry) without
         // persisting the volatile payload. Equal counters after restart alone
@@ -88,8 +135,12 @@ impl Snapshot {
             }
             hex
         };
-        let revisions = digest(&serde_json::to_vec(&self.entries).unwrap());
-        let citations = json!({"namespace":self.namespace,"session_id":self.session_id,"entries":entries,"revision_digest":revisions});
+        let citations = Citations {
+            entries,
+            namespace: &self.namespace,
+            revision_digest: digest(&serde_json::to_vec(&self.entries).unwrap()),
+            session_id: &self.session_id,
+        };
         let id = format!(
             "blackboard:summary:{}",
             digest(&serde_json::to_vec(&citations).unwrap())
@@ -97,7 +148,7 @@ impl Snapshot {
         Ok(SummarySource {
             snapshot: self,
             id,
-            citations,
+            citations: serde_json::to_value(citations).unwrap(),
         })
     }
 }

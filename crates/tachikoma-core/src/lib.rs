@@ -344,6 +344,12 @@ pub enum FailureUpdate {
 /// and its terminal job state atomically.
 #[async_trait]
 pub trait LongTermStore: Send + Sync {
+    /// Resolves only when this owner can never again read or advance its jobs.
+    /// Transient write errors and unknown commit outcomes do not signal loss.
+    async fn owner_lost(&self) {
+        std::future::pending().await
+    }
+
     async fn enqueue(&self, request: &Save) -> anyhow::Result<Job>;
     /// Reserve a scoped summary and record its immutable source revisions.
     async fn enqueue_summary(

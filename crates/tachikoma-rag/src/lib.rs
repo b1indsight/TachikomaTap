@@ -28,6 +28,16 @@ pub enum MemoryError {
     Store(anyhow::Error),
 }
 
+impl MemoryError {
+    fn admission<T>(error: tokio::sync::mpsc::error::TrySendError<T>) -> Self {
+        use tokio::sync::mpsc::error::TrySendError;
+        match error {
+            TrySendError::Full(_) => Self::Saturated,
+            TrySendError::Closed(_) => Self::Store(anyhow::anyhow!("Ingestion worker closed")),
+        }
+    }
+}
+
 pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,

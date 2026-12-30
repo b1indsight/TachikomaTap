@@ -1,6 +1,7 @@
 //! Coordinate real database clients independently of the HTTP requests.
 use super::regressions::{connect, direct, start};
 use super::*;
+use tachikoma_core::LongTermStore;
 use tachikoma_store_pg::PgStore;
 
 #[tokio::test]
@@ -15,6 +16,11 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
         ALTER TABLE documents DROP COLUMN source_kind;
         ALTER TABLE jobs DROP COLUMN job_kind, DROP COLUMN sources, DROP COLUMN retry_at;
         UPDATE memory_schema SET version=3;
+        CREATE TABLE upgrades(version integer);
+        CREATE FUNCTION count_upgrade() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO shakespeare_demo.upgrades VALUES(NEW.version); RETURN NEW; END $$;
+        CREATE TRIGGER count_upgrade AFTER UPDATE OF version ON memory_schema
+        FOR EACH ROW EXECUTE FUNCTION count_upgrade();
         SELECT pg_advisory_lock_shared(78643402)",
     )
     .await?;
@@ -37,10 +43,31 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
         3
     );
     old.execute(legacy, &[]).await?;
+    let history = old.query("SELECT job_id FROM jobs", &[]).await?;
+    assert_eq!(history.len(), 2);
     drop(old);
-    let first = PgStore::production(&db.database(), "fixture").await?;
-    let second = PgStore::production(&db.database(), "fixture").await?;
+    let start = tokio::sync::Barrier::new(2);
+    let open = || async {
+        start.wait().await;
+        PgStore::production(&db.database(), "fixture").await
+    };
+    let (first, second) = timeout(Duration::from_secs(6), async {
+        tokio::try_join!(open(), open())
+    })
+    .await??;
+    for row in history {
+        let id = row.get(0);
+        let a = first.status(id).await?;
+        let b = second.status(id).await?;
+        assert_eq!(a.status, "failed");
+        assert_eq!(a.job_kind, "direct_ingest");
+        assert_eq!(serde_json::to_value(a)?, serde_json::to_value(b)?);
+    }
     let check = connect(&db.database()).await?;
+    let version = check
+        .query_one("SELECT version FROM shakespeare_demo.upgrades", &[])
+        .await?;
+    assert_eq!(version.get::<_, i32>(0), 4);
     let rows = check
         .query_one(
             "SELECT count(*),count(DISTINCT document_id)

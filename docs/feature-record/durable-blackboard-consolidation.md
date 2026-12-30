@@ -50,13 +50,22 @@ token thresholds, have the first client put a decision and the second flush it.
   Compare the retrieved block to the reserved revisions even when the
   owner supplies conflicting metadata. Reject inconsistent bindings and
   reuse a successful receipt for the same immutable snapshot. Reject a v4 upgrade while
-  a v3 writer is active. Verify rollback, retry and concurrent v4 opens.
+  a v3 writer is active. Verify rollback and exactly one upgrade when two
+  v4 clients retry together. Compare historical receipts on both clients.
+- Reject a foreign final attachment from a custom producer before any
+  descriptor leaves the snapshot. Check both automatic and manual claims.
+  Verify a fixed source ID across JSON map implementations and reproduce
+  the original receipt after publication.
+- Terminate a backend with both workers active. Verify bounded exit,
+  recovery of live versions and preservation of previously committed jobs.
 - Block a direct reservation, a receipt and a synchronous model call
   independently. Check cancellation, continued ingestion, bounded shutdown
   and recovery. Track dispatched work through native completion. Verify
   formatted context limits with local tokenizers. Split oversized summary
   groups at entry boundaries. Keep the whole query and every trace ID
-  when shortening candidate excerpts for one listwise pass.
+  when shortening candidate excerpts for one listwise pass. Compare
+  adapters that accept literal markers with Jina rejecting them in a
+  clipped tail. Check byte sharing after trimming multibyte whitespace.
 
 ### Cross-module interface and behavior
 

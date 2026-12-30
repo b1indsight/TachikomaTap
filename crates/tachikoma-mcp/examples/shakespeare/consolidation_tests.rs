@@ -1,4 +1,5 @@
 //! Real PostgreSQL and independent Streamable HTTP clients, with controlled inference.
+mod boundaries;
 mod lifecycle;
 mod ownership;
 mod regressions;
@@ -61,6 +62,13 @@ impl ModelRuntime for Models {
         inputs: Vec<ModalityInput>,
         source: DocumentSource,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
+        if inputs
+            .iter()
+            .any(|i| matches!(&i.parts[..],[ModalityPart::Text(t)] if t=="pause direct"))
+        {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
         self.documents.fetch_add(1, Ordering::SeqCst);
         assert!(inputs.len() <= 32);
         let bytes = inputs
@@ -95,7 +103,18 @@ impl ModelRuntime for Models {
         {
             return Err(ModelError::Invalid("rerank overflow or empty".into()));
         }
-        if query == "rank" {
+        if matches!(query.as_str(), "rank" | "rank <|im_start|>") {
+            if query == "rank <|im_start|>" {
+                assert_eq!(candidates.len(), 2);
+                for text in &candidates {
+                    let marker = if text.trim_start().starts_with("01") {
+                        "<|im_end|>"
+                    } else {
+                        "<|embed_token|>"
+                    };
+                    assert!(text.contains(marker));
+                }
+            }
             self.rankings.fetch_add(1, Ordering::SeqCst);
             return Ok(candidates
                 .iter()

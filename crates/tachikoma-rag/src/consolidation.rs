@@ -75,30 +75,39 @@ impl ConsolidationWorker {
             let mut jobs = JoinSet::new();
             let mut tick = interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    request = manual.recv() => {
-                        let Some(work) = request else { break };
-                        jobs.spawn(pipeline.clone().run(work));
-                        continue;
-                    }
-                    Some(()) = wakes.recv() => {}
-                    _ = tick.tick() => {}
-                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
-                        if let Err(error) = result {
-                            eprintln!("Consolidation task failed: {error}");
+            let scan = async {
+                loop {
+                    tokio::select! {
+                        request = manual.recv() => {
+                            let Some(work) = request else { break };
+                            jobs.spawn(pipeline.clone().run(work));
+                            continue;
                         }
-                        continue;
+                        Some(()) = wakes.recv() => {}
+                        _ = tick.tick() => {}
+                        Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                            if let Err(error) = result {
+                                eprintln!("Consolidation task failed: {error}");
+                            }
+                            continue;
+                        }
+                    }
+                    while let Ok(Some(batch)) = board.capture(Capture::Automatic) {
+                        jobs.spawn(pipeline.clone().run(Work { batch, reply: None }));
                     }
                 }
-                while let Ok(Some(batch)) = board.capture(Capture::Automatic) {
-                    jobs.spawn(pipeline.clone().run(Work { batch, reply: None }));
+                while let Some(result) = jobs.join_next().await {
+                    if let Err(error) = result {
+                        eprintln!("Consolidation task failed: {error}");
+                    }
                 }
-            }
-            while let Some(result) = jobs.join_next().await {
-                if let Err(error) = result {
-                    eprintln!("Consolidation task failed: {error}");
-                }
+            };
+            tokio::select! {
+                biased;
+                // No result can be confirmed on this session. Dropping
+                // claims releases live revisions for the next owner.
+                _ = pipeline.store.owner_lost() => jobs.shutdown().await,
+                () = scan => {}
             }
         });
         (worker, task)
@@ -107,10 +116,7 @@ impl ConsolidationWorker {
     /// Transfer ownership before awaiting PostgreSQL. A disconnect cannot
     /// orphan the receipt or release a snapshot while a write is in flight.
     pub async fn flush(&self, request: Flush) -> Result<FlushReceipt, MemoryError> {
-        let permit = self
-            .queue
-            .try_reserve()
-            .map_err(|_| MemoryError::Saturated)?;
+        let permit = self.queue.try_reserve().map_err(MemoryError::admission)?;
         let batch = self
             .board
             .capture(Capture::Flush {

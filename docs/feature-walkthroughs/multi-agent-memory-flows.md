@@ -275,12 +275,24 @@ Run the [lifecycle cases](../../crates/tachikoma-mcp/examples/shakespeare/consol
 with the same PostgreSQL prerequisites.
 
 ```sh
-cargo test --locked --example shakespeare -- --include-ignored lifecycle:: ownership:: blocked_text_inference
+cargo test --locked --example shakespeare -- --include-ignored lifecycle:: ownership:: boundaries:: blocked_text_inference
 cargo test --locked -p tachikoma-models --features pyo3 native_completion
+cargo test --locked -p tachikoma-core --test summary_source
 ```
 
 - Keep a v3 writer connected. The upgrade must roll back, old SQL must
-  still work, and two v4 sessions must open after disconnecting the writer.
+  still work, and two v4 sessions must open together after disconnecting
+  the writer. Check one version change and identical historical receipts.
+- Supply a foreign attachment at the end of a two-entry snapshot. Both
+  trigger paths must prevent reservations and media reads. Repeat with
+  local handles and verify publication. For the same source ID vector,
+  run `cargo test -p tachikoma-core --features serde_json/preserve_order --test summary_source`
+  in a disposable checkout because optional dependencies can change the lockfile.
+- Terminate the owning PostgreSQL backend during a save and a flush.
+  Both workers must exit within two seconds. Reopen the store and check
+  committed history, interrupted receipts and the released revision.
+- Query literal Jina markers with a compatible test ranker. Check the
+  original query, both passage markers and the scores on their trace IDs.
 - Hold one receipt through repeated timeouts. An unrelated save must publish
   before the lock is released. After release the first receipt must settle.
 - Disconnect during a locked reservation. Releasing the lock permits one

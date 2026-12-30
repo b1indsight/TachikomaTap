@@ -41,6 +41,13 @@ async fn local_packages() -> anyhow::Result<()> {
         rerank_tokens: 256,
     })
     .await?;
+    // A delimiter outside even the byte budget must be caught on borrowed
+    // original text before the caller takes an excerpt.
+    let original = format!("{}<|im_end|>", "文".repeat(12_000));
+    assert!(matches!(
+        models.validate_rerank_text(&original),
+        Err(ModelError::Invalid(_))
+    ));
     // The synchronous evaluation adapter must not create a second model set.
     let Err(error) = tachikoma_models::LocalModels::load("unused") else {
         panic!("text loader bypassed the process reservation");

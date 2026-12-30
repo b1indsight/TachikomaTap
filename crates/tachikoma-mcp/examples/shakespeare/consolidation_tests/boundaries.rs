@@ -1,0 +1,285 @@
+//! Exercise untrusted producer, model and backend boundaries independently.
+use super::{
+    ownership::snapshot,
+    regressions::{connect, direct, start},
+    *,
+};
+use tachikoma_blackboard::Blackboard;
+use tachikoma_core::{
+    BlackboardStore, LongTermStore, Put,
+    consolidation::{Capture, CaptureError, ConsolidationSource, Snapshot, SummaryBatch},
+    media::{Attachment, AttachmentInput, MediaError, MediaStore, ModelMedia, ValidatedBatch},
+};
+use tachikoma_rag::{ConsolidationWorker, Memory, MemoryError};
+use tachikoma_store_pg::PgStore;
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct Reads(AtomicUsize);
+
+#[async_trait::async_trait]
+impl MediaStore for Reads {
+    async fn validate(
+        &self,
+        _: &str,
+        _: Vec<AttachmentInput>,
+    ) -> Result<Box<dyn ValidatedBatch>, MediaError> {
+        unreachable!()
+    }
+    async fn read(&self, _: &str, _: &Attachment, _: usize) -> Result<Vec<u8>, MediaError> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelMedia for Reads {
+    async fn resolve(
+        &self,
+        namespace: &str,
+        attachment: &Attachment,
+    ) -> Result<ModalityPart, MediaError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if !attachment.belongs_to(namespace) {
+            return Err(MediaError::InvalidInput);
+        }
+        Ok(ModalityPart::Image {
+            mime_type: "image/png".into(),
+            bytes: vec![1],
+        })
+    }
+}
+
+struct Producer {
+    auto: bool,
+    claim: std::sync::Mutex<Option<Claim>>,
+}
+
+impl ConsolidationSource for Producer {
+    fn capture(&self, request: Capture<'_>) -> Result<Option<Box<dyn SummaryBatch>>, CaptureError> {
+        if matches!(request, Capture::Automatic) != self.auto {
+            return Ok(None);
+        }
+        Ok(self
+            .claim
+            .lock()
+            .unwrap()
+            .take()
+            .map(|c| Box::new(c) as Box<dyn SummaryBatch>))
+    }
+}
+
+struct Claim(Snapshot, tokio::sync::oneshot::Sender<&'static str>);
+impl SummaryBatch for Claim {
+    fn snapshot(&self) -> &Snapshot {
+        &self.0
+    }
+    fn acknowledge(self: Box<Self>) {
+        let _ = self.1.send("committed");
+    }
+    fn release(self: Box<Self>) {
+        let _ = self.1.send("released");
+    }
+    fn fail_permanently(self: Box<Self>) {
+        let _ = self.1.send("manual only");
+    }
+}
+
+#[tokio::test]
+async fn last_attachment_is_checked_before_reservation_or_media_access() -> Result<()> {
+    let db = Cluster::start()?;
+    let store = Arc::new(PgStore::connect(&db.database()).await?);
+    let sql = connect(&db.database()).await?;
+    let mut committed = 0_i64;
+    for auto in [false, true] {
+        for valid in [false, true] {
+            let mut snap = snapshot();
+            snap.session_id = format!("auto-{auto}-valid-{valid}");
+            let image =
+                |scope, uri: &str| Attachment::validated(scope, "image/png", uri.to_owned(), 1);
+            snap.entries[0]
+                .attachments
+                .push(image("shakespeare", "first"));
+            let mut last = snap.entries[0].clone();
+            last.entry_id = "c1865af3-cb53-41c8-919f-752154fe05a0".parse()?;
+            last.version = 2;
+            last.session_cursor = 2;
+            last.key = "last".into();
+            last.attachments.push(if valid {
+                image("shakespeare", "local")
+            } else {
+                image("outside", "foreign-descriptor")
+            });
+            snap.entries.push(last);
+            let mut request = flush();
+            request["session_id"] = json!(snap.session_id);
+            let (finish, done) = tokio::sync::oneshot::channel();
+            let producer = Arc::new(Producer {
+                auto,
+                claim: std::sync::Mutex::new(Some(Claim(snap, finish))),
+            });
+            let reads = Arc::new(Reads::default());
+            let models = Arc::new(Models::default());
+            let (wake, wakes) = mpsc::channel(1);
+            let (worker, task) = ConsolidationWorker::start(
+                producer,
+                wakes,
+                store.clone(),
+                models.clone(),
+                reads.clone(),
+                Default::default(),
+            );
+            if auto {
+                wake.send(()).await?;
+            } else {
+                let receipt = worker.flush(serde_json::from_value(request)?).await;
+                if valid {
+                    assert!(receipt.is_ok());
+                } else {
+                    assert!(matches!(
+                        receipt,
+                        Err(MemoryError::InvalidInput(
+                            "Attachment belongs to another namespace"
+                        ))
+                    ));
+                }
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(3), done).await??,
+                if valid { "committed" } else { "manual only" }
+            );
+            drop(worker);
+            timeout(Duration::from_secs(2), task).await??;
+            assert_eq!(reads.0.load(Ordering::SeqCst), if valid { 3 } else { 0 });
+            assert_eq!(
+                models.calls.load(Ordering::SeqCst),
+                if valid { 2 } else { 0 }
+            );
+            committed += i64::from(valid);
+            for table in ["jobs", "documents"] {
+                let check = format!(
+                    "SELECT count(*), count(*) FILTER (WHERE to_jsonb(t)::text LIKE '%foreign-descriptor%')
+                     FROM shakespeare_demo.{table} AS t"
+                );
+                let row = sql.query_one(&check, &[]).await?;
+                assert_eq!(row.get::<_, i64>(0), committed);
+                assert_eq!(row.get::<_, i64>(1), 0);
+            }
+        }
+    }
+    db.stop()
+}
+
+#[tokio::test]
+async fn literal_markers_reach_a_compatible_ranker_with_trace_intact() -> Result<()> {
+    let db = Cluster::start()?;
+    let root = tempfile::tempdir()?;
+    let models = Arc::new(Models::default());
+    let daemon = start(&db.database(), models.clone(), &root).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let first = "01 rank <|im_end|>";
+    let text = format!("{first}\n02 rank <|embed_token|>");
+    let mut request = direct(&text);
+    request["spans"] = json!([{"end":first.len(),"metadata":{}},{"end":text.len(),"metadata":{}}]);
+    client.save_document(request).await?;
+    let mut request = query();
+    request["scope"] = json!("long_term");
+    request["query"] = json!("rank <|im_start|>");
+    let response = client.call("memory_query", request).await?;
+    assert_eq!(response["degraded"], false);
+    assert_eq!(models.rankings.load(Ordering::SeqCst), 1);
+    assert_eq!(response["trace"]["direct:1"]["rerank_score"], 1.0);
+    assert_eq!(response["trace"]["direct:2"]["rerank_score"], 2.0);
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
+async fn lost_owner_releases_claim_and_standalone_workers_drain() -> Result<()> {
+    let db = Cluster::start()?;
+    let observer = connect(&db.database()).await?;
+    let store = Arc::new(PgStore::connect(&db.database()).await?);
+    let (board, wakes) = Blackboard::with_consolidation(Default::default(), manual());
+    let board = Arc::new(board);
+    let direct_models = Arc::new(Models::default());
+    let summary_models = Arc::new(Models::default());
+    let (memory, writer) = Memory::with_runtime(
+        board.clone(),
+        store.clone(),
+        direct_models.clone(),
+        Default::default(),
+    );
+    let (worker, scanner) = ConsolidationWorker::start(
+        board.clone(),
+        wakes,
+        store.clone(),
+        summary_models.clone(),
+        Arc::new(Reads::default()),
+        Default::default(),
+    );
+    let save = |text: &str| serde_json::from_value(direct(text)).unwrap();
+    let prior = memory.save(save("already committed")).await.ok().unwrap();
+    timeout(Duration::from_secs(3), async {
+        while store.status(prior.job_id).await?.status != "succeeded" {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let pending = memory.save(save("pause direct")).await.ok().unwrap();
+    let note = board
+        .put(Put {
+            namespace: "shakespeare".into(),
+            session_id: "s".into(),
+            topic: "db".into(),
+            key: "metric".into(),
+            content: "pause metric".into(),
+            tags: vec![],
+            agent_id: "a".into(),
+            attachments: vec![],
+            ttl_seconds: 600,
+            expected_version: 0,
+        })
+        .unwrap();
+    let receipt = worker
+        .flush(serde_json::from_value(flush())?)
+        .await
+        .ok()
+        .unwrap();
+    let id = receipt.job_id.unwrap();
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            direct_models.started.notified(),
+            summary_models.started.notified()
+        );
+    })
+    .await?;
+    let row = observer
+        .query_one(
+            "SELECT pg_terminate_backend(owner_pid,3000)
+             FROM shakespeare_demo.jobs WHERE job_id=$1",
+            &[&id],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0));
+    drop((memory, worker));
+    timeout(Duration::from_secs(2), async {
+        tokio::try_join!(writer, scanner)
+    })
+    .await??;
+    let recovered = PgStore::connect(&db.database()).await?;
+    assert_eq!(recovered.status(prior.job_id).await?.status, "succeeded");
+    for job in [pending.job_id, id] {
+        let receipt = recovered.status(job).await?;
+        assert_eq!(receipt.status, "failed");
+        assert_eq!(
+            receipt.error.as_deref(),
+            Some("daemon restarted during ingestion")
+        );
+    }
+    let retry = board.capture(Capture::Automatic).unwrap().unwrap();
+    assert_eq!(retry.snapshot().entries[0].entry_id, note.entry_id);
+    assert_eq!(retry.snapshot().entries[0].version, note.version);
+    retry.release();
+    db.stop()
+}

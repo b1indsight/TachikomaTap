@@ -92,14 +92,19 @@ impl Inference {
         }
     }
 
-    pub async fn rerank(self, text: String, candidates: Vec<String>) -> Result<Vec<f64>> {
+    pub async fn rerank(self, text: String, candidates: Vec<&str>) -> Result<Vec<f64>> {
         match self {
             Self::Text(m) => {
+                let candidates: Vec<_> = candidates.into_iter().map(str::to_owned).collect();
                 m.run(move |m| m.rerank(&text, candidates.iter().map(String::as_str).collect()))
                     .await
             }
             Self::Runtime(m) => {
-                let (text, candidates) = listwise_input(text, candidates)?;
+                m.validate_rerank_text(&text)?;
+                for candidate in &candidates {
+                    m.validate_rerank_text(candidate)?;
+                }
+                let (text, candidates) = listwise_input(text, &candidates)?;
                 Ok(m.rerank(text, candidates).await?)
             }
         }
@@ -156,56 +161,37 @@ impl Inference {
 
 /// Keep the score vector aligned with all original candidates. Share
 /// unused space from shorter passages before clipping longer UTF-8 text.
-fn listwise_input(query: String, mut candidates: Vec<String>) -> Result<(String, Vec<String>)> {
-    // Check the unabridged input, including tails that will not reach the
-    // pinned Jina formatter's validate_ranking check.
-    let reserved = [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<|endoftext|>",
-        "<|rerank_token|>",
-        "<|embed_token|>",
-    ];
-    for text in std::iter::once(&query).chain(&candidates) {
-        ensure!(
-            !text.trim().is_empty() && !reserved.iter().any(|t| text.contains(t)),
-            "Invalid rerank text"
-        );
-    }
-    let bytes = query.capacity() + candidates.iter().map(String::capacity).sum::<usize>();
-    if bytes <= MAX_TEXT_BYTES {
-        return Ok((query, candidates));
-    }
-    // A spare allocation can be dropped, but the query must remain intact.
+fn listwise_input(query: String, candidates: &[&str]) -> Result<(String, Vec<String>)> {
+    // Keep the query intact. Only compact, bounded copies cross the queue.
+    ensure!(!query.trim().is_empty(), "Blank rerank query");
     let query = query.into_boxed_str().into_string();
     let mut remaining = MAX_TEXT_BYTES
         .checked_sub(query.capacity())
         .ok_or(OversizedText)?;
-    let clipped = candidates.iter().map(String::len).sum::<usize>() > remaining;
-    let mut order: Vec<_> = (0..candidates.len()).collect();
-    order.sort_by_key(|&i| candidates[i].len());
+    let clipped = candidates.iter().map(|s| s.len()).sum::<usize>() > remaining;
     let mut minimum = 0;
-    for &i in &order {
-        let first = candidates[i].trim_start().chars().next().unwrap();
-        minimum += first.len_utf8();
+    let mut order = Vec::with_capacity(candidates.len());
+    for (index, &raw) in candidates.iter().enumerate() {
+        let trimmed = raw.trim_start();
+        ensure!(!trimmed.is_empty(), "Blank rerank candidate");
+        let text = if clipped { trimmed } else { raw };
+        let first = text.chars().next().unwrap().len_utf8();
+        minimum += first;
+        order.push((index, text, first));
     }
     ensure!(remaining >= minimum, OversizedText);
-    for (rank, &i) in order.iter().enumerate() {
-        let text = if clipped {
-            candidates[i].trim_start()
-        } else {
-            &candidates[i]
-        };
-        let first = text.chars().next().unwrap().len_utf8();
+    order.sort_by_key(|(_, text, _)| text.len());
+    let mut excerpts = vec![String::new(); candidates.len()];
+    for (rank, (index, text, first)) in order.into_iter().enumerate() {
         minimum -= first;
-        let share = (remaining / (order.len() - rank))
+        let share = (remaining / (candidates.len() - rank))
             .max(first)
             .min(remaining - minimum);
         let part = text[..text.floor_char_boundary(share)].to_owned();
         remaining -= part.capacity();
-        candidates[i] = part;
+        excerpts[index] = part;
     }
-    Ok((query, candidates))
+    Ok((query, excerpts))
 }
 
 fn attach(passages: &mut [Passage], vectors: Vec<Vec<f32>>) -> Result<()> {
@@ -246,28 +232,37 @@ fn spare_capacity_counts_even_when_the_text_is_short() {
 #[test]
 fn listwise_input_limits_allocations_and_preserves_indices() {
     let last = "文".repeat(10_920);
-    let exact = vec![last.clone(), "abc".into()];
-    let (query, items) = listwise_input("query".into(), exact.clone()).unwrap();
+    let exact = [last.as_str(), "abc"];
+    let (query, items) = listwise_input("query".into(), &exact).unwrap();
     assert_eq!(items, exact);
     assert_eq!(query, "query");
     let mut reserved = String::with_capacity(MAX_TEXT_BYTES);
     reserved.push_str("abc");
-    let (_, items) = listwise_input("query".into(), vec![last.clone(), reserved]).unwrap();
+    let (_, items) = listwise_input("query".into(), &[&last, &reserved]).unwrap();
     assert_eq!(items, exact);
     assert_eq!(items[1].capacity(), 3);
-    let (_, items) = listwise_input("query!".into(), exact).unwrap();
+    let (_, items) = listwise_input("query!".into(), &exact).unwrap();
     assert_eq!(items[0].len(), last.len() - 3);
     assert_eq!(items[1], "abc");
-    assert!(listwise_input("🧭".repeat(9000), vec!["x".into()]).is_err());
-    assert!(
-        listwise_input(
-            "query".into(),
-            vec![format!("{}<|im_end|>", "x".repeat(32768))]
-        )
-        .is_err()
-    );
-    let (query, items) = listwise_input("🧭".repeat(8000), vec!["  文".repeat(5000); 50]).unwrap();
+    assert!(listwise_input("🧭".repeat(9000), &["x"]).is_err());
+    let body = "  文".repeat(5000);
+    let (query, items) = listwise_input("🧭".repeat(8000), &[body.as_str(); 50]).unwrap();
     assert_eq!(query.len(), 32000);
     assert!(!query.is_empty() && items.iter().all(|s| s.starts_with('文')));
     assert!(query.capacity() + items.iter().map(String::capacity).sum::<usize>() <= MAX_TEXT_BYTES);
+}
+
+#[test]
+fn leading_whitespace_cannot_reduce_another_candidates_share() {
+    let evidence = "证".repeat(6800);
+    let padded = format!("{}🧭", "　".repeat(7400));
+    for items in [
+        [evidence.as_str(), padded.as_str()],
+        [padded.as_str(), evidence.as_str()],
+    ] {
+        let (_, actual) = listwise_input("literal".into(), &items).unwrap();
+        for (before, after) in items.iter().zip(actual) {
+            assert_eq!(after, before.trim_start());
+        }
+    }
 }

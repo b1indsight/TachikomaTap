@@ -173,7 +173,13 @@ status checks and conditional updates with delays from 100 ms to five
 seconds. Keep the slot occupied through lock timeouts without new inference.
 Only confirmed success acknowledges the captured versions. A confirmed
 failure leaves [manual recovery](#consolidation-triggers) available.
-A restart loses the live payload, so uncommitted jobs from dead backends fail.
+
+When the PostgreSQL driver exits, both workers stop accepting work and
+cancel outstanding operations. A lost session cannot resolve an uncertain
+commit. Dropping the claim makes the live versions eligible again without
+acknowledging them. On reconnect the store fails unfinished receipts left
+by dead owners and preserves committed ones. Recapturing the same committed
+snapshot reuses its receipt. A process restart loses the live payload.
 
 ---
 
@@ -202,8 +208,14 @@ page rolls back the entire upgrade.
 default to `direct_save` and `direct_ingest`. A summary source uses
 `blackboard:summary:` followed by a SHA-256 digest of the namespace,
 session and ordered revision descriptors. A [read-only source](../../crates/tachikoma-core/src/consolidation.rs)
-borrows one snapshot, checks order and unique entry IDs, and includes a
-digest of all revision fields, including the volatile body, tags and expiry.
+borrows one snapshot and checks order, unique entry IDs and attachment
+ownership. Every attachment must belong to the snapshot namespace before
+serialization, reservation or media access. The wire descriptor omits
+the private namespace. A mismatch suppresses automatic recapture of the
+whole batch and returns a generic error without the descriptor.
+The source digest uses fixed field order for each record, including nested
+attachments, and preserves both array orders. The revision digest covers
+all entry fields, including the volatile body, tags and expiry.
 The trigger does not affect identity. The [reservation](../../crates/tachikoma-store-pg/src/reserve_summary.sql)
 compares the complete citation object on conflict and returns only a job
 UUID. A manual retry after failure reserves a new job on the same document.
@@ -442,9 +454,11 @@ hybrid or reranked queries and limits these requests to 50 results.
 The shared runtime ranks the whole candidate pool in one listwise call.
 Charge the query and candidate string capacities against 32,768 bytes.
 Copy exact text into compact strings when only spare capacity exceeds the
-limit. Check reserved markers before shortening. Preserve the complete
-query and reserve one nonblank character per candidate before sharing the
-remaining bytes, shortest first. Each UTF-8 prefix ends at a character
+limit. The selected adapter checks borrowed originals before shortening.
+Preserve the complete query. When clipping, remove leading whitespace
+before ordering by byte length and reserve one nonblank character per
+candidate before sharing the remaining bytes, shortest first.
+Each UTF-8 prefix ends at a character
 boundary. The [runtime](local-models-and-mcp.md#b-text-only-jina-reranking)
 can shorten the excerpts further to fit the formatted token budget.
 Only the model sees excerpts.

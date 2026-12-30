@@ -8,7 +8,7 @@ use tachikoma_core::{
     Attempt, Block, Deleted, FailureUpdate, Filters, Job, LongTermStore, MemoryDelete, Parent,
     Passage, Provenance, Save, Search, Start, Tier,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_postgres::{Client, NoTls, Row, types::Json};
 use uuid::Uuid;
 
@@ -16,7 +16,10 @@ mod dense;
 mod migration;
 mod search;
 
-pub struct PgStore(Mutex<State>);
+pub struct PgStore {
+    state: Mutex<State>,
+    connection: watch::Sender<()>,
+}
 
 struct State {
     client: Client,
@@ -30,7 +33,7 @@ struct State {
 impl PgStore {
     /// Cancel unfinished reservations on this daemon's connection only.
     pub async fn cancel_pending(&self) -> Result<()> {
-        let mut state = self.0.lock().await;
+        let mut state = self.state.lock().await;
         state.closing = true;
         // A dropped query future releases the mutex, but the backend can
         // still be waiting on a row. Fence prior commands before cleanup
@@ -63,7 +66,11 @@ impl PgStore {
 
     async fn open(database: &str, model: Option<&str>) -> Result<Self> {
         let (mut client, connection) = tokio_postgres::connect(database, NoTls).await?;
+        // Only the driver owns this receiver. It drops on permanent session
+        // loss, independently of the client mutex or any pending SQL.
+        let (lifetime, guard) = watch::channel(());
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err(error) = connection.await {
                 eprintln!("PostgreSQL connection failed: {error}");
             }
@@ -77,12 +84,15 @@ impl PgStore {
             FROM pg_settings WHERE name='lock_timeout' AND (setting::int=0 OR setting::int>1000)",
             )
             .await?;
-        Ok(Self(Mutex::new(State {
-            client,
-            closing: false,
-            vectors: None,
-            checkpoint: model.map(str::to_owned),
-        })))
+        Ok(Self {
+            connection: lifetime,
+            state: Mutex::new(State {
+                client,
+                closing: false,
+                vectors: None,
+                checkpoint: model.map(str::to_owned),
+            }),
+        })
     }
 }
 
@@ -133,8 +143,12 @@ fn block(row: Row) -> Block {
 
 #[async_trait]
 impl LongTermStore for PgStore {
+    async fn owner_lost(&self) {
+        self.connection.closed().await;
+    }
+
     async fn enqueue(&self, request: &Save) -> Result<Job> {
-        let state = self.0.lock().await;
+        let state = self.state.lock().await;
         ensure!(!state.closing, "Daemon shutting down");
         let row = state
             .client
@@ -156,7 +170,7 @@ impl LongTermStore for PgStore {
     }
 
     async fn enqueue_summary(&self, source: &SummarySource<'_>) -> Result<Uuid> {
-        let state = self.0.lock().await;
+        let state = self.state.lock().await;
         ensure!(!state.closing, "Daemon shutting down");
         let row = state
             .client
@@ -194,7 +208,7 @@ impl LongTermStore for PgStore {
         reason: &str,
         delay: std::time::Duration,
     ) -> Result<()> {
-        let changed = self.0.lock().await.client.execute(
+        let changed = self.state.lock().await.client.execute(
             "UPDATE jobs SET status='retry_pending',error=$3,
                 retry_at=clock_timestamp()+$4 * interval '1 second'
              WHERE job_id=$1 AND attempt_count=$2 AND status='running' AND job_kind='blackboard_consolidate'
@@ -205,7 +219,7 @@ impl LongTermStore for PgStore {
     }
 
     async fn begin(&self, attempt: Attempt) -> Result<Start> {
-        let state = self.0.lock().await;
+        let state = self.state.lock().await;
         let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
             &[&attempt.job_id, &attempt.number];
         let changed = state.client.execute(
@@ -232,7 +246,7 @@ impl LongTermStore for PgStore {
     async fn fail(&self, attempt: Attempt, reason: &str) -> Result<FailureUpdate> {
         // A timed-out begin can leave either side of the transition durable.
         // An old attempt can never cancel its successor or its backoff.
-        let row = self.0.lock().await.client.query_opt(
+        let row = self.state.lock().await.client.query_opt(
             "UPDATE jobs SET status='failed',retry_at=NULL,error=$3
              WHERE job_id=$1 AND owner_pid=pg_backend_pid()
                AND owner_start=(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())
@@ -254,7 +268,7 @@ impl LongTermStore for PgStore {
         model: Option<&str>,
     ) -> Result<()> {
         let id = attempt.job_id;
-        let mut state = self.0.lock().await;
+        let mut state = self.state.lock().await;
         ensure!(!passages.is_empty(), "Empty replacement");
         if let Some(checkpoint) = &state.checkpoint {
             ensure!(
@@ -328,7 +342,7 @@ impl LongTermStore for PgStore {
 
     async fn status(&self, id: Uuid) -> Result<Job> {
         Ok(job(self
-            .0
+            .state
             .lock()
             .await
             .client
@@ -341,7 +355,7 @@ impl LongTermStore for PgStore {
             request.document_id.is_some() != request.source_id.is_some(),
             "Expected one selector"
         );
-        let mut state = self.0.lock().await;
+        let mut state = self.state.lock().await;
         state.vectors = None;
         let tx = state.client.transaction().await?;
         // Lock the document before counting children or cancelling jobs. A
@@ -382,7 +396,7 @@ impl LongTermStore for PgStore {
         keys: &[(Uuid, Uuid)],
     ) -> Result<HashMap<Uuid, Parent>> {
         let (ids, revisions): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
-        let rows = self.0.lock().await.client.query(
+        let rows = self.state.lock().await.client.query(
             "SELECT parent_id, parent_title,
                 string_agg(joiner || substr(content, overlap_prefix_len + 1) || suffix, '' ORDER BY position) AS body
              FROM documents JOIN passages USING (document_id)
@@ -410,7 +424,7 @@ impl LongTermStore for PgStore {
         search: Search<'_>,
         limit: usize,
     ) -> Result<Vec<Block>> {
-        let mut state = self.0.lock().await;
+        let mut state = self.state.lock().await;
         let rows = state.candidates(namespace, filters, search, limit).await?;
         Ok(rows.into_iter().map(block).collect())
     }

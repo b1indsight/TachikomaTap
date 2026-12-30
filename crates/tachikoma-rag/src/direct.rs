@@ -95,7 +95,11 @@ impl Queue {
             };
             // Dropping this worker drops all three futures, including a
             // reservation whose HTTP caller disappeared before the reply.
-            tokio::join!(reserve, write, reconcile);
+            tokio::select! {
+                biased;
+                _ = store.owner_lost() => {}
+                _ = async { tokio::join!(reserve, write, reconcile); } => {}
+            }
         });
         (
             Self {
@@ -112,7 +116,7 @@ impl Queue {
             .writes
             .clone()
             .try_reserve_owned()
-            .map_err(|_| MemoryError::Saturated)?;
+            .map_err(MemoryError::admission)?;
         let (reply, receipt) = oneshot::channel();
         self.reservations
             .try_send(Reservation {
@@ -120,7 +124,7 @@ impl Queue {
                 slot,
                 reply,
             })
-            .map_err(|_| MemoryError::Saturated)?;
+            .map_err(MemoryError::admission)?;
         receipt.await.map_err(|e| MemoryError::Store(e.into()))?
     }
 }

@@ -7,7 +7,7 @@ use tachikoma_core::{
 };
 use tachikoma_store_pg::PgStore;
 
-fn snapshot() -> Snapshot {
+pub(super) fn snapshot() -> Snapshot {
     Snapshot {
         namespace: "shakespeare".into(),
         session_id: "s".into(),

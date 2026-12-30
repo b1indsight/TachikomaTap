@@ -199,7 +199,7 @@ async fn rerank(result: &mut Response, models: Inference, text: String) {
     let candidates: Vec<_> = result
         .blocks
         .iter()
-        .map(|hit| hit.content.clone())
+        .map(|hit| hit.content.as_str())
         .collect();
     let scores = models.rerank(text, candidates).await;
     match scores {

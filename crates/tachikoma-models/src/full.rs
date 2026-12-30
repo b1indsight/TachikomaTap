@@ -197,6 +197,10 @@ impl ModelRuntime for FullModels {
         Ok(vectors)
     }
 
+    fn validate_rerank_text(&self, text: &str) -> Result<(), ModelError> {
+        crate::validate_jina_text(text)
+    }
+
     async fn rerank(&self, query: String, candidates: Vec<String>) -> Result<Vec<f64>, ModelError> {
         if candidates.is_empty() || candidates.len() > 125 {
             return Err(ModelError::Invalid("expected 1–125 candidates".into()));
@@ -204,6 +208,7 @@ impl ModelRuntime for FullModels {
         let mut budget = Budget::default();
         budget.container(&candidates)?;
         for text in std::iter::once(&query).chain(&candidates) {
+            self.validate_rerank_text(text)?;
             budget.text(text)?;
             if text.trim().is_empty() {
                 return Err(ModelError::Invalid("blank rerank text".into()));

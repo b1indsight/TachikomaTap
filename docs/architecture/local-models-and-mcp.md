@@ -103,7 +103,12 @@ Qwen3 backbone and projector in the same safetensors file. Both runtime
 paths pin the local modeling code and config hashes and reject a local
 `custom_generate` entry before loading any Jina implementation. Both reject
 Qwen turn delimiters, end-of-text tokens and Jina embedding markers in the
-query or any candidate before formatting the prompt. The full path uses
+query or any candidate before formatting the prompt. Both Jina adapters
+inspect the original text in Rust, including tails beyond the excerpt.
+The full runtime checks borrowed strings before queue admission and checks
+the actual excerpts again before inference. Other runtimes can accept
+these literal markers through the default `validate_rerank_text` hook.
+The full path uses
 that revision's prompt and marker positions, checks the formatted token
 count against `rerank_tokens` and obtains cosine scores from one listwise
 forward pass. On overflow, halve Unicode candidate prefixes and measure
