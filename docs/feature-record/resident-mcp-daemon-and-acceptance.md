@@ -40,17 +40,24 @@ Signal the process during work and restart on the same endpoint. Expect a
 bounded stop, empty live state, retained committed originals and jobs,
 and no abandoned running receipt. Exercise invalid startup and forced drain.
 A concurrent startup must leave the final upload slot available. An occupied
-port must fail explicitly. Verify that an admitted save with more than four
-attachments always reports the count limit before layout or clock checks.
+port must fail before loading even invalid model packages. Check that the
+address is reusable after failed initialization. Initialize MCP with the
+listener origin and without Origin on both ephemeral and custom routes.
+Expect HTTP 403 for a different origin. Verify that an admitted save with
+more than four attachments always reports the count limit before layout
+or clock checks.
 
 ### Cross-module interface and behavior
 
 The models-gated Rust binary in tachikoma-mcp reads environment settings,
-opens LocalMedia, checks writability under its publication lock,
+reserves the validated loopback address without listening, opens LocalMedia,
+checks writability under its publication lock,
 loads FullModels once and passes shared handles, Chunking
 and Policy to the existing service. Add a configurable loopback endpoint to
 the production runtime constructor path while keeping existing constructors
-on ephemeral ports. PgStore::production owns migrations, locking, checkpoint
+on ephemeral ports. Listen on the reserved socket once dependencies are
+ready. Configure rmcp with its actual HTTP origin and retain Host checks.
+PgStore::production owns migrations, locking, checkpoint
 checks and interrupted job recovery. Keep routing, scheduling, ingestion and
 summary transitions in their [existing modules](../architecture/overview.md).
 Delegate termination to Daemon::stop and bound runtime teardown. Report the
@@ -61,6 +68,7 @@ MCP tools, remote access or inference providers.
 
 A separate server would duplicate transport and shutdown semantics. Starting
 a process per client would lose shared live state and multiply model memory.
-A fallback to exact search or text-only inference would hide a broken deployment.
+Releasing a probe socket would let another process claim the address during
+model startup. A fallback to exact search or text-only inference would hide a broken deployment.
 Require native indexes and all three packages for this executable, retaining
 the inexpensive example for development.

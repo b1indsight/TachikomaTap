@@ -109,10 +109,11 @@ flowchart LR
 
 The [resident binary](../../crates/tachikoma-mcp/src/bin/tachikoma-tap/main.rs)
 in `tachikoma-mcp` reads the [operator settings](../feature-walkthroughs/resident-mcp.md),
-opens one persistent LocalMedia and loads one FullModels. It calls
-`Daemon::production_at`, which opens PgStore in indexed mode and binds a
-validated loopback route. Existing embedded constructors keep ephemeral
-ports. SIGINT, SIGTERM or permanent store session loss lead through
+reserves the loopback address with `Endpoint::bind`, opens one persistent
+LocalMedia and loads one FullModels. `Daemon::production_on` opens PgStore
+in indexed mode before listening on the reserved socket. Embedded callers
+can still use `Daemon::production_at` or the ephemeral constructors.
+SIGINT, SIGTERM or permanent store session loss lead through
 `Daemon::run_until` to the [shared drain](local-models-and-mcp.md).
 The process exits on session loss so a supervisor can restart it.
 

@@ -26,7 +26,7 @@ use tachikoma_rag::ConsolidationWorker;
 use tachikoma_rag::{Memory, MemoryError};
 use tachikoma_store_pg::PgStore;
 use tokio::{
-    net::TcpListener,
+    net::TcpSocket,
     sync::{oneshot, watch},
     task::JoinHandle,
 };
@@ -366,6 +366,13 @@ pub enum EndpointError {
 #[error("Cannot bind MCP listener ({})", .0.kind())]
 pub struct BindError(#[source] pub std::io::Error);
 
+/// An exclusively bound loopback socket. Dropping it releases the reservation
+/// even when initialization fails or the startup future is cancelled.
+pub struct BoundEndpoint {
+    socket: TcpSocket,
+    path: String,
+}
+
 impl Endpoint {
     /// Require a stable port and a static path without Axum route parameters.
     pub fn new(listen: SocketAddr, path: String) -> Result<Self, EndpointError> {
@@ -387,6 +394,30 @@ impl Endpoint {
             return Err(EndpointError::Path);
         }
         Ok(Self { listen, path })
+    }
+
+    /// Reserve the address without accepting connections during startup.
+    pub fn bind(self) -> Result<BoundEndpoint, BindError> {
+        let socket = match self.listen {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .map_err(BindError)?;
+        if let Err(error) = socket.bind(self.listen) {
+            if error.kind() != std::io::ErrorKind::AddrInUse {
+                return Err(BindError(error));
+            }
+            // A previous listener may have left connections in TIME_WAIT.
+            // Linux permits two unlistened sockets with SO_REUSEADDR to
+            // share a port, so keep it off during dependency initialization.
+            socket.set_reuseaddr(true).map_err(BindError)?;
+            socket.bind(self.listen).map_err(BindError)?;
+            socket.set_reuseaddr(false).map_err(BindError)?;
+        }
+        Ok(BoundEndpoint {
+            socket,
+            path: self.path,
+        })
     }
 
     fn ephemeral() -> Self {
@@ -417,9 +448,21 @@ impl Daemon {
         .await
     }
 
-    /// Open the indexed store before binding the requested loopback endpoint.
+    /// Reserve the requested address before opening the indexed store.
     pub async fn production_at(
         endpoint: Endpoint,
+        database: &str,
+        models: Arc<dyn ModelRuntime>,
+        media: Arc<dyn ModelMedia>,
+        chunks: Chunking,
+        policy: Policy,
+    ) -> anyhow::Result<Self> {
+        Self::production_on(endpoint.bind()?, database, models, media, chunks, policy).await
+    }
+
+    /// Start on a socket reserved before the caller loaded the shared models.
+    pub async fn production_on(
+        endpoint: BoundEndpoint,
         database: &str,
         models: Arc<dyn ModelRuntime>,
         media: Arc<dyn ModelMedia>,
@@ -447,7 +490,7 @@ impl Daemon {
         policy: Policy,
     ) -> anyhow::Result<Self> {
         Self::serve(
-            Endpoint::ephemeral(),
+            Endpoint::ephemeral().bind()?,
             PgStore::connect(database).await?,
             chunks,
             Mode::Runtime(models, media, policy),
@@ -466,7 +509,7 @@ impl Daemon {
         models: Option<Arc<dyn TextModels>>,
     ) -> anyhow::Result<Self> {
         Self::serve(
-            Endpoint::ephemeral(),
+            Endpoint::ephemeral().bind()?,
             PgStore::connect(database).await?,
             Chunking::default(),
             Mode::Text(models, None),
@@ -482,7 +525,7 @@ impl Daemon {
     ) -> anyhow::Result<Self> {
         let store = PgStore::production(database, models.model_id()).await?;
         Self::serve(
-            Endpoint::ephemeral(),
+            Endpoint::ephemeral().bind()?,
             store,
             chunking,
             Mode::Text(Some(models), None),
@@ -493,7 +536,7 @@ impl Daemon {
     /// Run the model-free daemon with a caller-owned persistent media store.
     pub async fn with_media(database: &str, media: Arc<dyn MediaStore>) -> anyhow::Result<Self> {
         Self::serve(
-            Endpoint::ephemeral(),
+            Endpoint::ephemeral().bind()?,
             PgStore::connect(database).await?,
             Chunking::default(),
             Mode::Text(None, Some(media)),
@@ -502,7 +545,7 @@ impl Daemon {
     }
 
     async fn serve(
-        endpoint: Endpoint,
+        endpoint: BoundEndpoint,
         store: PgStore,
         chunking: Chunking,
         mode: Mode,
@@ -519,10 +562,11 @@ impl Daemon {
                 .await??
             }
         };
-        let listener = TcpListener::bind(endpoint.listen)
-            .await
-            .map_err(BindError)?;
-        let url = format!("http://{}{}", listener.local_addr()?, endpoint.path);
+        // Match Tokio's Unix listener behavior for immediate restarts.
+        endpoint.socket.set_reuseaddr(true).map_err(BindError)?;
+        let listener = endpoint.socket.listen(1024).map_err(BindError)?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let url = format!("{origin}{}", endpoint.path);
         let store = Arc::new(store);
         let (handlers, shutdown) = watch::channel(false);
         let (board, memory, consolidation, writer, scanner, blocking) = match mode {
@@ -582,6 +626,7 @@ impl Daemon {
             },
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default()
+                .with_allowed_origins([origin])
                 .with_legacy_session_mode(false)
                 .with_json_response(true),
         );

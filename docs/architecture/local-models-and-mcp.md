@@ -182,6 +182,11 @@ Python exceptions during inference stay `Inference`. Callers own backoff and ret
 
 `tachikoma-mcp` uses the official Rust MCP SDK (`rmcp`) mounted over `axum` Streamable HTTP so multiple concurrent agents connect to the single daemon process.
 
+All constructors keep rmcp's Host checks and allow one HTTP origin derived
+from the actual listener address, including the assigned port. The path is
+independent of this policy. Native clients can omit `Origin`. See the
+[connection examples](../feature-walkthroughs/resident-mcp.md#start-and-connect).
+
 ### MCP Tool Surface
 
 | MCP Tool | Purpose | Key Input Fields | Key Output Fields |

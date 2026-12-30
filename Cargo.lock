@@ -1646,6 +1646,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "reqwest",
  "rmcp",
  "serde_json",
  "tachikoma-blackboard",

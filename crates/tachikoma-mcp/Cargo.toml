@@ -23,6 +23,7 @@ tachikoma-store-pg = { path = "../tachikoma-store-pg" }
 tokio.workspace = true
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio-postgres = "0.7"
 async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

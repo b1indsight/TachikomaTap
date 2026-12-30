@@ -459,6 +459,55 @@ async fn closing_one_store_releases_only_its_own_advisory_lock() -> Result<()> {
     db.stop()
 }
 
+/// Exercise the transport policy with the same MCP request on both embedded
+/// ephemeral URLs and the resident service's custom route.
+async fn check_origins(url: &str) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let mut parsed = reqwest::Url::parse(url)?;
+    let origin = parsed.origin().ascii_serialization();
+    parsed.set_port(Some(1)).unwrap();
+    let other_port = parsed.origin().ascii_serialization();
+    for (header, status) in [
+        (None, 200),
+        (Some(origin.as_str()), 200),
+        (Some(other_port.as_str()), 403),
+        (Some("https://example.invalid"), 403),
+        (Some("invalid origin"), 403),
+    ] {
+        let mut request = client
+            .post(url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-11-25","capabilities":{},
+                    "clientInfo":{"name":"local","version":"1"}
+                }}),
+            );
+        if let Some(value) = header {
+            request = request.header("Origin", value);
+        }
+        let response = request.send().await?;
+        assert_eq!(response.status(), status, "{header:?} at {url}");
+        if status == 200 {
+            let body = response.json::<Value>().await?;
+            assert!(body["result"]["serverInfo"].is_object(), "{body}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn origin_policy_uses_the_assigned_loopback_port() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::start(&db.database()).await?;
+    check_origins(&daemon.url).await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
 /// A supervisor must be able to reuse the same endpoint after the database
 /// drops its owner while the model is still processing a live revision.
 #[tokio::test]
@@ -468,11 +517,10 @@ async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> 
     db.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_textsearch")?;
     let database = db.database();
     let root = tempfile::tempdir()?;
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let models = Arc::new(Models::default());
-    let start = async || {
-        Daemon::production_at(
-            tachikoma_mcp::Endpoint::new(addr, "/agent/mcp".into())?,
+    let start = async |endpoint| {
+        Daemon::production_on(
+            endpoint,
             &database,
             models.clone(),
             Arc::new(LocalMedia::open(root.path(), Default::default())?),
@@ -481,9 +529,28 @@ async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> 
         )
         .await
     };
-    let daemon = start().await?;
+    let reserve = |addr| {
+        tachikoma_mcp::Endpoint::new(addr, "/agent/mcp".into())
+            .unwrap()
+            .bind()
+    };
+    let mut retries = 3;
+    let (addr, endpoint) = loop {
+        let candidate = std::net::TcpListener::bind("[::1]:0")
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))?
+            .local_addr()?;
+        match reserve(candidate) {
+            Ok(endpoint) => break (candidate, endpoint),
+            Err(e) if retries > 0 && e.0.kind() == std::io::ErrorKind::AddrInUse => retries -= 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err());
+    assert!(matches!(reserve(addr), Err(e) if e.0.kind() == std::io::ErrorKind::AddrInUse));
+    let daemon = start(endpoint).await?;
     let url = format!("http://{addr}/agent/mcp");
     assert_eq!(daemon.url, url);
+    check_origins(&url).await?;
     let client = Client::connect(&url).await?;
     client.call("blackboard_put", put("pause metric")).await?;
     let receipt = client.call("blackboard_flush", flush()).await?;
@@ -498,7 +565,7 @@ async fn resident_owner_loss_releases_endpoint_and_recovers_job() -> Result<()> 
     .unwrap_err();
     assert!(error.to_string().contains("PostgreSQL session lost"));
     assert!(std::net::TcpStream::connect(addr).is_err());
-    let daemon = start().await?;
+    let daemon = start(reserve(addr)?).await?;
     let reader = Client::connect(&url).await?;
     assert_eq!(reader.sync("s", 0).await?["entries"], json!([]));
     assert_eq!(

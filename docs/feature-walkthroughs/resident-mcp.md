@@ -75,8 +75,8 @@ extensions, index definitions and checkpoint identity and applies its
 [transactional migrations](../architecture/memory-and-rag.md#implemented-text-storage)
 through schema version 6 in `shakespeare_demo`. Follow the
 [upgrade procedure](postgres-memory.md#upgrade-and-verify) for older demo
-data. Failed migrations roll back. A later port conflict can occur after
-a successful upgrade. Restore the coordinated backup for a downgrade.
+data. Failed migrations roll back. Restore the coordinated backup for a
+downgrade.
 
 ## Start and connect
 
@@ -87,9 +87,19 @@ environment above, run the built binary in the foreground.
 "${CARGO_TARGET_DIR:-target}/debug/tachikoma-tap"
 ```
 
-Expect `Listening on http://127.0.0.1:8787/mcp` after the asset directory
-opens for read and write, the shared model runtime loads and the indexed
-store opens. Configure every MCP client for Streamable HTTP at this URL.
+After validating configuration, the binary reserves the address. An occupied
+port causes exit 98 before the asset check, model load or database migration.
+Startup failure or cancellation releases the socket. The process starts
+listening on that same socket and prints `Listening on http://127.0.0.1:8787/mcp`
+only after the assets, shared models and indexed store are ready.
+
+Configure every MCP client for Streamable HTTP at the printed URL. Native
+clients may omit `Origin`. Under the [MCP transport policy](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#security-warning),
+rmcp checks any supplied origin against the listener's HTTP scheme, literal
+IP and port. Use `http://127.0.0.1:8787` for the default or `http://[::1]:8787`
+for an IPv6 listener on that port. Omit the route, even for a custom path.
+A mismatched origin returns HTTP 403. The SDK's Host restrictions also apply.
+
 The process probes the opened asset directory on a blocking worker under
 the same exclusive lock as media publication. An active writer can delay
 startup. Failure to create, write, sync or remove the probe stops startup.
@@ -127,13 +137,17 @@ Look for a live note and a long-term summary with the original entry ID.
 Use another namespace and expect no matches.
 
 For reproducible acceptance, run these commands from the workspace root.
-Each test starts its own disposable cluster. Stop any resident service first
+Database tests start disposable clusters. Stop any resident service first
 to free model memory. The first command uses deterministic model doubles,
 including [retry and shutdown cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs).
 The second also needs native indexes and auto_explain. The last launches the
 [actual executable](../../crates/tachikoma-mcp/tests/resident.rs) with
 the local packages and a fresh private asset directory. Allow several minutes.
-The test occupies the first port and expects the binary to exit with code 98
+The suite checks MCP initialization with matching, missing and rejected
+origins on an ephemeral port and a custom route. The binary test with empty
+model packages checks that a port conflict takes precedence and that a
+subsequent model failure releases the address. The offline process test
+occupies the first port and expects the binary to exit with code 98
 for a listener address in use. Only this failure permits the test to select
 another port, up to three times. After readiness, restart must succeed on
 the same address on the first attempt. The binary never changes ports itself.
@@ -162,11 +176,16 @@ For audio and video see the separate [multimodal exercise](postgres-memory.md#sa
 The macOS CPU run used PostgreSQL 17.7 with both extensions, Python 3.12,
 the manifest-checked embedding and Jina packages and an installed BF16
 Gemma 4 instruct package. The process test passed with manual and automatic
-summaries, hybrid text search, PNG upload and URI reuse. It held an
-unfinished HTTP body across SIGTERM, checked an empty board and the
-completed flush receipt on restart, then stopped the second process with
-SIGINT. A separate launch used the default URL. Invalid queue capacity,
-invalid database settings and an occupied port each failed before readiness.
+summaries, hybrid text search, PNG upload and URI reuse. It waited for
+`100 Continue` on an MCP initialize request, sent SIGTERM and verified that
+new connections stopped. It then sent the pending body and received the
+matching successful MCP response before exit. Restart on the same address
+showed an empty board and a completed flush receipt. SIGINT stopped the
+second process. A separate launch used the default URL. Invalid queue
+capacity, invalid database settings and an occupied port each failed before
+readiness. With the asset lock held by another process, startup reserved
+the address without accepting connections. SIGTERM released it without a
+readiness line.
 
 The [lifecycle fixture](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
 used controlled inference to hold a running job during PostgreSQL session

@@ -9,6 +9,7 @@ use tachikoma_models::FullModels;
 use tokio::signal::unix::{SignalKind, signal};
 
 async fn start(config: Config) -> Result<Daemon> {
+    let endpoint = config.endpoint.bind()?;
     let media = tokio::task::spawn_blocking(move || {
         let media = LocalMedia::open(config.assets, Default::default())
             .context("Cannot open TACHIKOMA_ASSETS")?;
@@ -22,8 +23,8 @@ async fn start(config: Config) -> Result<Daemon> {
     let models = FullModels::load(config.models).await.context(
         "Local model startup failed (packages, Python environment or inference budgets)",
     )?;
-    Daemon::production_at(
-        config.endpoint,
+    Daemon::production_on(
+        endpoint,
         &config.database,
         Arc::new(models),
         Arc::new(media),
