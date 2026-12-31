@@ -37,3 +37,7 @@ test = true
 name = "tachikoma-tap"
 path = "src/bin/tachikoma-tap/main.rs"
 required-features = ["models"]
+
+[[example]]
+name = "logseq"
+required-features = ["models"]

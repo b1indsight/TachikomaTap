@@ -1,0 +1,145 @@
+"""Read a local Logseq Markdown graph without resolving links or executing markup."""
+
+import datetime as dt
+import os
+import re
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+
+@contextmanager
+def directory(path):
+    """Open each component relative to its verified parent, including the graph root."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Expected an absolute path without traversal")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def graph():
+    """Decode the unique local graph marker by name only."""
+    prefix = "logseq_local_"
+    suffix = os.environ["LOGSEQ_MARKER_SUFFIX"]
+    if not re.fullmatch(r"[^+/]+\+\+[^+/]+\.transit", suffix):
+        raise ValueError("Expected two final components of the local marker")
+    with directory(Path.home() / ".logseq/graphs") as fd:
+        (marker,) = [
+            name
+            for name in os.listdir(fd)
+            if name.startswith(prefix + "++")
+            and name.endswith("++" + suffix)
+            and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+        ]
+    return Path(marker[len(prefix) : -len(".transit")].replace("++", "/"))
+
+
+def markdown(root):
+    """Only top-level regular visible files are in scope."""
+    for kind in ("pages", "journals"):
+        with directory(root / kind) as fd:
+            for name in sorted(os.listdir(fd)):
+                if name.startswith(".") or not name.lower().endswith(".md"):
+                    continue
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                file = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+                )
+                with os.fdopen(file, encoding="utf-8-sig") as source:
+                    if not os.path.samestat(info, os.fstat(file)):
+                        raise ValueError("File changed during inventory")
+                    yield kind, name[:-3], source.read()
+
+
+def journal_date(title):
+    """Never infer a decision date from a filesystem timestamp."""
+    try:
+        return dt.date.fromisoformat(title.replace("_", "-")).isoformat()
+    except ValueError:
+        return None
+
+
+def blocks(text):
+    """Parse indented bullets, retaining continuation lines and fenced code."""
+    stack = []
+    rows = []
+    fence = None
+    for line_no, line in enumerate(text.splitlines(), 1):
+        match = re.match(r"^(\s*)[-*+]\s+(.*)", line)
+        if match and not fence:
+            indent = len(match[1].expandtabs(4))
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            rows.append(
+                {"line": line_no, "parents": [i for _, i in stack], "text": match[2]}
+            )
+            stack.append((indent, len(rows) - 1))
+        elif rows:
+            rows[-1]["text"] += "\n" + line
+        elif line.strip():
+            rows.append({"line": line_no, "parents": [], "text": line})
+        stripped = (match[2] if match and not fence else line).lstrip()
+        if fence and stripped.startswith(fence):
+            fence = None
+        elif not fence and stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+    for row in rows:
+        row["text"] = row["text"].strip()
+        row["refs"] = re.findall(r"\[\[([^\[\]\n]+)\]\]", row["text"])
+    return rows
+
+
+def inventory(root):
+    """Freeze original block coordinates alongside one-based searchable span IDs."""
+    sources = []
+    documents = []
+    for number, (kind, title, text) in enumerate(markdown(root)):
+        rows = blocks(text)
+        sid = f"d{number:04}"
+        date = journal_date(title) if kind == "journals" else None
+        metadata = {"kind": kind, "date": date}
+        sources.append(dict(source=sid, title=title, blocks=rows, **metadata))
+        spans = []
+        chunks = []
+        end = -1
+        for row in rows:
+            body = row["text"]
+            if not body or len(body) > 300 or "\0" in body or "<|" in body:
+                continue
+            path = [title] + [rows[i]["text"][:60] for i in row["parents"][-3:]]
+            heading = " / ".join(path)
+            if "\0" in heading:
+                continue
+            end += 1 + len(body.encode())
+            spans.append(
+                {
+                    "end": end,
+                    "heading_path": heading,
+                    "metadata": {"line": row["line"], "refs": row["refs"]},
+                }
+            )
+            chunks.append(body)
+            row["id"] = f"{sid}:{len(spans)}"
+        if chunks:
+            documents.append(
+                {
+                    "namespace": "logseq",
+                    "source_id": sid,
+                    "title": title,
+                    "agent_id": "local",
+                    "metadata": metadata,
+                    "content": "\n".join(chunks),
+                    "spans": spans,
+                }
+            )
+    return sources, documents
