@@ -100,11 +100,14 @@ ordered sequence before scoring, including when two splits happen to
 select the same intents. It rejects missing, extra, mismatched, duplicated
 and reordered rows.
 Candidate IDs must be unique within each list. The union must match the
-recorded count, include at least the size of the dense pool (up to 50
-in-scope blocks), and have at most 100 entries. Reranking covers up to 50
-from the union and the result has the first five available hits. Missing
-entries fail validation. These checks detect accidental mix-ups and cannot
-authenticate deliberate rewrites.
+recorded count and contain at least as many entries as the dense search
+returns (the smaller of the route depth and the number of in-scope blocks).
+The original run, `control` and `heading` use 50 per route and allow up to
+100 distinct candidates. For `depth100` and `depth200` the union limits are
+200 and 400 respectively. All runs rerank the first 50 available candidates
+and return the first five available hits. Missing entries fail validation.
+These checks detect accidental mix-ups and cannot authenticate deliberate
+rewrites.
 
 ## What the labels establish
 
@@ -197,9 +200,26 @@ invalidates the comparison. Keep diagnostics private.
 
 The [synthetic retrieval test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
 uses deterministic models and a disposable database. Run
-`cargo test --locked --example shakespeare hybrid_trials` to verify a
-rank-51 rescue, identical children with different headings, and the effect
-of an explicit metadata restriction with a second namespace present.
+`cargo test --locked --example shakespeare hybrid_trials` to check both
+route depths against more than 200 matches and confirm that each trial
+reranks exactly 50 passages. It also checks a rank-51 rescue, identical
+children with different headings, and the effect of an explicit metadata
+restriction with a second namespace present.
+
+### Original baseline on the final v2 snapshot
+
+The original run covered all 67 questions (44 development, 23 holdout).
+Across the 58 answerable questions, the two routes together recovered
+79.31% of required evidence on average. After fusion, 74.14% reached
+the reranker.
+
+| Hit@5 | Recall@5 | Complete@5 | MRR@5 | nDCG@5 |
+| ---: | ---: | ---: | ---: | ---: |
+| .7241 | .6897 | .6552 | .6026 | .6102 |
+
+All nine questions without supporting evidence returned results. Each query
+used one embedding and one reranker call. Warm p50/p95 were 515/817 ms.
+The comparisons below use separate control runs for each split.
 
 ### Development comparison on the final v2 snapshot
 

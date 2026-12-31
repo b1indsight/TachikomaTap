@@ -441,6 +441,8 @@ async fn hybrid_trials_recover_children_within_the_filtered_rerank_budget() -> R
     let mut parts = vec!["sensor reset after a long dream"];
     parts.extend(["sleep"; 50]);
     parts.extend(["sensor sensor"; 50]);
+    // Keep both routes above 200 matches without displacing the rank-51 child.
+    parts.extend(["sensor maintenance notes from an unrelated voyage across the ocean"; 150]);
     let mut end = 0;
     let mut spans: Vec<_> = parts
         .iter()
@@ -476,11 +478,11 @@ async fn hybrid_trials_recover_children_within_the_filtered_rerank_budget() -> R
     );
     let mut request = json!({"namespace":"shakespeare","scope":"long_term","mode":"hybrid",
         "query":"sensor","filters":{"metadata":{"play":"Hamlet"}},"top_k":1,"rerank":true});
-    for trial in [
-        HybridTrial::Control,
-        HybridTrial::Depth100,
-        HybridTrial::Depth200,
-        HybridTrial::Heading,
+    for (trial, depth) in [
+        (HybridTrial::Control, 50),
+        (HybridTrial::Depth100, 100),
+        (HybridTrial::Depth200, 200),
+        (HybridTrial::Heading, 50),
     ] {
         memory.hybrid_trial = trial;
         let result = memory
@@ -491,15 +493,19 @@ async fn hybrid_trials_recover_children_within_the_filtered_rerank_budget() -> R
         ensure!(result.trace.keys().all(|k| k.starts_with("scene:")));
         ensure!(!result.formatted_context.contains("excluded"));
         let trace = serde_json::to_value(&result.trace)?;
-        ensure!(
-            trace
+        for (field, expected) in [
+            ("lexical_rank", depth),
+            ("vector_rank", depth),
+            ("rerank_score", 50),
+        ] {
+            let count = trace
                 .as_object()
                 .unwrap()
                 .values()
-                .filter(|v| v["rerank_score"].is_number())
-                .count()
-                == 50
-        );
+                .filter(|v| v[field].is_number())
+                .count();
+            assert_eq!(count, expected, "{field} count at depth {depth}");
+        }
         match trial {
             HybridTrial::Control => ensure!(!result.trace.contains_key("scene:1")),
             HybridTrial::Heading => {
