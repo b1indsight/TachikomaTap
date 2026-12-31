@@ -7,7 +7,7 @@ from pathlib import Path
 
 from cases import proposals, revise_decisions, select, validate
 from corpus import blocks, markdown
-from evaluate import freeze, load, read, revise
+from evaluate import freeze, load, read, revise, selection_id
 from score import aggregate, report, score
 
 
@@ -254,6 +254,79 @@ class ScoreTest(unittest.TestCase):
         ):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 report(sources, inputs, rows, selection="frozen-dev")
+
+    def test_expanded_pool_keeps_cutoffs_and_replay_boundaries(self):
+        # At depth 100 the union may exceed 100 but only 50 children reach Jina.
+        ids = [str(i) for i in range(151)]
+        sources = [{"kind": "pages", "blocks": [{"id": i} for i in ids]}]
+        intent = {"query": "sensor", "metadata": {}}
+        label = {"scene": "cross_block", "split": "dev", "gold": ["0", "120"]}
+        selection = selection_id("snapshot", "dev", "depth100")
+        row = {
+            "intent": intent,
+            "ordinal": 0,
+            "selection": selection,
+            "trial": "depth100",
+            "pool_count": 150,
+            "pool": ids[:150],
+            "ranked": ids[:50],
+            "hits": ids[:5],
+            "embed": 1,
+            "rerank": 1,
+            "input_bytes": 2048,
+            "ms": 12,
+        }
+
+        def replay(candidate, trial="depth100", control=None):
+            return report(
+                sources,
+                [(intent, label)],
+                [candidate],
+                trial=trial,
+                control=control,
+                selection=selection_id("snapshot", "dev", trial),
+            )
+
+        binding = selection_id("snapshot", "dev", "control")
+        baseline = dict(
+            row,
+            trial="control",
+            selection=binding,
+            pool=ids[:80],
+            pool_count=80,
+            hits=ids[1:6],
+        )
+        stats = replay(row, control=([baseline], binding))["dev"]["all"]
+        self.assertEqual((stats["wins"], stats["losses"]), (1, 0))
+        with self.assertRaises(ValueError):
+            replay(row, control=([baseline], "wrong-split"))
+        self.assertEqual(
+            (stats["pool"], stats["ranked"], stats["input_bytes"]), (150, 50, 2048)
+        )
+        self.assertEqual(
+            (stats["missed_union"], stats["missed_fusion"], stats["missed_top5"]),
+            (0, 1, 0),
+        )
+        for change in [
+            {"trial": "control"},
+            {"selection": selection_id("snapshot", "holdout", "depth100")},
+            {"selection": selection_id("snapshot", "dev", "control")},
+            {"pool_count": 99, "pool": ids[:99]},
+            {"ranked": ids[:51]},
+            {"rerank": 2},
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay(row | change)
+        for trial in ("control", None):
+            with self.assertRaises(ValueError):
+                replay(
+                    dict(
+                        row,
+                        trial=trial,
+                        selection=selection_id("snapshot", "dev", trial),
+                    ),
+                    trial,
+                )
 
     def test_legacy_rows_require_explicit_compatibility(self):
         ids = ["a"]

@@ -6,13 +6,27 @@ from statistics import fmean
 
 from cases import SCENES
 
+TRIAL_DEPTH = {"control": 50, "depth100": 100, "depth200": 200, "heading": 50}
+TOTALS = {
+    "embed",
+    "rerank",
+    "pool",
+    "ranked",
+    "input_bytes",
+    "missed_union",
+    "missed_fusion",
+    "missed_top5",
+    "wins",
+    "losses",
+}
 
-def score(label, result, kinds, metadata):
+
+def score(label, result, kinds, metadata, *, trial=None):
     """A hit must be a ranked evidence block. Credit each required fact once."""
     gold = set(label["gold"])
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if (
-        not 1 <= len(pool) <= 100
+        not 1 <= len(pool) <= 2 * TRIAL_DEPTH.get(trial, 50)
         or len(ranked) != min(50, len(pool))
         or len(hits) != min(5, len(ranked))
         or any(
@@ -25,12 +39,33 @@ def score(label, result, kinds, metadata):
     ):
         raise ValueError("Invalid retrieval trace")
     row = {key: result[key] for key in ("ms", "embed", "rerank")}
+    if trial:
+        if (
+            type(result["input_bytes"]) is not int
+            or result["input_bytes"] <= 0
+            or any(
+                type(result[k]) is not int or result[k] != 1
+                for k in ("embed", "rerank")
+            )
+        ):
+            raise ValueError("Invalid trial costs")
+        row.update(
+            pool=len(pool), ranked=len(ranked), input_bytes=result["input_bytes"]
+        )
     if metadata:
         row["filter_leak"] = int(any(kinds[i] != metadata["kind"] for i in pool))
     if not gold:
         row["false_positive"] = int(bool(hits))
         return row
 
+    if trial:
+        union = gold.intersection(pool)
+        selected = gold.intersection(ranked)
+        row.update(
+            missed_union=len(gold - union),
+            missed_fusion=len(union - selected),
+            missed_top5=len(selected.difference(hits)),
+        )
     positions = [i for i, item in enumerate(hits, 1) if item in gold]
     ideal = sum(1 / math.log2(i + 1) for i in range(1, min(5, len(gold)) + 1))
     row.update(
@@ -62,9 +97,7 @@ def aggregate(rows):
     ms = sorted(values.pop("ms"))
     result["positive"] = len(values.get("hit", []))
     for key, items in values.items():
-        result[key] = (
-            sum(items) if key in ("embed", "rerank") else round(fmean(items), 5)
-        )
+        result[key] = sum(items) if key in TOTALS else round(fmean(items), 5)
     for p in (50, 95):
         result[f"p{p}_ms"] = round(ms[math.ceil(len(ms) * p / 100) - 1], 2)
     return result
@@ -87,9 +120,17 @@ def verify_sequence(inputs, results, selection):
             raise ValueError("Detached or truncated result")
 
 
-def report(sources, inputs, results, *, selection):
+def report(sources, inputs, results, *, selection, trial=None, control=None):
     """Keep scope-specific denominators separate and reject incomplete runs."""
+    if trial is not None and (trial not in TRIAL_DEPTH or selection is None):
+        raise ValueError("Invalid trial")
     verify_sequence(inputs, results, selection)
+    if control is not None:
+        if not trial or trial == "control":
+            raise ValueError("Expected a candidate trial")
+        control, control_selection = control
+        # A paired comparison must pass every standalone control replay check.
+        report(sources, inputs, control, trial="control", selection=control_selection)
     kinds = {
         row["id"]: source["kind"]
         for source in sources
@@ -98,14 +139,21 @@ def report(sources, inputs, results, *, selection):
     }
     scope_counts = Counter(kinds.values())
     groups = defaultdict(lambda: defaultdict(list))
-    for (intent, label), result in zip(inputs, results, strict=True):
-        # A successful dense search contributes up to 50 distinct in-scope IDs,
+    for i, ((intent, label), result) in enumerate(zip(inputs, results, strict=True)):
+        # A successful dense search fills the requested depth with in-scope IDs,
         # even when the lexical route produces no matches.
         scope = intent["metadata"].get("kind")
         available = scope_counts[scope] if scope else len(kinds)
-        if len(result["pool"]) < min(50, available):
+        if result.get("trial") != trial:
+            raise ValueError("Trial mismatch")
+        if len(result["pool"]) < min(TRIAL_DEPTH.get(trial, 50), available):
             raise ValueError("Missing dense candidates")
-        row = score(label, result, kinds, intent["metadata"])
+        row = score(label, result, kinds, intent["metadata"], trial=trial)
+        if control is not None and label["gold"]:
+            # Each paired query has the same denominator for both rankings.
+            old = len(set(label["gold"]).intersection(control[i]["hits"]))
+            new = len(set(label["gold"]).intersection(result["hits"]))
+            row.update(wins=int(new > old), losses=int(new < old))
         for split in ("overall", label["split"]):
             groups[split][label["scene"]].append(row)
             groups[split]["all"].append(row)
