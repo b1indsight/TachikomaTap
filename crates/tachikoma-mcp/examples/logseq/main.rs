@@ -27,6 +27,7 @@ struct Measured {
     documents: AtomicUsize,
     queries: AtomicUsize,
     rankings: AtomicUsize,
+    input_bytes: AtomicUsize,
 }
 
 impl TextModels for Measured {}
@@ -50,6 +51,10 @@ impl Embedder for Measured {
 impl Reranker for Measured {
     fn rerank(&self, text: &str, candidates: Vec<&str>) -> Result<Vec<f64>> {
         self.rankings.fetch_add(1, Relaxed);
+        self.input_bytes.store(
+            text.len() + candidates.iter().map(|s| s.len()).sum::<usize>(),
+            Relaxed,
+        );
         self.inner.rerank(text, candidates)
     }
 }
@@ -123,14 +128,19 @@ async fn main() -> Result<()> {
         documents: 0.into(),
         queries: 0.into(),
         rankings: 0.into(),
+        input_bytes: 0.into(),
     });
     let cluster = cluster::Cluster::start()?;
     let store = PgStore::connect(&cluster.database()).await?;
-    let (memory, writer) = Memory::start(
+    let (mut memory, writer) = Memory::start(
         Arc::new(Blackboard::default()),
         Arc::new(store),
         Some(models.clone()),
     );
+    let trial = std::env::var("LOGSEQ_TRIAL").unwrap_or_default();
+    if !trial.is_empty() {
+        memory.hybrid_trial = serde_json::from_value(json!(trial))?;
+    }
     for line in fs::read_to_string("documents.jsonl")?.lines() {
         timeout(
             Duration::from_secs(300),
@@ -151,6 +161,10 @@ async fn main() -> Result<()> {
         let intent: Value = serde_json::from_str(line)?;
         let mut value = search(&memory, &models, &intent).await?;
         // Persist the actual request after timing. No labels enter the worker.
+        if !trial.is_empty() {
+            value["trial"] = json!(memory.hybrid_trial);
+            value["input_bytes"] = json!(models.input_bytes.load(Relaxed));
+        }
         value["selection"] = json!(selection);
         value["intent"] = intent;
         value["ordinal"] = ordinal.into();

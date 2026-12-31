@@ -16,7 +16,7 @@ from pathlib import Path
 
 from cases import revise_decisions, select, validate
 from corpus import graph, inventory
-from score import report
+from score import TRIAL_DEPTH, report
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -100,7 +100,7 @@ def load(root, split, *, version=2):
     return manifest, sources, selected
 
 
-def measure(root, output, inputs, models, selection):
+def measure(root, output, inputs, models, selection, trial):
     """Use local weights and a fresh cluster. A short alias fits Unix socket paths."""
     for line in MODEL_MANIFEST.read_text().splitlines():
         expected, name = line.split()
@@ -113,6 +113,7 @@ def measure(root, output, inputs, models, selection):
     env = dict(
         os.environ,
         LOGSEQ_SELECTION=selection,
+        LOGSEQ_TRIAL=trial or "",
         PYTHONPATH=sysconfig.get_path("purelib"),
         PYTHONDONTWRITEBYTECODE="1",
         HF_HUB_OFFLINE="1",
@@ -154,6 +155,22 @@ def private_directory(name):
     return path
 
 
+def selection_id(snapshot, split, trial):
+    """Keep the original v2 binding for historical runs without trials."""
+    binding = f"{snapshot}:{split}"
+    if trial:
+        binding += f":{trial}"
+    return hashlib.sha256(binding.encode()).hexdigest()
+
+
+def read_run(directory, snapshot, inputs):
+    if (directory / "snapshot.sha256").read_text() != snapshot:
+        raise ValueError("Snapshot mismatch")
+    if read(directory / "intents.jsonl") != [q for q, _ in inputs]:
+        raise ValueError("Intent mismatch")
+    return read(directory / "results.jsonl")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -167,6 +184,9 @@ def main():
     replay = commands.add_parser("replay")
     replay.add_argument("--results", type=Path, required=True)
     replay.add_argument(
+        "--control", type=Path, help="Verified control trial for paired recall"
+    )
+    replay.add_argument(
         "--legacy-v1",
         action="store_true",
         help="Allow unbound v1 result rows for a v1 snapshot only",
@@ -175,6 +195,7 @@ def main():
         command.add_argument(
             "--split", choices=["dev", "holdout", "all"], default="dev"
         )
+        command.add_argument("--trial", choices=TRIAL_DEPTH)
         command.add_argument("--snapshot", type=Path, required=True)
     for command in (run, freeze_cmd, replay, revise_cmd):
         command.add_argument("--name", required=True)
@@ -193,6 +214,8 @@ def main():
             else:
                 root = args.snapshot.resolve()
                 legacy = args.command == "replay" and args.legacy_v1
+                if legacy and args.trial:
+                    raise ValueError("Trials require v2")
                 manifest, sources, inputs = load(
                     root, args.split, version=1 if legacy else 2
                 )
@@ -201,26 +224,36 @@ def main():
                         "Warning: v1 has no per-row intent binding. Result order cannot be verified."
                     )
                 snapshot = digest(root / "manifest.json")
-                # The manifest pins both the ordered questions and their assignments.
-                selection = hashlib.sha256(
-                    f"{snapshot}:{args.split}".encode()
-                ).hexdigest()
+                selection = selection_id(snapshot, args.split, args.trial)
+                control = None
                 if args.command == "run":
                     results = output
                     (output / "snapshot.sha256").write_text(snapshot)
-                    measure(root, output, inputs, args.models.resolve(), selection)
+                    measure(
+                        root,
+                        output,
+                        inputs,
+                        args.models.resolve(),
+                        selection,
+                        args.trial,
+                    )
                 else:
                     results = args.results
-                    if (results / "snapshot.sha256").read_text() != snapshot:
-                        raise ValueError("Snapshot mismatch")
-                if read(results / "intents.jsonl") != [q for q, _ in inputs]:
-                    raise ValueError("Intent mismatch")
+                    if args.control:
+                        control = (
+                            read_run(args.control, snapshot, inputs),
+                            selection_id(snapshot, args.split, "control"),
+                        )
                 summary = report(
                     sources,
                     inputs,
-                    read(results / "results.jsonl"),
+                    read_run(results, snapshot, inputs),
+                    control=control,
                     selection=None if legacy else selection,
+                    trial=args.trial,
                 )
+                if args.trial:
+                    summary["trial"] = args.trial
                 summary["synthetic"] = manifest["synthetic"]
                 (output / "summary.json").write_text(json.dumps(summary, indent=2))
         except Exception:  # noqa: BLE001 - all tracebacks can contain private data

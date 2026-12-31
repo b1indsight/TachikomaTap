@@ -35,3 +35,21 @@ existing [memory API](memory-and-rag.md). It has no service endpoint.
   detect accidental input changes and do not authenticate an untrusted run.
 
 See the [walkthrough](../feature-walkthroughs/logseq.md) for boundaries and metrics.
+
+## Offline hybrid comparisons
+
+The MCP crate enables RAG's `retrieval-eval` feature through a development
+dependency. The example selects one policy on its own memory instance before
+ingestion. No trial setting enters the MCP request schema. The control uses
+the original 50 results per route. A deeper trial changes only the two
+store limits on hybrid text queries. The heading trial appends up to 160
+Unicode characters of the child's existing heading path after the body for
+listwise scoring. No extra parent or sibling reads occur. The same revision
+checks, fusion cutoff, filters, passage IDs and final context assembly apply.
+
+For trials, the selection digest includes the trial name after the split.
+Each row records the worker's actual policy and UTF-8 input byte count.
+The scorer checks the trial, pool bounds and model calls. On paired replay
+it also validates the control against its own selection digest and the same
+ordered questions before computing wins and losses. Historical v2 digests
+and score reports remain unchanged when the trial flag is omitted.
