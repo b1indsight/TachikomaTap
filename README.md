@@ -90,3 +90,8 @@ models, document embedding cache, `summary.json`, `splits.tsv` and per-question
 dedicated absolute directory to preserve them across `cargo clean`.
 See the [measured results](docs/feature-walkthroughs/shakespeare/README.md)
 and the [evaluation walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#full-play-retrieval-evaluation).
+
+## Logseq retrieval evaluation
+
+Use the [offline walkthrough](docs/feature-walkthroughs/logseq.md) to measure
+long-term block retrieval with synthetic fixtures or a private frozen snapshot.
