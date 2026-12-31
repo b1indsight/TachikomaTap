@@ -22,7 +22,7 @@ RELATIONS = [
 DECISION = re.compile(
     "改为|换成|决定|改成|选择|不再|采用|喜欢|偏好|习惯|放弃|改用|打算|计划|倾向|准备"
 )
-TOKEN = re.compile(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_-]{2,29}(?![\w.-])", re.ASCII)
+TOKEN = re.compile(r"(?<![\w.-])[A-Za-z][A-Za-z0-9_-]{2,29}(?![\w-]|\.[\w-])", re.ASCII)
 SCENES = (
     "decision",
     "latest_mention",
@@ -61,23 +61,40 @@ def topics(text):
     return {token.casefold() for token in TOKEN.findall(text)}
 
 
-def decision_evidence(dated):
+def decision_evidence(rows):
     """Resolve chronological neighbors before checking suitability as evidence."""
-    indexed = [row for row in dated if "id" in row]
-    decisions = [row for row in indexed if DECISION.search(row["text"])]
+    journals = [r for r in rows if r["kind"] == "journals"]
+    if any(not r["date"] for r in journals):
+        return None
+    dated = sorted(journals, key=lambda r: r["date"])
+    decisions = [row for row in dated if DECISION.search(row["text"])]
     if not decisions:
         return None
     last = decisions[-1]
-    prior = [row for row in indexed if row["date"] < last["date"]]
-    pair = [prior[-1], last] if prior else [last, indexed[-1]]
-    # For ties, stable date sorting keeps the frozen journal's block order.
+    prior = [row for row in dated if row["date"] < last["date"]]
+    pair = [prior[-1], last] if prior else [last, dated[-1]]
     if pair[0]["date"] == pair[1]["date"] or not all(map(eligible, pair)):
         return None
-    return pair, bool(prior)
+
+    # Stable date sorting preserves journal order. Never infer a same-day
+    # order across files or when the source lines cannot establish it.
+    qualifier = ""
+    for endpoint in pair:
+        day = [row for row in dated if row["date"] == endpoint["date"]]
+        if len(day) > 1:
+            lines = [row.get("line") for row in day]
+            if (
+                len({r["source"] for r in day}) != 1
+                or None in lines
+                or lines != sorted(set(lines))
+            ):
+                return None
+            qualifier = "同日有多条时按日志从上到下，取最后一条打算或取舍，另一天取最后一次提及。"
+    return pair, bool(prior), qualifier
 
 
 def revise_decisions(sources, cases):
-    """Drop unsupported v1 cases without changing any surviving intent or split."""
+    """Keep v1 splits and evidence, disambiguating only ordered same-day ties."""
     anchors = {
         label["anchor"]
         for _, label in cases
@@ -85,19 +102,26 @@ def revise_decisions(sources, cases):
     }
     mentions = defaultdict(list)
     for source in sources:
-        if not source["date"]:
+        if source["kind"] != "journals":
             continue
         for row in source["blocks"]:
             for anchor in anchors & topics(row["text"]):
-                mentions[anchor].append(dict(row, date=source["date"]))
+                mentions[anchor].append(
+                    dict(
+                        row,
+                        date=source["date"],
+                        source=source["source"],
+                        kind=source["kind"],
+                    )
+                )
 
     kept = []
     for intent, label in cases:
         if label["scene"] == "decision" and "anchor" in label:
-            dated = sorted(mentions[label["anchor"]], key=lambda row: row["date"])
-            choice = decision_evidence(dated)
+            choice = decision_evidence(mentions[label["anchor"]])
             if not choice or [r["id"] for r in choice[0]] != label["gold"]:
                 continue
+            intent = {**intent, "query": intent["query"] + choice[2]}
         kept.append((intent, label))
     return kept
 
@@ -146,16 +170,16 @@ def proposals(anchor, rows, absent):
         )
         yield ask(scene, f"请汇总两处关于 {anchor} 的记录，各自说了什么？", rows)
 
-    dated = sorted((r for r in rows if r["date"]), key=lambda r: r["date"])
-    choice = decision_evidence(dated)
+    choice = decision_evidence(rows)
     if choice:
-        pair, previous = choice
+        pair, previous, qualifier = choice
         query = (
             f"日志里关于 {anchor} 最近有什么打算或取舍？上回在另一天提到它时说了什么？"
             if previous
             else f"日志里关于 {anchor} 有什么打算或取舍？后来最后一次记录了什么？"
         )
-        yield ask("decision", query, pair, "journals")
+        yield ask("decision", query + qualifier, pair, "journals")
+    dated = sorted((r for r in rows if r["date"]), key=lambda r: r["date"])
     if len(dated) < 2 or len({r["date"] for r in dated}) != len(dated):
         return
     if all(map(eligible, dated)):

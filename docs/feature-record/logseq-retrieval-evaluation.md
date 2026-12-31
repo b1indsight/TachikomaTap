@@ -12,8 +12,9 @@ synthetic freeze produces separate query and evidence files. A measured run
 reports retrieval quality, evidence completeness, conflicting versions, scope
 violations, false positives and warmed resource costs per scenario and split.
 Changed inputs must fail verification. Version 2 also rejects swapped,
-duplicated or incomplete results and excludes decisions that would skip a
-short indexed mention. A separate revision preserves the original snapshot
+duplicated, incomplete or wrong-split results. Decisions cannot skip a
+short or unindexed mention. Same-day questions specify the ordering when
+the evidence is unambiguous. A separate revision preserves the original snapshot
 and surviving split assignments. The synthetic tests include a case
 where a ranked hit satisfies only one of two required facts.
 

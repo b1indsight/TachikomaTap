@@ -70,8 +70,26 @@ def aggregate(rows):
     return result
 
 
-def report(sources, inputs, results, *, legacy_v1=False):
+def verify_sequence(inputs, results, selection):
+    """Check all bindings before scoring. Only verified v1 inputs pass None."""
+    for ordinal, ((intent, _), result) in enumerate(zip(inputs, results, strict=True)):
+        if selection is None:
+            if set(result) != {"hits", "pool", "ranked", "ms", "embed", "rerank"}:
+                raise ValueError("Expected original v1 result fields")
+        elif (
+            result.get("selection") != selection
+            or type(result.get("ordinal")) is not int
+            or result["ordinal"] != ordinal
+            or result.get("intent") != intent
+            or type(result.get("pool_count")) is not int
+            or result["pool_count"] != len(result["pool"])
+        ):
+            raise ValueError("Detached or truncated result")
+
+
+def report(sources, inputs, results, *, selection):
     """Keep scope-specific denominators separate and reject incomplete runs."""
+    verify_sequence(inputs, results, selection)
     kinds = {
         row["id"]: source["kind"]
         for source in sources
@@ -80,15 +98,7 @@ def report(sources, inputs, results, *, legacy_v1=False):
     }
     scope_counts = Counter(kinds.values())
     groups = defaultdict(lambda: defaultdict(list))
-    for ordinal, ((intent, label), result) in enumerate(
-        zip(inputs, results, strict=True)
-    ):
-        if not legacy_v1 and (
-            result.get("ordinal") != ordinal
-            or result.get("intent") != intent
-            or result.get("pool_count") != len(result["pool"])
-        ):
-            raise ValueError("Detached or truncated result")
+    for (intent, label), result in zip(inputs, results, strict=True):
         # A successful dense search contributes up to 50 distinct in-scope IDs,
         # even when the lexical route produces no matches.
         scope = intent["metadata"].get("kind")

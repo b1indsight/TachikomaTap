@@ -74,7 +74,10 @@ New freezes use v2. To reproduce an older aggregate, set `V1` and
 `RESULTS` to the private v1 snapshot and run directories. Only an explicit
 legacy replay accepts v1. It warns because old rows have no intent or
 ordinal, so even a successful replay cannot establish that their order is
-correct. Do not convert old result rows into v2 measurements.
+correct. Legacy mode requires a v1 manifest and exactly the original result
+fields. It rejects v2 rows. Rebuild the worker and rerun any preliminary
+v2 results without selection digests. Never backfill IDs or change versions
+in place.
 
 ```sh
 "$PYO3_PYTHON" -B "$D/evaluate.py" replay --legacy-v1 --split all \
@@ -87,11 +90,15 @@ correct. Do not convert old result rows into v2 measurements.
 Use the original selection in place of `all` for a single-split legacy run.
 `revise` verifies v1 and writes an independent v2 directory using the same
 corpus. It removes unsupported automatic decision pairs without refilling
-slots or changing surviving intents, evidence or splits. It never reopens
-the graph. A fresh freeze performs a new selection and may differ.
+slots or changing surviving evidence or splits. It narrows the wording
+of ordered same-day ties. It never reopens the graph. A fresh freeze
+performs a new selection and may differ.
 
-Each v2 row includes the exact private intent and its position in the
-selected run. Replay rejects missing, duplicated and reordered rows.
+Each v2 row includes the exact private intent, its position and a digest
+binding the manifest to the requested split. Replay checks the entire
+ordered sequence before scoring, including when two splits happen to
+select the same intents. It rejects missing, extra, mismatched, duplicated
+and reordered rows.
 Candidate IDs must be unique within each list. The union must match the
 recorded count, include at least the size of the dense pool (up to 50
 in-scope blocks), and have at most 100 entries. Reranking covers up to 50
@@ -113,11 +120,14 @@ The searchable corpus is shared. Source separation applies to annotated evidence
   cue while retaining the topic. They do not test fully lexical-free recall.
 * Two-occurrence topics test distinct blocks in one document or across
   documents. Each labeled block represents one required piece of evidence.
-  Decision questions use the last indexed decision cue and the previous
-  distinct day's last mention. With no earlier mention they use the last
-  later mention. Ties follow frozen journal block order. Both endpoints
-  must pass the prose filter. A short or otherwise unsuitable neighbor
-  disqualifies the pair, even if a more distant block would qualify.
+  Decision questions use the last decision cue and the previous distinct
+  day's last mention. With no earlier mention they use the last later
+  mention. Dates come from all matching journal blocks, including short
+  and unindexed mentions. An unknown journal date or an unsuitable endpoint
+  disqualifies the pair. Where a day has multiple mentions the query
+  explicitly asks for the last relevant decision and the other day's last
+  mention in top-to-bottom order. This requires one file per endpoint day
+  with strictly increasing line numbers. Otherwise the case is excluded.
   Co-occurrence can misidentify the subject or relation.
 * Latest mention tests the most recent dated occurrence. Earlier mentions
   can remain true. Only explicit replacements count as updates with expired

@@ -100,7 +100,7 @@ def load(root, split, *, version=2):
     return manifest, sources, selected
 
 
-def measure(root, output, inputs, models):
+def measure(root, output, inputs, models, selection):
     """Use local weights and a fresh cluster. A short alias fits Unix socket paths."""
     for line in MODEL_MANIFEST.read_text().splitlines():
         expected, name = line.split()
@@ -112,6 +112,7 @@ def measure(root, output, inputs, models):
     lib = sysconfig.get_config_var("LIBDIR")
     env = dict(
         os.environ,
+        LOGSEQ_SELECTION=selection,
         PYTHONPATH=sysconfig.get_path("purelib"),
         PYTHONDONTWRITEBYTECODE="1",
         HF_HUB_OFFLINE="1",
@@ -200,10 +201,14 @@ def main():
                         "Warning: v1 has no per-row intent binding. Result order cannot be verified."
                     )
                 snapshot = digest(root / "manifest.json")
+                # The manifest pins both the ordered questions and their assignments.
+                selection = hashlib.sha256(
+                    f"{snapshot}:{args.split}".encode()
+                ).hexdigest()
                 if args.command == "run":
                     results = output
                     (output / "snapshot.sha256").write_text(snapshot)
-                    measure(root, output, inputs, args.models.resolve())
+                    measure(root, output, inputs, args.models.resolve(), selection)
                 else:
                     results = args.results
                     if (results / "snapshot.sha256").read_text() != snapshot:
@@ -214,7 +219,7 @@ def main():
                     sources,
                     inputs,
                     read(results / "results.jsonl"),
-                    legacy_v1=legacy,
+                    selection=None if legacy else selection,
                 )
                 summary["synthetic"] = manifest["synthetic"]
                 (output / "summary.json").write_text(json.dumps(summary, indent=2))

@@ -117,6 +117,7 @@ async fn search(memory: &Memory, models: &Measured, intent: &Value) -> Result<Va
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let selection = std::env::var("LOGSEQ_SELECTION")?;
     let models = Arc::new(Measured {
         inner: LocalModels::load(".")?,
         documents: 0.into(),
@@ -150,6 +151,7 @@ async fn main() -> Result<()> {
         let intent: Value = serde_json::from_str(line)?;
         let mut value = search(&memory, &models, &intent).await?;
         // Persist the actual request after timing. No labels enter the worker.
+        value["selection"] = json!(selection);
         value["intent"] = intent;
         value["ordinal"] = ordinal.into();
         writeln!(results, "{value}")?;

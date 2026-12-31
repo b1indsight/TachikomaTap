@@ -1,12 +1,13 @@
 """Offline contract tests. Only generated and committed synthetic data is used."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from cases import proposals, revise_decisions, select, validate
 from corpus import blocks, markdown
-from evaluate import freeze, load, read
+from evaluate import freeze, load, read, revise
 from score import aggregate, report, score
 
 
@@ -46,6 +47,27 @@ class SnapshotTest(unittest.TestCase):
         (self.root / "labels.jsonl").write_text("")
         with self.assertRaisesRegex(ValueError, "Changed snapshot"):
             load(self.root, "dev")
+
+    def test_revision_keeps_v1_intact_and_requires_matching_version(self):
+        # The public fixture has no automatic decisions. Every split must survive.
+        freeze(self.root, True, 12)
+        manifest = self.root / "manifest.json"
+        manifest.write_text(
+            json.dumps({**json.loads(manifest.read_text()), "version": 1})
+        )
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        revised = self.root / "v2"
+        revised.mkdir()
+        revise(revised, self.root)
+        for name, data in before.items():
+            self.assertEqual((self.root / name).read_bytes(), data)
+            if name != "manifest.json":
+                self.assertEqual((revised / name).read_bytes(), data)
+        with self.assertRaises(ValueError):
+            load(self.root, "all")
+        with self.assertRaises(ValueError):
+            load(revised, "all", version=1)
+        self.assertEqual(len(load(revised, "all")[2]), 8)
 
     def test_template_selection_preserves_source_isolation(self):
         sources = []
@@ -109,7 +131,16 @@ class SnapshotTest(unittest.TestCase):
         ]
         self.assertEqual(decisions([rows[0], rows[2]]), [["1", "3"]])
         self.assertEqual(decisions(rows), [])
-        sources = [{"date": r["date"], "blocks": [r]} for r in rows]
+        self.assertEqual(decisions([rows[0], dict(rows[1], date=None), rows[2]]), [])
+        sources = [
+            {
+                "kind": "journals",
+                "date": r["date"],
+                "source": r["source"],
+                "blocks": [r],
+            }
+            for r in rows
+        ]
         stale = (
             {"query": "when?"},
             {"scene": "decision", "anchor": "beacon", "gold": ["1", "3"]},
@@ -119,6 +150,11 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(
             revise_decisions(sources[::2], [stale, unaffected]), [stale, unaffected]
         )
+        # Even a block outside the index can establish an intervening date.
+        del rows[1]["id"]
+        self.assertEqual(decisions(rows), [])
+        self.assertEqual(revise_decisions(sources, [stale]), [])
+        rows[1]["id"] = "2"
         # A skipped final mention also invalidates the forward-looking wording.
         rows[0]["text"], rows[1]["text"], rows[2]["text"] = (
             rows[2]["text"],
@@ -126,6 +162,40 @@ class SnapshotTest(unittest.TestCase):
             rows[1]["text"],
         )
         self.assertEqual(decisions(rows), [])
+
+    def test_same_day_requires_explicit_order_or_abstention(self):
+        def decisions(rows):
+            return [
+                (intent, gold)
+                for scene, intent, gold, _ in proposals("Beacon", rows, None)
+                if scene == "decision"
+            ]
+
+        prior = {
+            "source": "p",
+            "kind": "journals",
+            "date": "2025-01-01",
+            "line": 1,
+            "text": "用 Beacon 观察海面方向并统计浮标位置。",
+            "id": "p:1",
+        }
+        first = {
+            "source": "d",
+            "kind": "journals",
+            "date": "2025-01-02",
+            "line": 2,
+            "text": "决定用 Beacon 重新记录每天观测到的风速。",
+            "id": "d:1",
+        }
+        last = dict(
+            first, line=5, id="d:2", text="计划用 Beacon 替换损坏的设备并校准。"
+        )
+        ((intent, gold),) = decisions([prior, first, last])
+        self.assertEqual(gold, ["p:1", "d:2"])
+        self.assertIn("最后", intent["query"])
+        self.assertEqual(decisions([prior, first, dict(last, source="other")]), [])
+        self.assertEqual(decisions([prior, first, dict(last, line=2)]), [])
+        self.assertEqual(decisions([prior, first, dict(last, text="决定 Beacon.")]), [])
 
     def test_fenced_bullets_are_not_children(self):
         rows = blocks("- Parent\n  - Child\n    ~~~\n    - example\n    ~~~\n- Next")
@@ -148,6 +218,7 @@ class ScoreTest(unittest.TestCase):
             {
                 "intent": intent,
                 "ordinal": n,
+                "selection": "frozen-dev",
                 "pool_count": len(ids),
                 "pool": ids,
                 "ranked": ids,
@@ -158,7 +229,10 @@ class ScoreTest(unittest.TestCase):
             }
             for n, (intent, _) in enumerate(inputs)
         ]
-        self.assertEqual(report(sources, inputs, [a, b])["dev"]["all"]["n"], 2)
+        self.assertEqual(
+            report(sources, inputs, [a, b], selection="frozen-dev")["dev"]["all"]["n"],
+            2,
+        )
         for rows in (
             [b, a],
             [a, a],
@@ -166,6 +240,10 @@ class ScoreTest(unittest.TestCase):
             [a, b, b],
             [dict(a, intent=b["intent"]), b],
             [dict(a, ordinal=1), b],
+            [dict(a, selection="frozen-all"), b],
+            [dict(a, selection="other-dev"), b],
+            [dict(a, hits=[*ids[:4], "missing"]), b],
+            [dict(a, ranked=[*ids[:5], "missing"]), b],
             [dict(a, ranked=ids[:5]), b],
             [dict(a, pool=ids[:5], ranked=ids[:5], pool_count=5), b],
             [dict(a, hits=ids[:4]), b],
@@ -175,7 +253,7 @@ class ScoreTest(unittest.TestCase):
             [dict(a, pool=ids + ["0"], pool_count=7), b],
         ):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
-                report(sources, inputs, rows)
+                report(sources, inputs, rows, selection="frozen-dev")
 
     def test_legacy_rows_require_explicit_compatibility(self):
         ids = ["a"]
@@ -190,9 +268,11 @@ class ScoreTest(unittest.TestCase):
             {"pool": ids, "ranked": ids, "hits": ids, "ms": 1, "embed": 1, "rerank": 1}
         ]
         with self.assertRaises(ValueError):
-            report(sources, inputs, rows)
+            report(sources, inputs, rows, selection="frozen-dev")
+        with self.assertRaises(ValueError):
+            report(sources, inputs, [dict(rows[0], ordinal=0)], selection=None)
         self.assertEqual(
-            report(sources, inputs, rows, legacy_v1=True)["dev"]["all"]["n"], 1
+            report(sources, inputs, rows, selection=None)["dev"]["all"]["n"], 1
         )
 
     def test_partial_facts_and_pool_cutoff(self):
@@ -237,4 +317,4 @@ class ScoreTest(unittest.TestCase):
         row = score(label, result, {"a": "journals", "b": "journals"}, {})
         self.assertEqual((row["latest"], row["expired"]), (1, 1))
         with self.assertRaises(ValueError):
-            report([], [({"metadata": {}}, label)], [])
+            report([], [({"metadata": {}}, label)], [], selection="frozen-dev")
