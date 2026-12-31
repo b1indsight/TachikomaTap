@@ -56,6 +56,52 @@ def eligible(row):
     )
 
 
+def topics(text):
+    """Match each topic once per block for both fresh and revised questions."""
+    return {token.casefold() for token in TOKEN.findall(text)}
+
+
+def decision_evidence(dated):
+    """Resolve chronological neighbors before checking suitability as evidence."""
+    indexed = [row for row in dated if "id" in row]
+    decisions = [row for row in indexed if DECISION.search(row["text"])]
+    if not decisions:
+        return None
+    last = decisions[-1]
+    prior = [row for row in indexed if row["date"] < last["date"]]
+    pair = [prior[-1], last] if prior else [last, indexed[-1]]
+    # For ties, stable date sorting keeps the frozen journal's block order.
+    if pair[0]["date"] == pair[1]["date"] or not all(map(eligible, pair)):
+        return None
+    return pair, bool(prior)
+
+
+def revise_decisions(sources, cases):
+    """Drop unsupported v1 cases without changing any surviving intent or split."""
+    anchors = {
+        label["anchor"]
+        for _, label in cases
+        if label["scene"] == "decision" and "anchor" in label
+    }
+    mentions = defaultdict(list)
+    for source in sources:
+        if not source["date"]:
+            continue
+        for row in source["blocks"]:
+            for anchor in anchors & topics(row["text"]):
+                mentions[anchor].append(dict(row, date=source["date"]))
+
+    kept = []
+    for intent, label in cases:
+        if label["scene"] == "decision" and "anchor" in label:
+            dated = sorted(mentions[label["anchor"]], key=lambda row: row["date"])
+            choice = decision_evidence(dated)
+            if not choice or [r["id"] for r in choice[0]] != label["gold"]:
+                continue
+        kept.append((intent, label))
+    return kept
+
+
 def proposals(anchor, rows, absent):
     """Enumerate only intents with an explicit local support or absence predicate."""
 
@@ -101,25 +147,15 @@ def proposals(anchor, rows, absent):
         yield ask(scene, f"请汇总两处关于 {anchor} 的记录，各自说了什么？", rows)
 
     dated = sorted((r for r in rows if r["date"]), key=lambda r: r["date"])
-    prose = [r for r in dated if eligible(r)]
-    decisions = [r for r in prose if DECISION.search(r["text"])]
-    if decisions:
-        last = decisions[-1]
-        prior = [r for r in prose if r["date"] < last["date"]]
-        if prior:
-            yield ask(
-                "decision",
-                f"日志里关于 {anchor} 最近有什么打算或取舍？上回在另一天提到它时说了什么？",
-                [prior[-1], last],
-                "journals",
-            )
-        elif prose[-1]["date"] > last["date"]:
-            yield ask(
-                "decision",
-                f"日志里关于 {anchor} 有什么打算或取舍？后来最后一次记录了什么？",
-                [last, prose[-1]],
-                "journals",
-            )
+    choice = decision_evidence(dated)
+    if choice:
+        pair, previous = choice
+        query = (
+            f"日志里关于 {anchor} 最近有什么打算或取舍？上回在另一天提到它时说了什么？"
+            if previous
+            else f"日志里关于 {anchor} 有什么打算或取舍？后来最后一次记录了什么？"
+        )
+        yield ask("decision", query, pair, "journals")
     if len(dated) < 2 or len({r["date"] for r in dated}) != len(dated):
         return
     if all(map(eligible, dated)):
@@ -142,7 +178,7 @@ def select(sources, limit):
         scoped_text[kind].append(source["title"])
         for row in source["blocks"]:
             scoped_text[kind].append(row["text"])
-            for key in sorted({t.casefold() for t in TOKEN.findall(row["text"])}):
+            for key in sorted(topics(row["text"])):
                 index[key].append(
                     dict(
                         **row,

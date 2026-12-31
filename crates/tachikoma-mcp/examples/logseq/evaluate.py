@@ -14,7 +14,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from cases import select, validate
+from cases import revise_decisions, select, validate
 from corpus import graph, inventory
 from score import report
 
@@ -46,12 +46,30 @@ def freeze(root, synthetic, limit):
         cases = [(r["intent"], r["label"]) for r in read(HERE / "fixture/cases.jsonl")]
     else:
         cases = select(sources, limit)
+    return save_snapshot(root, sources, docs, cases, synthetic, limit)
+
+
+def revise(root, original):
+    """Create a separate v2 snapshot from v1, retaining the identical corpus."""
+    manifest, sources, pairs = load(original, "all", version=1)
+    cases = revise_decisions(sources, pairs)
+    return save_snapshot(
+        root,
+        sources,
+        read(original / "documents.jsonl"),
+        cases,
+        manifest["synthetic"],
+        manifest["limit"],
+    )
+
+
+def save_snapshot(root, sources, docs, cases, synthetic, limit):
     validate(sources, cases)
     queries, labels = zip(*cases)
     for name, rows in zip(FILES, (sources, docs, queries, labels), strict=True):
         write(root / name, rows)
     manifest = {
-        "version": 1,
+        "version": 2,
         "synthetic": synthetic,
         "limit": limit,
         "files": {name: digest(root / name) for name in FILES},
@@ -64,21 +82,22 @@ def freeze(root, synthetic, limit):
     }
 
 
-def load(root, split):
+def load(root, split, *, version=2):
     """Verify the complete frozen input before selecting any split."""
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest["version"] != 1 or manifest["files"] != {
+    if manifest["version"] != version or manifest["files"] != {
         n: digest(root / n) for n in FILES
     }:
         raise ValueError("Changed snapshot")
     pairs = list(
         zip(read(root / "queries.jsonl"), read(root / "labels.jsonl"), strict=True)
     )
-    validate(read(root / "sources.jsonl"), pairs)
+    sources = read(root / "sources.jsonl")
+    validate(sources, pairs)
     selected = [(q, l) for q, l in pairs if split == "all" or l["split"] == split]
     if not selected:
         raise ValueError("Empty selection")
-    return selected
+    return manifest, sources, selected
 
 
 def measure(root, output, inputs, models):
@@ -140,16 +159,23 @@ def main():
     freeze_cmd = commands.add_parser("freeze")
     freeze_cmd.add_argument("--synthetic", action="store_true")
     freeze_cmd.add_argument("--limit", type=int, default=12)
+    revise_cmd = commands.add_parser("revise")
+    revise_cmd.add_argument("--from-v1", type=Path, required=True)
     run = commands.add_parser("run")
     run.add_argument("--models", type=Path, required=True)
     replay = commands.add_parser("replay")
     replay.add_argument("--results", type=Path, required=True)
+    replay.add_argument(
+        "--legacy-v1",
+        action="store_true",
+        help="Allow unbound v1 result rows for a v1 snapshot only",
+    )
     for command in (run, replay):
         command.add_argument(
             "--split", choices=["dev", "holdout", "all"], default="dev"
         )
         command.add_argument("--snapshot", type=Path, required=True)
-    for command in (run, freeze_cmd, replay):
+    for command in (run, freeze_cmd, replay, revise_cmd):
         command.add_argument("--name", required=True)
     args = parser.parse_args()
     os.umask(0o077)
@@ -161,9 +187,18 @@ def main():
                 if args.limit < 1:
                     raise ValueError("Expected a positive sample limit")
                 summary = freeze(output, args.synthetic, args.limit)
+            elif args.command == "revise":
+                summary = revise(output, args.from_v1.resolve())
             else:
                 root = args.snapshot.resolve()
-                inputs = load(root, args.split)
+                legacy = args.command == "replay" and args.legacy_v1
+                manifest, sources, inputs = load(
+                    root, args.split, version=1 if legacy else 2
+                )
+                if legacy:
+                    print(
+                        "Warning: v1 has no per-row intent binding. Result order cannot be verified."
+                    )
                 snapshot = digest(root / "manifest.json")
                 if args.command == "run":
                     results = output
@@ -176,13 +211,12 @@ def main():
                 if read(results / "intents.jsonl") != [q for q, _ in inputs]:
                     raise ValueError("Intent mismatch")
                 summary = report(
-                    read(root / "sources.jsonl"),
+                    sources,
                     inputs,
                     read(results / "results.jsonl"),
+                    legacy_v1=legacy,
                 )
-                summary["synthetic"] = json.loads((root / "manifest.json").read_text())[
-                    "synthetic"
-                ]
+                summary["synthetic"] = manifest["synthetic"]
                 (output / "summary.json").write_text(json.dumps(summary, indent=2))
         except Exception:  # noqa: BLE001 - all tracebacks can contain private data
             traceback.print_exc(file=log)

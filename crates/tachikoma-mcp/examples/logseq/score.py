@@ -1,7 +1,7 @@
 """Score block IDs against independent evidence, exposing aggregate metrics only."""
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from statistics import fmean
 
 from cases import SCENES
@@ -12,8 +12,13 @@ def score(label, result, kinds, metadata):
     gold = set(label["gold"])
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if (
-        len(hits) > 5
-        or len(set(hits)) != len(hits)
+        not 1 <= len(pool) <= 100
+        or len(ranked) != min(50, len(pool))
+        or len(hits) != min(5, len(ranked))
+        or any(
+            not isinstance(ids, list) or len(set(ids)) != len(ids)
+            for ids in (pool, ranked, hits)
+        )
         or not set(hits) <= set(ranked) <= set(pool) <= kinds.keys()
         or not math.isfinite(result["ms"])
         or result["ms"] < 0
@@ -65,7 +70,7 @@ def aggregate(rows):
     return result
 
 
-def report(sources, inputs, results):
+def report(sources, inputs, results, *, legacy_v1=False):
     """Keep scope-specific denominators separate and reject incomplete runs."""
     kinds = {
         row["id"]: source["kind"]
@@ -73,8 +78,23 @@ def report(sources, inputs, results):
         for row in source["blocks"]
         if "id" in row
     }
+    scope_counts = Counter(kinds.values())
     groups = defaultdict(lambda: defaultdict(list))
-    for (intent, label), result in zip(inputs, results, strict=True):
+    for ordinal, ((intent, label), result) in enumerate(
+        zip(inputs, results, strict=True)
+    ):
+        if not legacy_v1 and (
+            result.get("ordinal") != ordinal
+            or result.get("intent") != intent
+            or result.get("pool_count") != len(result["pool"])
+        ):
+            raise ValueError("Detached or truncated result")
+        # A successful dense search contributes up to 50 distinct in-scope IDs,
+        # even when the lexical route produces no matches.
+        scope = intent["metadata"].get("kind")
+        available = scope_counts[scope] if scope else len(kinds)
+        if len(result["pool"]) < min(50, available):
+            raise ValueError("Missing dense candidates")
         row = score(label, result, kinds, intent["metadata"])
         for split in ("overall", label["split"]):
             groups[split][label["scene"]].append(row)

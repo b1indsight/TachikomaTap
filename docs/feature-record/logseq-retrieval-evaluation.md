@@ -11,7 +11,10 @@ Follow the [offline walkthrough](../feature-walkthroughs/logseq.md). A fresh
 synthetic freeze produces separate query and evidence files. A measured run
 reports retrieval quality, evidence completeness, conflicting versions, scope
 violations, false positives and warmed resource costs per scenario and split.
-Changed inputs must fail verification. The synthetic tests include a case
+Changed inputs must fail verification. Version 2 also rejects swapped,
+duplicated or incomplete results and excludes decisions that would skip a
+short indexed mention. A separate revision preserves the original snapshot
+and surviving split assignments. The synthetic tests include a case
 where a ranked hit satisfies only one of two required facts.
 
 ### Cross-module interface and behavior

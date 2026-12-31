@@ -110,7 +110,7 @@ async fn search(memory: &Memory, models: &Measured, intent: &Value) -> Result<Va
         .map(|b| b.passage_id)
         .collect();
     Ok(
-        json!({"hits":hits,"pool":pool.keys().collect::<Vec<_>>(),"ranked":ranked,"ms":ms,
+        json!({"hits":hits,"pool_count":pool.len(),"pool":pool.keys().collect::<Vec<_>>(),"ranked":ranked,"ms":ms,
         "embed":models.queries.swap(0, Relaxed),"rerank":models.rankings.swap(0, Relaxed)}),
     )
 }
@@ -146,8 +146,12 @@ async fn main() -> Result<()> {
         }))?,
     )?;
     let mut results = File::create_new("results.jsonl")?;
-    for line in fs::read_to_string("intents.jsonl")?.lines() {
-        let value = search(&memory, &models, &serde_json::from_str(line)?).await?;
+    for (ordinal, line) in fs::read_to_string("intents.jsonl")?.lines().enumerate() {
+        let intent: Value = serde_json::from_str(line)?;
+        let mut value = search(&memory, &models, &intent).await?;
+        // Persist the actual request after timing. No labels enter the worker.
+        value["intent"] = intent;
+        value["ordinal"] = ordinal.into();
         writeln!(results, "{value}")?;
     }
     drop(memory);
