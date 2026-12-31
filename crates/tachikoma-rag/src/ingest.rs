@@ -1,58 +1,85 @@
+use super::{Inference, chunk::Budget};
 use anyhow::{Result, ensure};
-use std::sync::Arc;
-use tachikoma_core::{LongTermStore, Passage, Save, TextModels, words};
-use uuid::Uuid;
+use tachikoma_core::Attempt;
+use tachikoma_core::models::DocumentSource;
+use tachikoma_core::{LongTermStore, Passage, Save, passage_tokens};
 
-/// Verify dimension, finiteness and unit norm before committing or scoring.
-pub fn validate(vector: &[f32]) -> Result<()> {
-    let norm: f32 = vector.iter().map(|v| v * v).sum();
-    ensure!(
-        vector.len() == 768 && (norm - 1.0).abs() < 1e-3,
-        "Expected a normalized 768-dimensional vector"
-    );
-    Ok(())
+/// Check input-derived costs before publishing originals. The worker repeats
+/// the layout pass so the queue holds neither passage data nor token buffers.
+pub(super) fn preflight(request: &Save, config: super::Chunking) -> Result<()> {
+    let mut budget = Budget::for_runtime(request)?;
+    // Even the shortest valid caption needs one byte. The worker charges
+    // actual lengths against its own budget when each description arrives.
+    for _ in &request.attachments {
+        budget.media(&request.title, 1)?;
+    }
+    if request.spans.is_empty() {
+        config.preflight(request, &mut budget)
+    } else {
+        check_spans(request, &mut budget)
+    }
 }
 
-fn split(request: &mut Save) -> Result<Vec<Passage>> {
+fn check_spans(request: &Save, budget: &mut Budget) -> Result<()> {
     let mut start = 0;
-    let mut passages: Vec<Passage> = vec![];
-    if request.spans.is_empty() {
-        request.spans.push(tachikoma_core::Span {
-            end: request.content.len(),
-            heading_path: None,
-            overlap_prefix_len: 0,
-            metadata: Default::default(),
-        });
-    }
-    for span in request.spans.drain(..) {
+    let mut previous = None::<&str>;
+    for span in &request.spans {
         let text = request
             .content
             .get(start..span.end)
             .ok_or_else(|| anyhow::anyhow!("Invalid speech boundary"))?;
+        let heading = span.heading_path.as_deref().unwrap_or(&request.title);
+        budget.charge(heading, &request.title, text.len())?;
         ensure!(!text.trim().is_empty(), "Empty passage");
         ensure!(
             span.end == request.content.len() || request.content.as_bytes()[span.end] == b'\n',
             "Expected newline between passages"
         );
-        start = span.end + 1;
-        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
-        ensure!(!heading_path.trim().is_empty(), "Empty heading path");
+        ensure!(!heading.trim().is_empty(), "Empty heading path");
         if span.overlap_prefix_len > 0 {
-            let end = text
+            let (end, _) = text
                 .char_indices()
                 .nth(span.overlap_prefix_len)
-                .map(|(offset, _)| offset)
                 .ok_or_else(|| anyhow::anyhow!("Overlap must leave new text"))?;
             ensure!(
-                passages
-                    .last()
-                    .is_some_and(|p| p.content.ends_with(&text[..end])),
+                previous.is_some_and(|last| last.ends_with(&text[..end])),
                 "Overlap must match the previous passage"
             );
         }
-        let mut tokens = words(&heading_path);
-        tokens.extend(words(text));
+        previous = Some(text);
+        start = span.end + 1;
+    }
+    ensure!(
+        start == request.content.len() + 1,
+        "Unindexed trailing text"
+    );
+    Ok(())
+}
+
+fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Result<Vec<Passage>> {
+    if request.spans.is_empty() {
+        return config.split(request, budget);
+    }
+    check_spans(request, budget)?;
+    let mut passages = Vec::with_capacity(request.spans.len());
+    let mut start = 0;
+    for span in request.spans.drain(..) {
+        let text = &request.content[start..span.end];
+        let heading_path = span.heading_path.unwrap_or_else(|| request.title.clone());
+        let tokens = passage_tokens(&heading_path, text);
         passages.push(Passage {
+            original: None,
+            parent_order: 0,
+            parent_title: request.title.clone(),
+            joiner: if start > 0 && span.overlap_prefix_len == 0 {
+                "\n"
+            } else {
+                ""
+            }
+            .into(),
+            suffix: String::new(),
+            start_byte: start,
+            end_byte: span.end,
             content: text.into(),
             heading_path,
             overlap_prefix_len: span.overlap_prefix_len,
@@ -60,43 +87,65 @@ fn split(request: &mut Save) -> Result<Vec<Passage>> {
             metadata: span.metadata,
             vector: None,
         });
+        start = span.end + 1;
     }
-    ensure!(
-        start == request.content.len() + 1,
-        "Unindexed trailing text"
-    );
     Ok(passages)
+}
+
+/// Only immutable references travel through the bounded writer queue.
+pub(super) struct Document {
+    pub request: Save,
+    pub originals: Vec<tachikoma_core::media::Original>,
 }
 
 /// All model work precedes replacement, so failures leave the previous document intact.
 pub async fn ingest(
     store: &dyn LongTermStore,
-    models: Option<Arc<dyn TextModels>>,
-    id: Uuid,
-    mut request: Save,
+    models: Option<&Inference>,
+    attempt: Attempt,
+    Document {
+        mut request,
+        originals,
+    }: Document,
+    config: super::Chunking,
+    source: DocumentSource,
 ) -> Result<()> {
-    store.begin(id).await?;
-    let mut passages = split(&mut request)?;
-    let model = models.as_ref().map(|m| m.model_id());
+    let mut budget = Budget::new(&request)?;
+    let mut passages = split(&mut request, config, &mut budget)?;
     if let Some(models) = models {
-        passages = tokio::task::spawn_blocking(move || -> Result<_> {
-            let vectors = models.documents(
-                passages
-                    .iter()
-                    .map(|p| (p.heading_path.as_str(), p.content.as_str()))
-                    .collect(),
-            )?;
-            ensure!(
-                passages.len() == vectors.len(),
-                "Incomplete embedding batch"
-            );
-            for (passage, vector) in passages.iter_mut().zip(vectors) {
-                validate(&vector)?;
-                passage.vector = Some(vector);
+        let encode = models.encode(passages, source);
+        passages = match source {
+            DocumentSource::DirectSave => encode.await?,
+            DocumentSource::Consolidation => {
+                tokio::time::timeout(super::inference::BACKGROUND_TIMEOUT, encode)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Summary embedding timed out"))??
             }
-            Ok(passages)
-        })
-        .await??;
+        };
     }
-    store.commit(id, request, passages, model).await
+    if !originals.is_empty() {
+        let Some(Inference::Runtime(runtime, Some(media))) = models else {
+            anyhow::bail!("Media requires full runtime")
+        };
+        let first = passages.last().unwrap().parent_order + 1;
+        for (i, original) in originals.into_iter().enumerate() {
+            let part = media
+                .resolve(&request.namespace, &original.attachment)
+                .await
+                .map_err(|err| anyhow::anyhow!("Cannot resolve original: {err:?}"))?;
+            let child = super::media::encode(
+                runtime.as_ref(),
+                original,
+                part,
+                first + i,
+                &request.title,
+                &mut budget,
+            )
+            .await?;
+            passages.push(child);
+        }
+    }
+    store
+        .commit(attempt, request, passages, models.map(Inference::model_id))
+        .await
 }

@@ -27,6 +27,40 @@ See the [walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#shak
 for expected results and the [architecture](docs/architecture/overview.md#runnable-text-demo)
 for the boundaries of this text-only implementation.
 
+## Run the resident service
+
+Follow the [operator walkthrough](docs/feature-walkthroughs/resident-mcp.md)
+to provision PostgreSQL with vector and pg_textsearch, a private asset
+directory, Python 3.12 and three trusted local model packages. With those
+environment variables set, start one foreground process for all clients.
+
+```sh
+cargo run --locked -p tachikoma-mcp --features models --bin tachikoma-tap
+```
+
+Connect trusted local Streamable HTTP clients to `http://127.0.0.1:8787/mcp`
+after the readiness message. The endpoint has no authentication. SIGINT
+and SIGTERM start a bounded drain. Restart with the same database and assets
+to retain committed documents and media. Live notes disappear on restart.
+The [offline process test](docs/feature-walkthroughs/resident-mcp.md#verify-the-endpoint)
+exercises this lifecycle without touching your service database.
+
+## Try durable media retrieval
+
+Run two HTTP clients against a disposable PostgreSQL cluster with fixture
+models. The [walkthrough](docs/feature-walkthroughs/postgres-memory.md#save-and-query-original-media)
+also covers native indexes and installed offline models.
+
+```sh
+cargo test --locked --example shakespeare multimodal_tests
+```
+
+## Run blackboard consolidation
+
+Follow the [two-client walkthrough](docs/feature-walkthroughs/multi-agent-memory-flows.md#flow-3-automatic-blackboard-summarization-into-long-term-memory)
+for automatic summaries, scoped `blackboard_flush`, job polling and restart.
+The PostgreSQL tests use deterministic inference without model downloads.
+
 ## Evaluate all 37 plays
 
 Install `uv` and `curl` alongside the tools above. From the repository root,

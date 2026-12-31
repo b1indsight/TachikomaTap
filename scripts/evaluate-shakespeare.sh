@@ -4,6 +4,13 @@ set -eu
 cd "$(dirname "$0")/.."
 evaluation=crates/tachikoma-mcp/examples/shakespeare/evaluation
 export SHAKESPEARE_DATA="${SHAKESPEARE_DATA:-$PWD/target/shakespeare}"
+case "$*" in
+    --replay)
+        exec python3 "$evaluation/replay.py" docs/feature-walkthroughs/shakespeare
+        ;;
+    "") ;;
+    *) echo "Usage: $0 [--replay]" >&2; exit 2 ;;
+esac
 venv="$SHAKESPEARE_DATA/venv"
 if [ ! -x "$venv/bin/python" ]; then
     uv venv --python 3.12 "$venv"

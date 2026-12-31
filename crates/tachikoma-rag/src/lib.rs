@@ -1,74 +1,210 @@
-//! Bounded text ingestion and agent-directed retrieval.
+//! Bounded multimodal ingestion and agent-directed retrieval.
 
+mod chunk;
+pub use chunk::Chunking;
+mod direct;
+mod inference;
 mod ingest;
+mod jobs;
+use inference::Inference;
+use tachikoma_core::media::{MAX_ATTACHMENTS, MediaError};
+use tachikoma_core::models::BlockingCalls;
+mod consolidation;
+pub use consolidation::{ConsolidationWorker, FlushReceipt};
+mod media;
 mod retrieve;
+mod validation;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Job, LongTermStore, Query, Save, Scope, Search, TextModels, Tier, words,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
+    Search, TextModels, words,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub enum MemoryError {
+    Media(MediaError),
+    InvalidInput(&'static str),
     InvalidRoute(&'static str),
     Saturated,
+    Inference(anyhow::Error),
     Store(anyhow::Error),
+}
+
+impl MemoryError {
+    fn admission<T>(error: tokio::sync::mpsc::error::TrySendError<T>) -> Self {
+        use tokio::sync::mpsc::error::TrySendError;
+        match error {
+            TrySendError::Full(_) => Self::Saturated,
+            TrySendError::Closed(_) => Self::Store(anyhow::anyhow!("Ingestion worker closed")),
+        }
+    }
 }
 
 pub struct Memory {
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
-    models: Option<Arc<dyn TextModels>>,
-    queue: mpsc::Sender<(Uuid, Save)>,
+    models: Option<Inference>,
+    queue: direct::Queue,
+    chunking: Chunking,
+    blocking: BlockingCalls,
 }
 
 impl Memory {
+    /// Stop submissions and join the writer before awaiting `drained()`.
+    /// Covers document preparation, publication and inference dispatched via
+    /// this instance. Native adapters must implement `ModelRuntime::tracked`
+    /// if work can survive cancellation of its future.
+    pub fn blocking_calls(&self) -> Option<BlockingCalls> {
+        self.models.as_ref().map(|_| self.blocking.clone())
+    }
+
     /// The worker drains accepted jobs when the last server handle is dropped.
     pub fn start(
         board: Arc<dyn BlackboardStore>,
         store: Arc<dyn LongTermStore>,
         models: Option<Arc<dyn TextModels>>,
     ) -> (Self, JoinHandle<()>) {
-        let (queue, mut jobs) = mpsc::channel::<(Uuid, Save)>(16);
-        let writer = store.clone();
-        let encoder = models.clone();
-        let worker = tokio::spawn(async move {
-            while let Some((id, request)) = jobs.recv().await {
-                if let Err(error) =
-                    ingest::ingest(writer.as_ref(), encoder.clone(), id, request).await
-                {
-                    if let Err(write_error) = writer.fail(id, &format!("{error:#}")).await {
-                        eprintln!("Cannot mark {id} failed: {write_error:#}");
-                    }
-                    eprintln!("Ingestion {id} failed: {error:#}");
-                }
-            }
-        });
+        Self::with_chunking(board, store, models, Chunking::default())
+    }
+
+    /// Apply the same validated implicit chunk settings to all queued writes.
+    pub fn with_chunking(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Option<Arc<dyn TextModels>>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        let blocking = BlockingCalls::default();
+        let models = models.map(|model| Inference::text(model, blocking.clone()));
+        Self::start_writer(board, store, models, chunking, blocking)
+    }
+
+    /// Share the scheduler used by consolidation with interactive and direct calls.
+    pub fn with_runtime(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Arc<dyn tachikoma_core::models::ModelRuntime>,
+        media: Arc<dyn tachikoma_core::media::ModelMedia>,
+        chunking: Chunking,
+    ) -> (Self, JoinHandle<()>) {
+        let blocking = BlockingCalls::default();
+        let models = models.tracked(blocking.clone()).unwrap_or(models);
+        Self::start_writer(
+            board,
+            store,
+            Some(Inference::Runtime(models, Some(media))),
+            chunking,
+            blocking,
+        )
+    }
+
+    fn start_writer(
+        board: Arc<dyn BlackboardStore>,
+        store: Arc<dyn LongTermStore>,
+        models: Option<Inference>,
+        chunking: Chunking,
+        blocking: BlockingCalls,
+    ) -> (Self, JoinHandle<()>) {
+        let (queue, worker) = direct::Queue::start(store.clone(), models.clone(), chunking);
         (
             Self {
                 board,
                 store,
                 queue,
+                blocking,
+                chunking,
                 models,
             },
             worker,
         )
     }
 
-    /// Reserve capacity before creating a durable job to avoid orphaning rejected requests.
+    /// Hold one writer slot from admission through durable reservation.
     pub async fn save(&self, request: Save) -> Result<Job, MemoryError> {
-        let permit = self
-            .queue
-            .try_reserve()
-            .map_err(|_| MemoryError::Saturated)?;
-        let job = self
-            .store
-            .enqueue(&request)
-            .await
-            .map_err(MemoryError::Store)?;
-        permit.send((job.job_id, request));
-        Ok(job)
+        validation::document(&request)?;
+        let admission = self.queue.admit()?;
+        let (admission, request, media) = if request.attachments.is_empty() {
+            (admission, request, None)
+        } else {
+            let Some(Inference::Runtime(_, Some(media))) = self.models.as_ref() else {
+                return Err(MemoryError::InvalidInput(
+                    "Attachments require a full local runtime",
+                ));
+            };
+            // Layout charges the title per attachment before the adapter runs.
+            MediaError::check("attachments", request.attachments.len(), MAX_ATTACHMENTS)
+                .map_err(MemoryError::Media)?;
+            let config = self.chunking;
+            let (admission, request) = admission
+                .blocking(&self.blocking, move || {
+                    ingest::preflight(&request, config).map_err(|error| {
+                        // Expose only literal layout diagnostics, never input or adapter data.
+                        MemoryError::InvalidInput(
+                            error
+                                .downcast_ref::<&'static str>()
+                                .copied()
+                                .unwrap_or("Invalid document layout"),
+                        )
+                    })?;
+                    Ok(request)
+                })
+                .await?;
+            (admission, request, Some(media.clone()))
+        };
+
+        // The database clock can differ from this process's. Preserve the
+        // text-only default-start contract, which checks at commit.
+        if let Some(end) = request.valid_until
+            && (media.is_some() || request.valid_from.is_some())
+            && !self
+                .store
+                .valid_interval(request.valid_from, end)
+                .await
+                .map_err(MemoryError::Store)?
+        {
+            return Err(MemoryError::InvalidInput("Invalid validity interval"));
+        }
+
+        // Keep scarce media workers available to accepted jobs while layout
+        // and the database clock check run. Only the writer slot spans both.
+        let mut document = ingest::Document {
+            request,
+            originals: vec![],
+        };
+        let (admission, document) = match media {
+            Some(media) => {
+                admission
+                    .blocking(&self.blocking, move || {
+                        let inputs = std::mem::take(&mut document.request.attachments);
+                        document.originals = media
+                            .validate_documents(&document.request.namespace, inputs)
+                            .and_then(|batch| batch.publish_documents())
+                            .map_err(MemoryError::Media)?;
+                        Ok(document)
+                    })
+                    .await?
+            }
+            None => (admission, document),
+        };
+        admission.submit(document).await
+    }
+
+    /// Fail closed on missing, ambiguous or empty deletion selectors.
+    pub async fn delete(&self, request: MemoryDelete) -> Result<Deleted, MemoryError> {
+        if request.namespace.trim().is_empty()
+            || request.document_id.is_some() == request.source_id.is_some()
+            || request
+                .source_id
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(MemoryError::InvalidInput(
+                "Provide namespace and exactly one document_id or source_id",
+            ));
+        }
+        self.store.delete(request).await.map_err(MemoryError::Store)
     }
 
     pub async fn status(&self, id: Uuid) -> Result<Job, MemoryError> {
@@ -76,15 +212,38 @@ impl Memory {
     }
 
     /// Validate routing before searching either tier, then put the best hit last.
-    pub async fn query(&self, query: Query) -> Result<Response, MemoryError> {
+    pub async fn query(&self, mut query: Query) -> Result<Response, MemoryError> {
         use MemoryError::{InvalidRoute, Store};
-        if query.query_modality != "text" || query.top_k == 0 {
-            return Err(InvalidRoute("Expected text and positive top_k"));
+        validation::query(&query)?;
+        let parts = if query.query_modality == "text" {
+            if !query.query_attachments.is_empty() || query.enable_query_captioning {
+                return Err(InvalidRoute(
+                    "Text queries cannot use media inputs or captioning",
+                ));
+            }
+            vec![]
+        } else {
+            if matches!(query.scope, Scope::Both)
+                && query
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(InvalidRoute("Live notes require session_id"));
+            }
+            media::prepare(self.models.as_ref(), &mut query).await?
+        };
+        let pure = !parts.is_empty() && query.query.is_none();
+        if pure {
+            // There is no lexical evidence in either tier, even in hybrid mode.
+            query.mode = "vector".into();
+            query.rerank = false;
         }
         let long = matches!(query.scope, Scope::LongTerm);
         let mut response = Response::default();
+        let mut notes = None;
         if query.mode == "metadata_exact" {
-            if !long || query.rerank || query.filters.metadata.is_empty() {
+            if !long || query.rerank || query.filters == Filters::default() {
                 return Err(InvalidRoute(
                     "Use long_term metadata filters without reranking",
                 ));
@@ -101,67 +260,60 @@ impl Memory {
                 .map_err(Store)?;
         } else {
             let mut terms = words(query.query.as_deref().unwrap_or_default());
-            if terms.is_empty()
+            if (!pure && terms.is_empty())
                 || !matches!(query.mode.as_str(), "lexical_bm25" | "vector" | "hybrid")
             {
                 return Err(InvalidRoute("Provide text and a supported retrieval mode"));
             }
             terms.sort_unstable();
             terms.dedup();
-            if query.mode != "lexical_bm25"
-                || query.rerank
-                || (self.models.is_some() && long && query.top_k <= 50)
-            {
-                if !long || query.top_k > 50 {
-                    return Err(InvalidRoute(
-                        "Use long_term and top_k <= 50 for model retrieval",
-                    ));
-                }
-                let models = self
-                    .models
-                    .clone()
-                    .ok_or(InvalidRoute("Start with local models enabled"))?;
-                response = retrieve::ranked(self.store.as_ref(), models, &query, &terms)
-                    .await
-                    .map_err(Store)?;
-            } else {
-                if !long {
-                    let session = query
-                        .session_id
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(InvalidRoute("Live notes require session_id"))?;
-                    if !query.filters.metadata.is_empty() {
-                        return Err(InvalidRoute("Metadata filters require long_term scope"));
+            let session = || {
+                query
+                    .session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(InvalidRoute("Live notes require session_id"))
+            };
+            let durable = retrieve::ranked(
+                self.store.as_ref(),
+                self.models.clone(),
+                &query,
+                &terms,
+                parts,
+            );
+            match query.scope {
+                Scope::ShortTerm => {
+                    if !query.lexical_only() || query.filters != Filters::default() {
+                        return Err(InvalidRoute(
+                            "Live-only queries require lexical_bm25 without reranking or metadata filters",
+                        ));
                     }
-                    response.blocks = self.board.search(&query.namespace, session, &terms);
+                    response.blocks = self.board.search(&query.namespace, session()?, &terms);
                 }
-                if !matches!(query.scope, Scope::ShortTerm) {
-                    response.blocks.extend(
-                        self.store
-                            .search(
-                                &query.namespace,
-                                &query.filters,
-                                Search::Bm25(&terms),
-                                query.top_k,
-                            )
-                            .await
-                            .map_err(Store)?,
-                    );
+                Scope::LongTerm => response = durable.await?,
+                Scope::Both if pure => response = durable.await?,
+                Scope::Both => {
+                    let id = session()?;
+                    let live = async { Ok(self.board.search(&query.namespace, id, &terms)) };
+                    let (ranked, live) = tokio::try_join!(biased; durable, live)?;
+                    response = ranked;
+                    notes = Some(live);
                 }
             }
         }
-        let blocks = &mut response.blocks;
-        blocks.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.passage_id.cmp(&b.passage_id))
-        });
-        blocks.truncate(query.top_k);
-        blocks.reverse();
-        response.formatted_context = format_context(self.store.as_ref(), &query.namespace, blocks)
-            .await
-            .map_err(Store)?;
+        if pure {
+            response.rerank_skipped_reason = Some("non_text_query_without_text_surrogate");
+            if query.enable_query_captioning {
+                response
+                    .degradation_reasons
+                    .push("query_caption_unavailable");
+            }
+        }
+        response.select(&query, notes);
+        response.formatted_context =
+            format_context(self.store.as_ref(), &query.namespace, &response.blocks)
+                .await
+                .map_err(Store)?;
         Ok(response)
     }
 }
@@ -180,15 +332,14 @@ async fn format_context(
     namespace: &str,
     blocks: &[Block],
 ) -> anyhow::Result<String> {
-    // A replacement between the two search routes must invalidate the old
-    // revision even when the newer hit for the same document scored higher.
     let mut seen = HashSet::new();
     let selected: Vec<_> = blocks
         .iter()
         .rev()
         .filter(|b| {
-            b.parent_revision
-                .is_none_or(|revision| seen.insert(revision))
+            b.parent_id
+                .zip(b.parent_revision)
+                .is_none_or(|key| seen.insert(key))
         })
         .collect();
     let parents = if seen.is_empty() {
@@ -199,23 +350,35 @@ async fn format_context(
     };
     let mut context = String::new();
     for block in selected.into_iter().rev() {
-        let (tier, heading, body) = match block.tier {
-            Tier::ShortTerm => ("short_term", String::new(), &block.content),
-            Tier::LongTerm => {
-                let parent = block
-                    .parent_revision
-                    .and_then(|id| parents.get(&id))
+        let (tier, parent_attributes, body) = match block.parent_id {
+            None => ("short_term", String::new(), &block.content),
+            Some(parent_id) => {
+                let parent = parents
+                    .get(&parent_id)
                     .ok_or_else(|| anyhow::anyhow!("Parent replaced during query"))?;
                 (
                     "long_term",
-                    format!(r#" heading="{}""#, escape(&parent.title)),
+                    format!(
+                        r#" parent_id="{parent_id}" heading="{}""#,
+                        escape(&parent.title)
+                    ),
                     &parent.content,
                 )
             }
         };
+        let media_attributes = block
+            .provenance
+            .as_ref()
+            .and_then(|p| {
+                Some(format!(
+                    r#" modality="{}" asset_id="{}""#,
+                    p.modality, p.asset_id?
+                ))
+            })
+            .unwrap_or_default();
         writeln!(
             context,
-            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}"{heading} source="{}">{}</memory_block>"#,
+            r#"<memory_block tier="{tier}" doc_id="{}" passage_id="{}" score="{}"{parent_attributes}{media_attributes} source="{}">{}</memory_block>"#,
             block.doc_id, escape(&block.passage_id),
             block.score,
             escape(&block.source),

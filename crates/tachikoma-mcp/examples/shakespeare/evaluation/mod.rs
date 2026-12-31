@@ -9,7 +9,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -17,7 +17,10 @@ use tachikoma_models::LocalModels;
 use tokio::time::timeout;
 
 const TOP_K: usize = 5;
-const QUESTIONS: &str = include_str!("questions.tsv");
+const EVALUATION: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/shakespeare/evaluation"
+);
 const ROUTES: [(&str, bool); 4] = [
     ("lexical_bm25", false),
     ("vector", false),
@@ -25,15 +28,30 @@ const ROUTES: [(&str, bool); 4] = [
     ("hybrid", true),
 ];
 
-async fn ingest(client: &Client, root: &Path) -> Result<()> {
+/// Take an immutable snapshot of the verified requests and prompts before loading models.
+fn inputs(python: &str, root: &Path) -> Result<(Vec<Value>, Vec<String>)> {
+    let output = Command::new(python)
+        .arg(Path::new(EVALUATION).join("benchmark.py"))
+        .arg(root)
+        .stderr(Stdio::inherit())
+        .output()?;
+    ensure!(output.status.success(), "Invalid benchmark inputs");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn check_job(job: &Value, id: &str, count: usize) -> Result<()> {
+    let expected: Vec<_> = (1..=count).map(|j| format!("{id}:{j}")).collect();
+    ensure!(
+        count > 0 && job["passage_ids"] == json!(expected) && job["embedding_count"] == count,
+        "Incomplete section or missing vectors for {id}"
+    );
+    Ok(())
+}
+
+async fn ingest(client: &Client, root: &Path, sections: Vec<Value>) -> Result<()> {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut total = 0;
-    for (i, line) in fs::read_to_string(root.join("sections.jsonl"))
-        .context("Run evaluation/prepare.py first")?
-        .lines()
-        .enumerate()
-    {
-        let section: Value = serde_json::from_str(line)?;
+    for (i, section) in sections.into_iter().enumerate() {
         let id = section["source_id"]
             .as_str()
             .context("missing source")?
@@ -43,15 +61,11 @@ async fn ingest(client: &Client, root: &Path) -> Result<()> {
             .as_array()
             .context("missing speech boundaries")?
             .len();
-        let expected: Vec<_> = (1..=n).map(|j| format!("{id}:{j}")).collect();
         let job = client
             .save_document(section)
             .await
             .with_context(|| id.clone())?;
-        ensure!(
-            job["passage_ids"] == json!(expected) && job["embedding_count"] == n,
-            "Incomplete section {id}"
-        );
+        check_job(&job, &id, n)?;
         total += n;
         *counts.entry(play.to_owned()).or_default() += n;
         if i % 50 == 0 {
@@ -85,7 +99,8 @@ async fn probe(client: &Client) -> Result<Value> {
     let result = client.call("memory_query", args).await?;
     let blocks = result["blocks"].as_array().context("missing blocks")?;
     ensure!(
-        blocks.len() == 5
+        result["degraded"] == false
+            && blocks.len() == 5
             && blocks.iter().all(|b| b["source"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("hamlet:")))
@@ -154,14 +169,8 @@ async fn decomposed(client: &Client, q: &str, control: &Value, elapsed: Duration
     Ok(row)
 }
 
-async fn measure(client: &Client, root: &Path) -> Result<()> {
+async fn measure(client: &Client, root: &Path, questions: &[String]) -> Result<()> {
     let mut log = File::create(root.join("retrieval.jsonl"))?;
-    let questions: Vec<_> = QUESTIONS
-        .lines()
-        .skip(1)
-        .map(|s| s.rsplit_once('\t').unwrap().1)
-        .collect();
-    ensure!(questions.len() == 160);
     for (mode, rerank) in ROUTES {
         let label = if rerank { "hybrid_rerank" } else { mode };
         println!("Warming {label}");
@@ -202,12 +211,14 @@ async fn measure(client: &Client, root: &Path) -> Result<()> {
 
 pub async fn run() -> Result<()> {
     let root = std::env::var("SHAKESPEARE_DATA").unwrap_or_else(|_| "target/shakespeare".into());
+    let python = std::env::var("PYO3_PYTHON").unwrap_or_else(|_| "python3".into());
+    let (sections, questions) = inputs(&python, Path::new(&root))?;
     let models = Arc::new(LocalModels::load(&root)?);
     let root = Path::new(&root);
     let cluster = Cluster::start()?;
     let daemon = Daemon::with_models(&cluster.database(), Some(models.clone())).await?;
     let reader = Client::connect(&daemon.url).await?;
-    ingest(&reader, root).await?;
+    ingest(&reader, root, sections).await?;
     let before = probe(&reader).await?;
     reader.close().await?;
     daemon.stop().await?;
@@ -217,18 +228,31 @@ pub async fn run() -> Result<()> {
         probe(&editor).await? == before,
         "Restart changed vector results"
     );
-    measure(&editor, root).await?;
+    measure(&editor, root, &questions).await?;
     editor.close().await?;
     daemon.stop().await?;
     cluster.stop()?;
-    let python = std::env::var("PYO3_PYTHON").unwrap_or_else(|_| "python3".into());
     let status = Command::new(python)
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/examples/shakespeare/evaluation/score.py"
-        ))
+        .arg(Path::new(EVALUATION).join("score.py"))
         .arg(root)
         .status()?;
     ensure!(status.success(), "Evaluation failed");
     Ok(())
+}
+
+#[test]
+fn incomplete_jobs_block_measurement() {
+    // A successful save can still lack vectors or repeat a passage.
+    let ids = ["play:1:1", "play:1:2"];
+    let check = |job: Value| check_job(&job, "play:1", ids.len());
+    check(json!({"passage_ids": ids, "embedding_count": 2})).unwrap();
+    for job in [
+        json!({"passage_ids": ids}),
+        json!({"passage_ids": ids, "embedding_count": 0}),
+        json!({"passage_ids": ids, "embedding_count": 1}),
+        json!({"passage_ids": [ids[0], ids[0]], "embedding_count": 2}),
+        json!({"passage_ids": [ids[0]], "embedding_count": 2}),
+    ] {
+        assert!(check(job).is_err());
+    }
 }

@@ -1,0 +1,213 @@
+question_number	fact	passage_id	first_line	last_line	text
+1	1	a_and_c:19:13	1861	1862	A good rebuke,\nWhich might have well becomed the best of men,
+2	1	a_and_c:7:27	726	727	Would we had all such wives, that the men might go\nto wars with the women!
+3	1	a_and_c:39:8	2793	2794	My mistress loved thee, and her fortunes mingled\nWith thine entirely.
+4	1	a_and_c:7:27	726	727	Would we had all such wives, that the men might go\nto wars with the women!
+4	2	a_and_c:39:8	2793	2794	My mistress loved thee, and her fortunes mingled\nWith thine entirely.
+5	1	all_well:14:25	1721	1721	I know not what the success will be, my lord; but
+6	1	all_well:4:48	704	705	My duty then shall pay me for my pains:\nI will no more enforce mine office on you.
+7	1	all_well:19:4	2344	2346	Let death and honesty\nGo with your impositions, I am yours\nUpon your will to suffer.
+8	1	all_well:4:48	704	705	My duty then shall pay me for my pains:\nI will no more enforce mine office on you.
+8	2	all_well:19:4	2344	2346	Let death and honesty\nGo with your impositions, I am yours\nUpon your will to suffer.
+9	1	as_you:12:140	1535	1535	I would cure you, if you would but call me Rosalind
+10	1	as_you:3:20	464	465	Mistress, dispatch you with your safest haste\nAnd get you from our court.
+11	1	as_you:18:27	2182	2183	But, to Orlando: did he leave him there,\nFood to the suck'd and hungry lioness?
+12	1	as_you:3:20	464	465	Mistress, dispatch you with your safest haste\nAnd get you from our court.
+12	2	as_you:18:27	2182	2183	But, to Orlando: did he leave him there,\nFood to the suck'd and hungry lioness?
+13	1	com_err:8:33	1104	1105	Go, Dromio; there's the money, bear it straight;\nAnd bring thy master home immediately.
+14	1	com_err:4:49	472	473	You would all this time have proved there is no\ntime for all things.
+15	1	com_err:11:21	1412	1413	To none of these, except it be the last;\nNamely, some love that drew him oft from home.
+16	1	com_err:4:49	472	473	You would all this time have proved there is no\ntime for all things.
+16	2	com_err:11:21	1412	1413	To none of these, except it be the last;\nNamely, some love that drew him oft from home.
+17	1	coriolan:15:9	2056	2057	Come, come, you have been too rough, something\ntoo rough;
+18	1	coriolan:9:12	781	783	So, to our tent;\nWhere, ere we do repose us, we will write\nTo Rome of our success. You, Titus Lartius,
+19	1	coriolan:22:22	2859	2860	We should by this, to all our lamentation,\nIf he had gone forth consul, found it so.
+20	1	coriolan:9:12	781	783	So, to our tent;\nWhere, ere we do repose us, we will write\nTo Rome of our success. You, Titus Lartius,
+20	2	coriolan:22:22	2859	2860	We should by this, to all our lamentation,\nIf he had gone forth consul, found it so.
+21	1	cymbelin:17:5	2074	2074	There is cold meat i' the cave; we'll browse on that,
+22	1	cymbelin:6:19	634	636	When he was here,\nHe did incline to sadness, and oft-times\nNot knowing why.
+23	1	cymbelin:26:23	3112	3113	Hanging is the word, sir: if\nyou be ready for that, you are well cooked.
+24	1	cymbelin:6:19	634	636	When he was here,\nHe did incline to sadness, and oft-times\nNot knowing why.
+24	2	cymbelin:26:23	3112	3113	Hanging is the word, sir: if\nyou be ready for that, you are well cooked.
+25	1	dream:6:65	1256	1256	I would I had your bond, for I perceive
+26	1	dream:3:13	475	476	Do you amend it then; it lies in you:\nWhy should Titania cross her Oberon?
+27	1	dream:9:5	1763	1764	More than to us\nWait in your royal walks, your board, your bed!
+28	1	dream:3:13	475	476	Do you amend it then; it lies in you:\nWhy should Titania cross her Oberon?
+28	2	dream:9:5	1763	1764	More than to us\nWait in your royal walks, your board, your bed!
+29	1	hamlet:10:9	2352	2353	My words fly up, my thoughts remain below:\nWords without thoughts never to heaven go.
+30	1	hamlet:6:9	940	941	Ay, or drinking, fencing, swearing, quarrelling,\nDrabbing: you may go so far.
+31	1	hamlet:19:53	3425	3426	Of all the days i' the year, I came to't that day\nthat our last king Hamlet overcame Fortinbras.
+32	1	hamlet:6:9	940	941	Ay, or drinking, fencing, swearing, quarrelling,\nDrabbing: you may go so far.
+32	2	hamlet:19:53	3425	3426	Of all the days i' the year, I came to't that day\nthat our last king Hamlet overcame Fortinbras.
+33	1	hen_iv_1:8:15	1532	1532	Why, so can I, or so can any man;
+34	1	hen_iv_1:4:30	714	715	Give me thy hand: thou shalt have a share in our\npurchase, as I am a true man.
+35	1	hen_iv_1:12:12	2334	2335	I think, to steal cream indeed, for thy theft hath\nalready made thee butter. But tell me, Jack, whose
+36	1	hen_iv_1:4:30	714	715	Give me thy hand: thou shalt have a share in our\npurchase, as I am a true man.
+36	2	hen_iv_1:12:12	2334	2335	I think, to steal cream indeed, for thy theft hath\nalready made thee butter. But tell me, Jack, whose
+37	1	hen_iv_2:10:93	1673	1673	Never, never; she would always say she could not
+38	1	hen_iv_2:5:51	760	761	I must wait upon my good lord here; I thank you,\ngood Sir John.
+39	1	hen_iv_2:15:39	2667	2668	Doth any name particular belong\nUnto the lodging where I first did swoon?
+40	1	hen_iv_2:5:51	760	761	I must wait upon my good lord here; I thank you,\ngood Sir John.
+40	2	hen_iv_2:15:39	2667	2668	Doth any name particular belong\nUnto the lodging where I first did swoon?
+41	1	hen_v:18:44	1863	1863	A good old commander and a most kind gentleman: I
+42	1	hen_v:8:6	933	934	Ambassadors from Harry King of England\nDo crave admittance to your majesty.
+43	1	hen_v:25:9	2601	2602	Stand away, Captain Gower; I will give treason his\npayment into ploughs, I warrant you.
+44	1	hen_v:8:6	933	934	Ambassadors from Harry King of England\nDo crave admittance to your majesty.
+44	2	hen_v:25:9	2601	2602	Stand away, Captain Gower; I will give treason his\npayment into ploughs, I warrant you.
+45	1	hen_vi_1:14:3	1452	1453	Search out thy wit for secret policies,\nAnd we will make thee famous through the world.
+46	1	hen_vi_1:7:18	645	646	'Twas time, I trow, to wake and leave our beds,\nHearing alarums at our chamber-doors.
+47	1	hen_vi_1:24:2	2199	2200	Then march to Paris, royal Charles of France,\nAnd keep not back your powers in dalliance.
+48	1	hen_vi_1:7:18	645	646	'Twas time, I trow, to wake and leave our beds,\nHearing alarums at our chamber-doors.
+48	2	hen_vi_1:24:2	2199	2200	Then march to Paris, royal Charles of France,\nAnd keep not back your powers in dalliance.
+49	1	hen_vi_2:10:62	1874	1875	Cease, gentle queen, these execrations,\nAnd let thy Suffolk take his heavy leave.
+50	1	hen_vi_2:5:20	716	717	not peep: an if thou darest,\nThis evening, on the east side of the grove.
+51	1	hen_vi_2:18:1	2452	2453	So, sirs: now go some and pull down the Savoy;\nothers to the inns of court; down with them all.
+52	1	hen_vi_2:5:20	716	717	not peep: an if thou darest,\nThis evening, on the east side of the grove.
+52	2	hen_vi_2:18:1	2452	2453	So, sirs: now go some and pull down the Savoy;\nothers to the inns of court; down with them all.
+53	1	hen_vi_3:13:21	1695	1696	Because thy father Henry did usurp;\nAnd thou no more are prince than she is queen.
+54	1	hen_vi_3:4:3	438	439	Ay, to such mercy as his ruthless arm,\nWith downright payment, show'd unto my father.
+55	1	hen_vi_3:20:23	2361	2362	When we grow stronger, then we'll make our claim:\nTill then, 'tis wisdom to conceal our meaning.
+56	1	hen_vi_3:4:3	438	439	Ay, to such mercy as his ruthless arm,\nWith downright payment, show'd unto my father.
+56	2	hen_vi_3:20:23	2361	2362	When we grow stronger, then we'll make our claim:\nTill then, 'tis wisdom to conceal our meaning.
+57	1	hen_viii:11:45	1856	1856	I would 'twere something that would fret the string,
+58	1	hen_viii:5:40	743	744	My lord chamberlain,\nPrithee, come hither: what fair lady's that?
+59	1	hen_viii:14:5	2596	2597	I did, Sir Thomas: and left him at primero\nWith the Duke of Suffolk.
+60	1	hen_viii:5:40	743	744	My lord chamberlain,\nPrithee, come hither: what fair lady's that?
+60	2	hen_viii:14:5	2596	2597	I did, Sir Thomas: and left him at primero\nWith the Duke of Suffolk.
+61	1	j_caesar:9:90	1718	1719	And thither will I straight to visit him:\nHe comes upon a wish. Fortune is merry,
+62	1	j_caesar:4:20	663	664	I think we are too bold upon your rest:\nGood morrow, Brutus; do we trouble you?
+63	1	j_caesar:13:118	2155	2156	I will not have it so: lie down, good sirs;\nIt may be I shall otherwise bethink me.
+64	1	j_caesar:4:20	663	664	I think we are too bold upon your rest:\nGood morrow, Brutus; do we trouble you?
+64	2	j_caesar:13:118	2155	2156	I will not have it so: lie down, good sirs;\nIt may be I shall otherwise bethink me.
+65	1	john:7:6	1533	1534	As little prince, having so great a title\nTo be more prince, as may be. You are sad.
+66	1	john:2:53	551	552	In brief, we are the king of England's subjects:\nFor him, and in his right, we hold this town.
+67	1	john:10:2	2113	2115	Take again\nFrom this my hand, as holding of the pope\nYour sovereign greatness and authority.
+68	1	john:2:53	551	552	In brief, we are the king of England's subjects:\nFor him, and in his right, we hold this town.
+68	2	john:10:2	2113	2115	Take again\nFrom this my hand, as holding of the pope\nYour sovereign greatness and authority.
+69	1	lear:15:21	2076	2077	And here's another, whose warp'd looks proclaim\nWhat store her heart is made on. Stop her there!
+70	1	lear:4:87	799	800	You strike my people; and your disorder'd rabble\nMake servants of their betters.
+71	1	lear:23:1	2913	2915	O thou good Kent, how shall I live and work,\nTo match thy goodness? My life will be too short,\nAnd every measure fail me.
+72	1	lear:4:87	799	800	You strike my people; and your disorder'd rabble\nMake servants of their betters.
+72	2	lear:23:1	2913	2915	O thou good Kent, how shall I live and work,\nTo match thy goodness? My life will be too short,\nAnd every measure fail me.
+73	1	lll:8:14	1696	1697	They have been at a great feast\nof languages, and stolen the scraps.
+74	1	lll:3:28	582	583	You will the sooner, that I were away;\nFor you'll prove perjured if you make me stay.
+75	1	lll:9:197	2251	2252	It is not so; for how can this be true,\nThat you stand forfeit, being those that sue?
+76	1	lll:3:28	582	583	You will the sooner, that I were away;\nFor you'll prove perjured if you make me stay.
+76	2	lll:9:197	2251	2252	It is not so; for how can this be true,\nThat you stand forfeit, being those that sue?
+77	1	m_for_m:10:37	1542	1542	A little more lenity to lechery would do no harm in
+78	1	m_for_m:5:49	559	560	This will last out a night in Russia,\nWhen nights are longest there: I'll take my leave.
+79	1	m_for_m:15:3	2241	2242	I thank thee, Varrius; thou hast made good haste:\nCome, we will walk. There's other of our friends
+80	1	m_for_m:5:49	559	560	This will last out a night in Russia,\nWhen nights are longest there: I'll take my leave.
+80	2	m_for_m:15:3	2241	2242	I thank thee, Varrius; thou hast made good haste:\nCome, we will walk. There's other of our friends
+81	1	m_wives:10:60	1456	1456	By gar, 'tis no the fashion of France; it is not
+82	1	m_wives:4:45	484	485	It is no matter-a ver dat: do not you tell-a me\ndat I shall have Anne Page for myself? By gar, I
+83	1	m_wives:14:63	1967	1968	Master Ford, you must pray, and not follow the\nimaginations of your own heart: this is jealousies.
+84	1	m_wives:4:45	484	485	It is no matter-a ver dat: do not you tell-a me\ndat I shall have Anne Page for myself? By gar, I
+84	2	m_wives:14:63	1967	1968	Master Ford, you must pray, and not follow the\nimaginations of your own heart: this is jealousies.
+85	1	macbeth:18:5	1449	1449	Double, double toil and trouble;
+85	1	macbeth:18:7	1459	1459	Double, double toil and trouble;
+85	1	macbeth:18:9	1474	1474	Double, double toil and trouble;
+86	1	macbeth:8:12	566	567	If you shall cleave to my consent, when 'tis,\nIt shall make honour for you.
+87	1	macbeth:20:59	1959	1960	Let's make us medicines of our great revenge,\nTo cure this deadly grief.
+88	1	macbeth:8:12	566	567	If you shall cleave to my consent, when 'tis,\nIt shall make honour for you.
+88	2	macbeth:20:59	1959	1960	Let's make us medicines of our great revenge,\nTo cure this deadly grief.
+89	1	merchant:16:3	1705	1706	Madam, with all my heart;\nI shall obey you in all fair commands.
+90	1	merchant:5:20	627	628	Pray you, sir, stand up: I am sure you are not\nLauncelot, my boy.
+91	1	merchant:18:113	2247	2248	He shall do this, or else I do recant\nThe pardon that I late pronounced here.
+92	1	merchant:5:20	627	628	Pray you, sir, stand up: I am sure you are not\nLauncelot, my boy.
+92	2	merchant:18:113	2247	2248	He shall do this, or else I do recant\nThe pardon that I late pronounced here.
+93	1	much_ado:10:20	1471	1471	Clap's into 'Light o' love;' that goes without a
+94	1	much_ado:4:65	519	520	Nay, if they lead to any ill, I will leave them at\nthe next turning.
+95	1	much_ado:14:41	2114	2115	We had like to have had our two noses snapped off\nwith two old men without teeth.
+96	1	much_ado:4:65	519	520	Nay, if they lead to any ill, I will leave them at\nthe next turning.
+96	2	much_ado:14:41	2114	2115	We had like to have had our two noses snapped off\nwith two old men without teeth.
+97	1	othello:11:33	2373	2373	There's many a beast then in a populous city,
+98	1	othello:4:76	1007	1008	I cannot believe that in her; she's full of\nmost blessed condition.
+99	1	othello:14:40	3058	3059	Kill men i' the dark!--Where be these bloody thieves?--\nHow silent is this town!--Ho! murder! murder!--
+100	1	othello:4:76	1007	1008	I cannot believe that in her; she's full of\nmost blessed condition.
+100	2	othello:14:40	3058	3059	Kill men i' the dark!--Where be these bloody thieves?--\nHow silent is this town!--Ho! murder! murder!--
+101	1	pericles:19:10	1569	1569	Ay, she quickly pooped him; she made him roast-meat
+102	1	pericles:7:54	702	703	Then honour be but a goal to my will,\nThis day I'll rise, or else add ill to ill.
+103	1	pericles:23:77	1986	1987	Well, I will see what I can do for thee: if I can\nplace thee, I will.
+104	1	pericles:7:54	702	703	Then honour be but a goal to my will,\nThis day I'll rise, or else add ill to ill.
+104	2	pericles:23:77	1986	1987	Well, I will see what I can do for thee: if I can\nplace thee, I will.
+105	1	r_and_j:14:41	1544	1544	This day's black fate on more days doth depend;
+106	1	r_and_j:5:15	510	511	I mean, sir, in delay\nWe waste our lights in vain, like lamps by day.
+107	1	r_and_j:20:2	2375	2376	You shall have none ill, sir; for I'll try if they\ncan lick their fingers.
+108	1	r_and_j:5:15	510	511	I mean, sir, in delay\nWe waste our lights in vain, like lamps by day.
+108	2	r_and_j:20:2	2375	2376	You shall have none ill, sir; for I'll try if they\ncan lick their fingers.
+109	1	rich_ii:11:30	1772	1773	So far be mine, my most redoubted lord,\nAs my true service shall deserve your love.
+110	1	rich_ii:5:1	657	658	Will the king come, that I may breathe my last\nIn wholesome counsel to his unstaid youth?
+111	1	rich_ii:15:17	2399	2400	No matter, then, who see it;\nI will be satisfied; let me see the writing.
+112	1	rich_ii:5:1	657	658	Will the king come, that I may breathe my last\nIn wholesome counsel to his unstaid youth?
+112	2	rich_ii:15:17	2399	2400	No matter, then, who see it;\nI will be satisfied; let me see the writing.
+113	1	rich_iii:12:12	1886	1886	Than my Lord Hastings no man might be bolder;
+114	1	rich_iii:3:99	767	768	Madam, his majesty doth call for you,\nAnd for your grace; and you, my noble lords.
+115	1	rich_iii:19:66	2887	2888	No, to the dignity and height of honour\nThe high imperial type of this earth's glory.
+116	1	rich_iii:3:99	767	768	Madam, his majesty doth call for you,\nAnd for your grace; and you, my noble lords.
+116	2	rich_iii:19:66	2887	2888	No, to the dignity and height of honour\nThe high imperial type of this earth's glory.
+117	1	t_night:12:9	1342	1342	I will prove it legitimate, sir, upon the oaths of
+118	1	t_night:5:78	451	452	No, my profound heart: and yet, by the very fangs\nof malice I swear, I am not that I play. Are you
+119	1	t_night:16:9	1926	1927	Sir Topas the curate, who comes to visit Malvolio\nthe lunatic.
+120	1	t_night:5:78	451	452	No, my profound heart: and yet, by the very fangs\nof malice I swear, I am not that I play. Are you
+120	2	t_night:16:9	1926	1927	Sir Topas the curate, who comes to visit Malvolio\nthe lunatic.
+121	1	taming:8:45	1694	1695	Welcome, you;--how now, you;-- what, you;--fellow,\nyou;--and thus much for greeting. Now, my spruce
+122	1	taming:4:45	725	726	I know she is an irksome brawling scold:\nIf that be all, masters, I hear no harm.
+123	1	taming:12:25	2298	2299	Come, go along, and see the truth hereof;\nFor our first merriment hath made thee jealous.
+124	1	taming:4:45	725	726	I know she is an irksome brawling scold:\nIf that be all, masters, I hear no harm.
+124	2	taming:12:25	2298	2299	Come, go along, and see the truth hereof;\nFor our first merriment hath made thee jealous.
+125	1	tempest:4:41	1191	1191	A most ridiculous monster, to make a wonder of a
+126	1	tempest:2:101	537	538	The fringed curtains of thine eye advance\nAnd say what thou seest yond.
+127	1	tempest:8:26	1739	1741	Spirits, which by mine art\nI have from their confines call'd to enact\nMy present fancies.
+128	1	tempest:2:101	537	538	The fringed curtains of thine eye advance\nAnd say what thou seest yond.
+128	2	tempest:8:26	1739	1741	Spirits, which by mine art\nI have from their confines call'd to enact\nMy present fancies.
+129	1	timon:9:8	1233	1234	You cannot make gross sins look clear:\nTo revenge is no valour, but to bear.
+130	1	timon:2:8	338	340	No;\nYou shall not make me welcome:\nI come to have thee thrust me out of doors.
+131	1	timon:13:97	1874	1875	What things in the world canst thou nearest compare\nto thy flatterers?
+132	1	timon:2:8	338	340	No;\nYou shall not make me welcome:\nI come to have thee thrust me out of doors.
+132	2	timon:13:97	1874	1875	What things in the world canst thou nearest compare\nto thy flatterers?
+133	1	titus:8:14	1473	1474	For love of her that's gone,\nPerhaps she cull'd it from among the rest.
+134	1	titus:2:6	546	547	Meanwhile, sir, with the little skill I have,\nFull well shalt thou perceive how much I dare.
+135	1	titus:12:10	2037	2038	Say on: an if it please me which thou speak'st\nThy child shall live, and I will see it nourish'd.
+136	1	titus:2:6	546	547	Meanwhile, sir, with the little skill I have,\nFull well shalt thou perceive how much I dare.
+136	2	titus:12:10	2037	2038	Say on: an if it please me which thou speak'st\nThy child shall live, and I will see it nourish'd.
+137	1	troilus:11:12	2150	2151	This is the most despiteful gentle greeting,\nThe noblest hateful love, that e'er I heard of.
+138	1	troilus:5:8	839	840	The plague of Greece upon thee, thou mongrel\nbeef-witted lord!
+139	1	troilus:17:11	2924	2925	And any man may sing her, if he can take her cliff;\nshe's noted.
+140	1	troilus:5:8	839	840	The plague of Greece upon thee, thou mongrel\nbeef-witted lord!
+140	2	troilus:17:11	2924	2925	And any man may sing her, if he can take her cliff;\nshe's noted.
+141	1	two_gent:11:53	1227	1227	My ears are stopt and cannot hear good news,
+142	1	two_gent:4:24	426	427	Dost thou know her by my gazing on her, and yet\nknowest her not?
+143	1	two_gent:14:52	1678	1679	And so suppose am I; for in his grave\nAssure thyself my love is buried.
+144	1	two_gent:4:24	426	427	Dost thou know her by my gazing on her, and yet\nknowest her not?
+144	2	two_gent:14:52	1678	1679	And so suppose am I; for in his grave\nAssure thyself my love is buried.
+145	1	win_tale:12:50	2057	2057	I was promised them against the feast; but they come
+146	1	win_tale:3:29	659	659	Bear the boy hence; he shall not come about her;
+147	1	win_tale:12:234	2699	2700	In some sort, sir: but though my case be a pitiful\none, I hope I shall not be flayed out of it.
+148	1	win_tale:3:29	659	659	Bear the boy hence; he shall not come about her;
+148	2	win_tale:12:234	2699	2700	In some sort, sir: but though my case be a pitiful\none, I hope I shall not be flayed out of it.
+149	1	macbeth:9:20	653	654	Methought I heard a voice cry 'Sleep no more!\nMacbeth does murder sleep', the innocent sleep,
+149	2	hamlet:8:19	1733	1736	To sleep: perchance to dream: ay, there's the rub;\nFor in that sleep of death what dreams may come\nWhen we have shuffled off this mortal coil,\nMust give us pause: there's the respect
+150	1	merchant:18:50	2033	2035	The quality of mercy is not strain'd,\nIt droppeth as the gentle rain from heaven\nUpon the place beneath: it is twice blest;
+150	2	macbeth:20:59	1959	1960	Let's make us medicines of our great revenge,\nTo cure this deadly grief.
+151	1	as_you:10:31	1054	1055	All the world's a stage,\nAnd all the men and women merely players:
+151	2	macbeth:25:5	2222	2224	Life's but a walking shadow, a poor player\nThat struts and frets his hour upon the stage\nAnd then is heard no more: it is a tale
+152	1	othello:9:71	1729	1731	O, beware, my lord, of jealousy;\nIt is the green-eyed monster which doth mock\nThe meat it feeds on; that cuckold lives in bliss
+152	2	m_wives:14:63	1967	1968	Master Ford, you must pray, and not follow the\nimaginations of your own heart: this is jealousies.
+153	1	j_caesar:9:30	1525	1525	Friends, Romans, countrymen, lend me your ears;
+153	2	hen_v:20:10	2201	2201	We few, we happy few, we band of brothers;
+154	1	hamlet:4:27	702	702	Something is rotten in the state of Denmark.
+154	2	rich_iii:1:1	1	2	Now is the winter of our discontent\nMade glorious summer by this sun of York;
+155	1	t_night:1:1	1	3	If music be the food of love, play on;\nGive me excess of it, that, surfeiting,\nThe appetite may sicken, and so die.
+155	2	dream:1:24	136	136	The course of true love never did run smooth;
+156	1	macbeth:8:16	576	578	Is this a dagger which I see before me,\nThe handle toward my hand? Come, let me clutch thee.\nI have thee not, and yet I see thee still.
+156	2	tempest:8:33	1771	1773	Our revels now are ended. These our actors,\nAs I foretold you, were all spirits and\nAre melted into air, into thin air:
+157	1	j_caesar:2:38	220	221	The fault, dear Brutus, is not in our stars,\nBut in ourselves, that we are underlings.
+157	2	hamlet:10:9	2352	2353	My words fly up, my thoughts remain below:\nWords without thoughts never to heaven go.
+158	1	rich_iii:24:2	3649	3649	A horse! a horse! my kingdom for a horse!
+158	1	rich_iii:24:4	3655	3655	A horse! a horse! my kingdom for a horse!
+158	2	hen_iv_2:15:39	2667	2668	Doth any name particular belong\nUnto the lodging where I first did swoon?
+159	1	r_and_j:9:6	838	839	'Tis but thy name that is my enemy;\nThou art thyself, though not a Montague.
+159	2	two_gent:14:52	1678	1679	And so suppose am I; for in his grave\nAssure thyself my love is buried.
+160	1	timon:9:8	1234	1234	To revenge is no valour, but to bear.
+160	2	macbeth:20:59	1959	1960	Let's make us medicines of our great revenge,\nTo cure this deadly grief.

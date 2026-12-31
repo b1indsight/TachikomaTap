@@ -7,7 +7,7 @@ This walkthrough guides reviewers through TachikomaTap's five core user-facing f
 Follow the [setup instructions](../../README.md#run-the-shakespeare-demo)
 and run `cargo run --example shakespeare`. This executable subset of flows
 1, 2 and 4 starts its own PostgreSQL cluster and chooses a free loopback
-port. The full-system prerequisites below apply only to the planned flows.
+port. For all five flows use the [resident service](resident-mcp.md).
 
 1. The reader publishes a note. The editor sees it once via incremental
    sync. A stale write fails with `CONFLICT_VERSION_MISMATCH`, leaving the
@@ -18,8 +18,10 @@ port. The full-system prerequisites below apply only to the planned flows.
    for `sleep perchance`, Macbeth for `murder sleep` and Romeo and Juliet
    for `rose sweet`. The highest-scoring block appears last in the context.
 3. A combined search shows the live note and two saved passages with tier
-   labels. A metadata filter selects only Macbeth. An unrelated word and a
-   different namespace return no hits. Hybrid routing is rejected.
+   labels. Searching both tiers for `sleep` with one slot returns the note
+   at its raw score of 1. A metadata filter selects only Macbeth with
+   `query_modality` and `rerank` omitted. An unrelated word and a different
+   namespace return no hits. Hybrid routing is rejected.
 4. After the daemon restarts, both clients reconnect. The blackboard starts
    at cursor 0 and all three searches still pass before any new writes.
    Saving Hamlet again yields one hit. Replacing it under the same source
@@ -112,12 +114,39 @@ parent deduplication, Unicode overlap removal, escaping and preservation of
 the previous parent after a failed save. It also checks namespace isolation,
 metadata filters, idempotent saves and removal of stale vectors.
 
+For the plain BM25 cutoff, run `cargo test --example shakespeare lexical_ties`.
+The fixture saves twelve identical passages and queries both tiers with
+and without models. Read the hits best first by reversing the returned
+blocks. The first two positions are 1 and 2 for each tested limit, and
+position 10 follows position 9 whenever both are returned.
+
+### Dual-tier query with fixture models
+
+Run `cargo test --example shakespeare passage_tests` with PostgreSQL tools
+on PATH. The [fixture tests](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+exercise the [Scenario C text request](../feature-record/dual-tier-hybrid-search-inference-errors.md#acceptance-demo)
+without downloading models.
+
+1. The reader and editor share a note. Search both tiers with a Hamlet
+   filter. At two slots the note precedes the reranked dream speech.
+   At one slot the speech wins. Check the stable parent ID, the full scene
+   at the tail and the absence of Macbeth from the trace.
+2. Switch sessions to exclude the note or namespaces to exclude all hits.
+   Omitting the required session fails routing.
+3. Inject an encoder failure or malformed vector. Observe BM25 evidence and
+   explicit degradation in hybrid mode and `INFERENCE_ERROR` in vector mode.
+   Compare a failed rerank with reranking disabled. Both candidates retain
+   their scores, ordering and fusion evidence. Failure of both model stages
+   preserves the lexical hit and both reasons.
+4. Replace the scene between lexical and vector search. The reader gets a
+   storage error and can retry without consuming mixed-revision evidence.
+
 ## Shared Starting Conditions
 
-- One `tachikoma-tap` Rust daemon is running with Streamable HTTP MCP enabled (`http://127.0.0.1:8787/mcp`).
+- Start [tachikoma-tap](resident-mcp.md#start-and-connect) and connect to the printed Streamable HTTP endpoint. Embedded callers can use `daemon.url`.
 - All three local models are preloaded in server process memory:
   - Full-modality `EmbeddingGemma 2` (740M: text + vision + audio, BF16/FP32, L2-normalized 768-dim).
-  - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone + `projector.safetensors`).
+  - Strictly text-only `jina-reranker-v3.5` (Qwen3-0.6B backbone and projector in `model.safetensors`).
   - Local multimodal summarization and media-description LLM.
 - PostgreSQL is reachable with `pgvector` and a native BM25 index enabled; the local content-addressed blob directory is writable.
 - The pure in-process blackboard starts empty.
@@ -145,38 +174,162 @@ metadata filters, idempotent saves and removal of stale vectors.
 
 ## Flow 2: Direct Multimodal Memory Save and Transactional Document Replacement
 
-- **Trigger:** `agent-planner` invokes `memory_save` with a Markdown design note and an attached PNG architecture diagram (or 16 kHz audio memo).
-- **Steps:**
-  1. `tachikoma-mcp` validates MIME type, byte/duration/frame bounds, and metadata schema, then enqueues a `direct_ingest` job in `memory_jobs` and returns `{ job_id, document_id, status: "queued" }`.
-  2. `tachikoma-rag` persists the raw PNG to the local content-addressed blob directory and records its metadata (`sha256`, `storage_uri`, dimensions) for `media_assets`.
-  3. The local multimodal LLM runs `describe_media` to produce a Markdown description/table extraction (`media_caption`).
-  4. `tachikoma-rag` performs recursive Parent-Child chunking on the Markdown text (tracking `heading_path`, `chunk_order`, `overlap_prefix_len`), prepares child chunks for both text and the attached diagram, pre-tokenizes CJK + Latin terms into `lexical_tokens`, and embeds all child chunks in one unified 768-dim space via full-modality `EmbeddingGemma 2` (text chunks with `title: ... | text: ...`; diagram chunk without text task prefix).
-  5. `tachikoma-store-pg` commits `documents`, `media_assets`, `parent_chunks`, and `child_chunks` in a single PostgreSQL transaction, replacing any previous chunks for `(namespace, source_id)` if `content_hash` changed, and marks `memory_jobs.status = "succeeded"`.
-- **Success criteria:**
-  - `memory_job_status(job_id)` transitions `queued -> running -> succeeded` with the committed `document_id`.
-  - Re-saving the same `source_id` with identical content is idempotent; re-saving updated content replaces prior chunks atomically without leaving stale vectors or BM25 entries.
-- **Failure and retry outcomes visible to callers:**
-  - **Invalid media input:** unsupported MIME types or oversized assets fail synchronously at `memory_save` with `UNSUPPORTED_MEDIA_FORMAT` or `MEDIA_PAYLOAD_TOO_LARGE` (no job created, no blob written).
-  - **Queue saturation:** if the bounded ingestion queue is full, `memory_save` fails synchronously with `JOB_QUEUE_SATURATED` so callers can back off.
-  - **Transient storage or inference failure:** the worker marks the job `retry_pending` with bounded exponential backoff; once attempts are exhausted, `memory_job_status` reports `status: "failed"` with `error` diagnostics and no partial document rows committed.
+Run the [two-client example](postgres-memory.md#save-and-query-original-media).
+The planner submits Markdown with up to four attachments. MCP checks the
+document fields. The shared adapter validates the entire batch and publishes
+immutable originals before the direct worker reserves a job. Poll the returned
+job ID until success. The worker embeds text, describes each original and
+embeds its native bytes through the shared scheduler. PostgreSQL commits
+`documents`, `media_assets`, `passages` and `jobs` together. Repeating a save
+replaces the same source and reuses identical assets in that namespace.
+
+Invalid media creates no job or file. Back off on `JOB_QUEUE_SATURATED` or
+`MEDIA_BUSY`. A failed direct job exposes diagnostics and keeps the previous
+revision searchable. Resubmit after correcting the failure. Automatic retries
+belong to consolidation.
 
 ---
 
 ## Flow 3: Automatic Blackboard Summarization into Long-Term Memory
 
-- **Trigger:** Live blackboard activity in `sess-42` crosses a consolidation threshold (entry/token count, idle timeout, pre-TTL expiration of tagged entries, or explicit `blackboard_flush`).
-- **Steps:**
-  1. `tachikoma-blackboard` emits a `ConsolidationTrigger` for `(namespace: "tachikoma-repo", session_id: "sess-42")`.
-  2. `ConsolidationWorker` snapshots unconsolidated entries up to `high_watermark_cursor` and creates a `blackboard_consolidate` job in `memory_jobs`.
-  3. Under low-priority inference scheduling (yielding to live `memory_query` calls), the local multimodal LLM runs `summarize_blackboard` to distill durable decisions, facts, tags, and referenced media into a `DistilledMemory` document.
-  4. The distilled document runs through the same Parent-Child chunking, full-modality `EmbeddingGemma 2` embedding, CJK lexical tokenization, and transactional PostgreSQL upsert as Flow 2 (using `source_kind = "blackboard_summary"`).
-  5. After PostgreSQL commit, `ConsolidationWorker` advances `consolidated_cursor` on the blackboard and marks the job `succeeded`.
-- **Success criteria:**
-  - Live `blackboard_put` / `blackboard_sync` latency stays unaffected while summarization executes in the background.
-  - Once `succeeded`, agents in later sessions (or after a daemon restart) retrieve the distilled decisions from long-term memory with provenance pointing to `blackboard:sess-42:...`.
-- **Failure and retry outcomes visible to callers:**
-  - **Malformed LLM output or temporary inference failure:** the job enters `retry_pending` (bounded retries) without advancing `consolidated_cursor`, preserving unconsolidated blackboard entries for the next attempt unless TTL expires first.
-  - **Exhausted retries:** `memory_job_status` reports `status: "failed"` with diagnostic reason; an agent can re-trigger manually via `blackboard_flush` while the entries are still live.
+### Run the two-client checks
+
+Use the server tools from the [text demo](#shakespeare-text-demo) and put
+`psql` on PATH. Each [behavior test](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs)
+starts a private cluster and uses deterministic inference. The second command
+also needs the [native extensions](postgres-memory.md).
+
+```sh
+cargo test --locked --example shakespeare consolidation_tests
+cargo test --locked --example shakespeare consolidation_tests -- --ignored
+```
+
+The default demo keeps automatic work disabled. For a persistent service,
+prepare a dedicated indexed database, a persistent asset directory and the
+[offline runtime](local-omni-inference.md). For a stable address use the [binary](resident-mcp.md).
+The following embedded example uses a free port and shorter trigger windows.
+
+```rust
+use std::{num::NonZeroUsize, path::Path, sync::Arc, time::Duration};
+use tachikoma_core::models::ModelRuntime;
+use tachikoma_mcp::{Daemon, LocalMedia, Policy};
+
+async fn start(database: &str, assets: &Path, models: Arc<dyn ModelRuntime>)
+    -> anyhow::Result<Daemon>
+{
+    let media = Arc::new(LocalMedia::open(assets, Default::default())?);
+    let policy = Policy {
+        count: NonZeroUsize::new(8),
+        tokens: NonZeroUsize::new(2048),
+        idle: Some(Duration::from_secs(60)),
+        pre_expiry: Some(Duration::from_secs(15)),
+        max_batches: NonZeroUsize::new(2).unwrap(),
+    };
+    Daemon::production_with_runtime(database, models, media, Default::default(), policy).await
+}
+```
+
+For a private extension-free PostgreSQL database use `Daemon::with_runtime`
+with the same arguments. Keep the returned daemon alive and connect two MCP
+clients to `daemon.url`. Follow the [acceptance calls](../feature-record/durable-blackboard-consolidation.md#acceptance-demo).
+
+1. Put a decision from the first client. The second client can sync it
+   immediately. Flush the database topic before the idle window expires.
+   Expect one captured revision and a job UUID. Poll `memory_job_status`
+   until the job succeeds, then repeat the flush for a zero count.
+2. Query both tiers. Find the live entry and a `blackboard_summary` hit.
+   Compare `metadata.sources` with the job's `sources`. A note with
+   [attachments](blackboard-sync.md#share-original-media) retains the same
+   ordered URIs and byte counts. An edit during inference keeps its own
+   version eligible. The first job cites only the captured revision.
+3. Put eight new notes in the same session or leave one untouched for
+   60 seconds. Poll a long-term query for their summary. The one-second
+   scan covers quiet sessions. Namespaces scope retrieval. Session IDs
+   scope capture and identify sources within a namespace.
+4. In `retry_budget_manual_recovery_and_new_version`, an invalid source
+   list puts the job into `retry_pending` twice. During the first backoff,
+   flush the same text in another namespace. It succeeds while the original
+   entry still consumes all three injected failures. Three failures leave the
+   note readable. The next explicit flush creates a fresh job against the
+   same document. If every slot is occupied, retry after a job finishes.
+5. Call `daemon.stop().await?` and restart with the same database, model
+   ID and assets. The live feed starts empty. Search still finds committed
+   summaries. A job interrupted by shutdown or owner loss reports failure.
+
+The [failure regressions](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/regressions.rs)
+hold a real job row across two lock timeouts. After release, expect a failed
+receipt at zero attempts and a successful independent edit. Keeping that
+lock through shutdown instead produces a cleanup error and startup recovery.
+Another case stalls a query through the grace period and acquires the
+private store lock from a separate connection before restarting the daemon.
+The [ownership cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/ownership.rs)
+try to publish from another connection, start a retry early, claim it from
+the wrong backend after its deadline and submit stale work after the owner
+starts the next attempt. Check that only the owner changes the receipt.
+Even when that writer supplies incorrect document and passage citations,
+the hit must match the reserved revisions. Repeating a successful reservation
+returns the same job UUID. A forced key collision must leave the binding
+intact. Restart after owner loss and check recovery without affecting live
+owners.
+
+Run the [lifecycle cases](../../crates/tachikoma-mcp/examples/shakespeare/consolidation_tests/lifecycle.rs)
+with the same PostgreSQL prerequisites.
+
+```sh
+cargo test --locked --example shakespeare -- --include-ignored lifecycle:: ownership:: boundaries:: blocked_text_inference
+cargo test --locked -p tachikoma-models --features pyo3 native_completion
+cargo test --locked -p tachikoma-core --test summary_source
+```
+
+- Keep a v3 writer connected. The upgrade must roll back, old SQL must
+  still work, and two v4 sessions must open together after disconnecting
+  the writer. Check one version change and identical historical receipts.
+- Supply a foreign attachment at the end of a two-entry snapshot. Both
+  trigger paths must prevent reservations and media reads. Repeat with
+  local handles and verify publication. For the same source ID vector,
+  run `cargo test -p tachikoma-core --features serde_json/preserve_order --test summary_source`
+  in a disposable checkout because optional dependencies can change the lockfile.
+- Terminate the owning PostgreSQL backend during a save and a flush.
+  Both workers must exit within two seconds. Reopen the store and check
+  committed history, interrupted receipts and the released revision.
+- After a backend disconnect, wait until flush returns `STORAGE_ERROR`.
+  A new note must be readable with `consolidation_scheduled=false`.
+  Expect `stop` to report an unconfirmed unlock. Reopen the database and
+  verify an earlier successful receipt. With two indexed stores, closing
+  one must leave the other store's shared lock in place.
+  Check false in passive mode and true on a live or coalesced wake.
+- Have a custom producer ignore namespace, session and topic filters.
+  First select both topics and verify a single committed snapshot. Then
+  try an empty topic list and a partially matching batch. Expect a released
+  claim, no additional jobs, no media reads and no inference.
+- Return an empty claim in the requested session, including for `topics=[]`.
+  Both capture paths must suppress automatic retry. With no claim, the same
+  flush must return a null job ID and zero entries.
+- Drop the daemon after receiving a job UUID and pausing a separate query.
+  Wait for the listener to close, release both model calls and verify query
+  success. Take the private lock from a separate connection and check that
+  the original receipt succeeded on the first attempt.
+- On a four-thread runtime, hold a summary destructor through forced
+  shutdown. Release it inside the cleanup window and immediately acquire
+  the private lock from another connection. Repeat beyond the deadline
+  and expect an incomplete shutdown. After releasing the task, restart
+  and check that the interrupted receipt is failed in both cases.
+- Query literal Jina markers with a compatible test ranker. Check the
+  original query, both passage markers and the scores on their trace IDs.
+- Hold one receipt through repeated timeouts. An unrelated save must publish
+  before the lock is released. After release the first receipt must settle.
+- Disconnect during a locked reservation. Releasing the lock permits one
+  replacement. Holding it through shutdown leaves the original intact and
+  allows a new session to acquire the private lock.
+- Block synchronous embedding past the shutdown deadline. Expect an
+  incomplete-shutdown error, then release the call and reuse the model.
+- Cancel queued and dispatched work on the real scheduler. Only dispatched
+  work retains its guard until completion. Release the controlled panic
+  and check shared runtime reuse and final slot release.
+- Force formatted summary overflow. Check ordered entry splits within one
+  attempt, one publication, and a terminal error for a single oversized note.
+- Rank 50 long UTF-8 passages with `top_k=1`. Check one model call, scores
+  for all original trace IDs and an unabridged winning block.
 
 ---
 
@@ -215,21 +368,25 @@ metadata filters, idempotent saves and removal of stale vectors.
     1. The local multimodal LLM generates a text surrogate for the query media (or uses the caller's companion text), enabling full BM25 + cross-modal `pgvector` RRF fusion and `jina-reranker-v3.5` listwise reranking.
 - **Success criteria:**
   - Default path returns cross-modal hits with `degraded: false` and `rerank_skipped_reason: "non_text_query_without_text_surrogate"`.
-  - Caption-assisted path returns hybrid + listwise-reranked results with `rerank_skipped_reason: null`.
+  - Caption-assisted hybrid search with `rerank: true` returns listwise scores and omits `rerank_skipped_reason`.
 - **Failure outcomes visible to callers:**
   - Calling `mode: "lexical_bm25"` with a pure non-text query and `enable_query_captioning: false` fails synchronously with `INVALID_QUERY_ROUTING`.
 
 ---
 
-## Behavior Test Traceability (Planned)
+## Behavior Test Traceability
 
-| Walkthrough Flow | Target Implementation PR | Planned Behavior Test Suite |
+The [process test](../../crates/tachikoma-mcp/tests/resident.rs) connects
+three clients to the same endpoint and exercises all five flows with
+the installed packages. The fixtures below cover controlled failures.
+
+| Walkthrough Flow | Implementation branch | Behavior tests |
 | --- | --- | --- |
-| Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-and-mcp-core` | `crates/tachikoma-mcp/tests/blackboard_sync.rs` |
-| Flow 2: Direct multimodal save & atomic replacement | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/multimodal_ingest.rs` |
-| Flow 3: Background LLM auto-summarization & retry | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/blackboard_consolidation.rs` |
-| Flow 4: Exact metadata & dual-tier hybrid text query | `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/hybrid_query.rs` |
-| Flow 5: Cross-modal non-text query & reranker skip | `feat/local-model-runtime` + `feat/postgres-hybrid-rag` | `crates/tachikoma-rag/tests/cross_modal_query.rs` |
+| Flow 1: Blackboard sync, CAS conflict, restart volatility | `feat/blackboard-lifecycle-and-mcp-sync` | [Blackboard MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/blackboard_tests.rs) |
+| Flow 2: Direct multimodal save & atomic replacement | `feat/durable-multimodal-ingest-and-query` | [Multimodal MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs) |
+| Flow 3: Background LLM auto-summarization & retry | `feat/durable-blackboard-consolidation` | `crates/tachikoma-mcp/examples/shakespeare/consolidation_tests.rs` |
+| Flow 4: Exact metadata & dual-tier hybrid text query | `feat/dual-tier-hybrid-search-inference-errors` | [Retrieval tests](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs) |
+| Flow 5: Cross-modal non-text query & reranker skip | `feat/durable-multimodal-ingest-and-query` | [Multimodal MCP tests](../../crates/tachikoma-mcp/examples/shakespeare/multimodal_tests.rs) |
 
 ## Related Documents
 

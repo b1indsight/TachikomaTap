@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-models = ["dep:tachikoma-models"]
+models = ["dep:tachikoma-models", "tokio/signal"]
 
 [dependencies]
+tempfile = "3"
+thiserror = "2"
+tachikoma-media = { path = "../tachikoma-media" }
 tachikoma-models = { path = "../tachikoma-models", optional = true, features = ["pyo3"] }
 tachikoma-core.workspace = true
 anyhow.workspace = true
@@ -20,9 +23,17 @@ tachikoma-store-pg = { path = "../tachikoma-store-pg" }
 tokio.workspace = true
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio-postgres = "0.7"
+async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.17", features = ["client", "transport-streamable-http-client-reqwest"] }
-tempfile = "3"
 
 [[example]]
 name = "shakespeare"
 test = true
+
+[[bin]]
+name = "tachikoma-tap"
+path = "src/bin/tachikoma-tap/main.rs"
+required-features = ["models"]

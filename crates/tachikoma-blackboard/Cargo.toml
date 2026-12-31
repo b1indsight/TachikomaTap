@@ -8,3 +8,4 @@ license.workspace = true
 tachikoma-core.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+tokio.workspace = true
