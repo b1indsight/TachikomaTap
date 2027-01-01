@@ -21,9 +21,8 @@ TOTALS = {
 }
 
 
-def score(label, result, kinds, metadata, *, trial=None):
-    """A hit must be a ranked evidence block. Credit each required fact once."""
-    gold = set(label["gold"])
+def validate_trace(result, kinds, metadata, trial):
+    """Validate child IDs, stage containment and model costs before scoring."""
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if (
         not 1 <= len(pool) <= 2 * TRIAL_DEPTH.get(trial, 50)
@@ -54,6 +53,14 @@ def score(label, result, kinds, metadata, *, trial=None):
         )
     if metadata:
         row["filter_leak"] = int(any(kinds[i] != metadata["kind"] for i in pool))
+    return row
+
+
+def score(label, result, kinds, metadata, *, trial=None):
+    """A hit must be a ranked evidence block. Credit each required fact once."""
+    gold = set(label["gold"])
+    row = validate_trace(result, kinds, metadata, trial)
+    pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if not gold:
         row["false_positive"] = int(bool(hits))
         return row

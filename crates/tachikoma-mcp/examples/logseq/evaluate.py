@@ -15,7 +15,8 @@ import traceback
 from pathlib import Path
 
 from cases import revise_decisions, select, validate
-from corpus import graph, inventory
+from corpus import graph, inventory, project
+from evidence import DEFAULTS, compare, coverage_report
 from score import TRIAL_DEPTH, report
 
 HERE = Path(__file__).resolve().parent
@@ -100,19 +101,21 @@ def load(root, split, *, version=2):
     return manifest, sources, selected
 
 
-def measure(root, output, inputs, models, selection, trial):
+def measure(root, output, inputs, models, selection, trial, arm=None):
     """Use local weights and a fresh cluster. A short alias fits Unix socket paths."""
     for line in MODEL_MANIFEST.read_text().splitlines():
         expected, name = line.split()
         if digest(models / Path(name).relative_to("models")) != expected:
             raise ValueError("Model checksum failed")
     (output / "models").symlink_to(models, target_is_directory=True)
-    (output / "documents.jsonl").symlink_to(root / "documents.jsonl")
+    if not arm:
+        (output / "documents.jsonl").symlink_to(root / "documents.jsonl")
     write(output / "intents.jsonl", (q for q, _ in inputs))
     lib = sysconfig.get_config_var("LIBDIR")
     env = dict(
         os.environ,
         LOGSEQ_SELECTION=selection,
+        LOGSEQ_CHUNKING=arm or "",
         LOGSEQ_TRIAL=trial or "",
         PYTHONPATH=sysconfig.get_path("purelib"),
         PYTHONDONTWRITEBYTECODE="1",
@@ -171,6 +174,83 @@ def read_run(directory, snapshot, inputs):
     return read(directory / "results.jsonl")
 
 
+def chunk_run(args, directory, sources, inputs, snapshot, arm):
+    """Bind derived documents and actual layout to a single measured run."""
+    docs, coordinates = project(sources, read(args.snapshot / "documents.jsonl"), arm)
+    config = {
+        "snapshot": snapshot,
+        "split": args.split,
+        "trial": args.trial,
+        "chunking": arm,
+        "defaults": DEFAULTS,
+        "models": digest(MODEL_MANIFEST),
+        "version": 1,
+    }
+    selection = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    if args.command == "run":
+        write(directory / "documents.jsonl", docs)
+        (directory / "snapshot.sha256").write_text(snapshot)
+        measure(
+            args.snapshot,
+            directory,
+            inputs,
+            args.models.resolve(),
+            selection,
+            args.trial,
+            arm,
+        )
+        write(directory / "coordinates.jsonl", coordinates)
+    files = [
+        "setup.json",
+        "layout.jsonl",
+        "results.jsonl",
+        "coordinates.jsonl",
+        "documents.jsonl",
+    ]
+    binding = {
+        "config": config,
+        "files": {name: digest(directory / name) for name in files},
+    }
+    if args.command == "run":
+        (directory / "run.json").write_text(json.dumps(binding, indent=2))
+    elif (
+        json.loads((directory / "run.json").read_text()) != binding
+        or read(directory / "documents.jsonl") != docs
+        or read(directory / "coordinates.jsonl") != coordinates
+    ):
+        raise ValueError("Changed chunking run")
+    results = read_run(directory, snapshot, inputs)
+    return coverage_report(
+        arm,
+        docs,
+        coordinates,
+        json.loads((directory / "setup.json").read_text()),
+        read(directory / "layout.jsonl"),
+        inputs,
+        results,
+        selection,
+    )
+
+
+def compare_chunks(args, output, sources, inputs, snapshot):
+    measured = output if args.command == "run" else args.results
+    summary, rows, mapping = chunk_run(
+        args, measured, sources, inputs, snapshot, args.chunking
+    )
+    if args.command == "replay" and args.control:
+        if args.chunking == "spans":
+            raise ValueError("Expected a recursive candidate")
+        control, baseline, _ = chunk_run(
+            args, args.control, sources, inputs, snapshot, "spans"
+        )
+        if control["model"] != summary["model"]:
+            raise ValueError("Changed embedding model")
+        summary["paired"] = compare(baseline, rows)
+    write(output / "mapping.jsonl", mapping)
+    write(output / "coverage.jsonl", rows)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -196,6 +276,9 @@ def main():
             "--split", choices=["dev", "holdout", "all"], default="dev"
         )
         command.add_argument("--trial", choices=TRIAL_DEPTH)
+        command.add_argument(
+            "--chunking", choices=("spans", "recursive-matched", "recursive")
+        )
         command.add_argument("--snapshot", type=Path, required=True)
     for command in (run, freeze_cmd, replay, revise_cmd):
         command.add_argument("--name", required=True)
@@ -224,34 +307,40 @@ def main():
                         "Warning: v1 has no per-row intent binding. Result order cannot be verified."
                     )
                 snapshot = digest(root / "manifest.json")
-                selection = selection_id(snapshot, args.split, args.trial)
-                control = None
-                if args.command == "run":
-                    results = output
-                    (output / "snapshot.sha256").write_text(snapshot)
-                    measure(
-                        root,
-                        output,
-                        inputs,
-                        args.models.resolve(),
-                        selection,
-                        args.trial,
-                    )
+                if args.chunking:
+                    if legacy or args.trial != "control":
+                        raise ValueError("Chunking requires the v2 control trial")
+                    summary = compare_chunks(args, output, sources, inputs, snapshot)
+                    summary["split"] = args.split
                 else:
-                    results = args.results
-                    if args.control:
-                        control = (
-                            read_run(args.control, snapshot, inputs),
-                            selection_id(snapshot, args.split, "control"),
+                    selection = selection_id(snapshot, args.split, args.trial)
+                    control = None
+                    if args.command == "run":
+                        results = output
+                        (output / "snapshot.sha256").write_text(snapshot)
+                        measure(
+                            root,
+                            output,
+                            inputs,
+                            args.models.resolve(),
+                            selection,
+                            args.trial,
                         )
-                summary = report(
-                    sources,
-                    inputs,
-                    read_run(results, snapshot, inputs),
-                    control=control,
-                    selection=None if legacy else selection,
-                    trial=args.trial,
-                )
+                    else:
+                        results = args.results
+                        if args.control:
+                            control = (
+                                read_run(args.control, snapshot, inputs),
+                                selection_id(snapshot, args.split, "control"),
+                            )
+                    summary = report(
+                        sources,
+                        inputs,
+                        read_run(results, snapshot, inputs),
+                        control=control,
+                        selection=None if legacy else selection,
+                        trial=args.trial,
+                    )
                 if args.trial:
                     summary["trial"] = args.trial
                 summary["synthetic"] = manifest["synthetic"]

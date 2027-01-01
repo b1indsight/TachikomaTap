@@ -16,7 +16,7 @@ existing [memory API](memory-and-rag.md). It has no service endpoint.
   working directory and launches the worker.
 * `main.rs` reuses the disposable Unix-socket PostgreSQL cluster helper.
   `PgStore::connect` uses the demo store without native search extensions.
-  `Memory::save` receives explicit spans. Every receipt must match all IDs
+  By default, `Memory::save` receives explicit spans. Every receipt must match all IDs
   and embedding counts. A counting wrapper delegates inference to
   `LocalModels`. The worker receives documents, query intents and an opaque
   digest of the snapshot manifest hash and requested split. No answer keys
@@ -53,3 +53,51 @@ The scorer checks the trial, pool bounds and model calls. On paired replay
 it also validates the control against its own selection digest and the same
 ordered questions before computing wins and losses. Historical v2 digests
 and score reports remain unchanged when the trial flag is omitted.
+
+## Offline chunking comparisons
+
+The v2 control trial accepts an optional `--chunking` policy. The three
+policies share frozen source order, query intents, metadata filters, weights,
+route limits, fusion and reranking. No policy enters the service API.
+
+| Policy | Submitted content | Save spans |
+| --- | --- | --- |
+| `spans` | Frozen indexed bodies | Original explicit spans |
+| `recursive-matched` | Identical bytes | Empty |
+| `recursive` | Same bodies plus eligible long blocks, including long-only pages | Empty |
+
+`corpus.py` checks the frozen span ends and line numbers against each
+original occurrence. It records source, zero-based block index, one-based
+line, ancestor indices and either a half-open UTF-8 byte range in submitted
+content or an exclusion reason. The normalized frozen text already omits
+bullet indentation. Both recursive arms preserve the page title and Markdown
+headings in that text. The [RAG splitter](memory-and-rag.md) determines
+heading paths instead of using explicit per-bullet ancestor prefixes. The
+matched comparison includes this change to the indexed headings.
+
+`main.rs` verifies the save receipts against embedded rows in the private
+PostgreSQL instance. After ingestion it exports positions, revisions,
+headings, parent IDs and orders, byte offsets, overlap in Unicode scalars,
+joiners and suffixes. Each measured row includes the actual trace and
+formatted context. Export, validation and scoring are outside query timing.
+Only the offline scorer joins the answer key to those artifacts.
+
+`evaluate.py` binds each new run to the manifest, split, trial, arm, splitter
+defaults and pinned model manifest. Replay checks file digests and rederives
+the submitted corpus and coordinates. `evidence.py` checks indexed slices,
+reconstructs each parent range and verifies the selected citations and
+unescaped bodies in the response. It checks both route rankings, the RRF
+cutoff, ordered reranked hits, scope and model calls before scoring. A
+mismatch invalidates the comparison. Old runs lack these extra fields and
+remain replayable with their original commands.
+
+The scorer intersects each source occurrence with child and parent ranges
+in the same document. It unions selected intersections per question and
+required occurrence, counting each byte once. Complete coverage requires
+the whole original body, partial requires a nonempty proper subset, and
+missing includes skipped bodies. Generated headings and inter-block
+separators cannot supply evidence. A single child can satisfy multiple
+labels. Multiple children or parents can jointly satisfy one. The context
+metric counts only bytes in the actual returned parents. An explicit save
+has one parent containing all indexed bodies, while a recursive save can
+have several independently returned parents.
