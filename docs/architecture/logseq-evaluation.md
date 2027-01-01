@@ -38,7 +38,10 @@ The optional `--min-rerank-score` binds the cutoff to the selection digest
 and chunking configuration. The worker records the decision and trace.
 Both scoring paths reconstruct the eligible top five from complete finite
 scores, breaking ties by source and numeric position. Only the exact
-prefix with the matching decision passes. Original runs keep their
+prefix with the matching decision passes. A filtered pool may be empty
+only when the frozen inventory has no searchable children in that scope.
+Both replay paths then require one embedding, zero rerank calls and,
+for trials, zero reranker input bytes. Original runs keep their
 full-length checks and bindings. Chunking reports also include per-question
 `retrieval` metrics using full child coverage of each required occurrence.
 

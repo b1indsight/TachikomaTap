@@ -200,9 +200,12 @@ def stages(result, intent, kinds, children, minimum=None):
         raise ValueError("Incomplete candidate union")
 
     ranked = sorted(fusion, key=lambda key: (-fusion[key], passage_order(key)))[:50]
-    if set(ranked) != set(result["ranked"]) or result["input_bytes"] != len(
-        intent["query"].encode()
-    ) + sum(children[k].end - children[k].start for k in ranked):
+    expected_bytes = 0
+    if ranked:
+        expected_bytes = len(intent["query"].encode()) + sum(
+            children[k].end - children[k].start for k in ranked
+        )
+    if set(ranked) != set(result["ranked"]) or result["input_bytes"] != expected_bytes:
         raise ValueError("Invalid fusion or rerank cutoff")
     return dict(**routes, union=result["pool"], rrf=ranked, jina=result["hits"])
 

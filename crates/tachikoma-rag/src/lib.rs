@@ -19,8 +19,8 @@ pub use retrieve::HybridTrial;
 pub use retrieve::{EvidenceStatus, Response};
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
-    Search, TextModels, words,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query,
+    QueryRequest, Save, Scope, Search, TextModels, words,
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -220,7 +220,11 @@ impl Memory {
 
     /// Validate routing before searching either tier, then put the best hit last.
     pub async fn query(&self, query: Query) -> Result<Response, MemoryError> {
-        Ok(self.query_with_evidence(query, None).await?.0)
+        let request = QueryRequest {
+            query,
+            min_rerank_score: None,
+        };
+        Ok(self.query_with_evidence(request).await?.0)
     }
 
     /// Optionally require a minimum score on reranked long-term hybrid text.
@@ -228,10 +232,13 @@ impl Memory {
     /// and its degraded fallbacks, without an evidence decision.
     pub async fn query_with_evidence(
         &self,
-        mut query: Query,
-        min_rerank_score: Option<f64>,
+        request: QueryRequest,
     ) -> Result<(Response, Option<EvidenceStatus>), MemoryError> {
         use MemoryError::{InvalidRoute, Store};
+        let QueryRequest {
+            mut query,
+            min_rerank_score,
+        } = request;
         validation::query(&query)?;
         if let Some(minimum) = min_rerank_score {
             if !minimum.is_finite() {

@@ -596,8 +596,10 @@ Original passages and trace IDs stay aligned with the returned scores.
 By default, model errors or invalid scores preserve the previous ranking and report
 `reranker_unavailable`. The synchronous evaluation fixture keeps full inputs.
 
-`Memory::query_with_evidence(query, Some(minimum))` accepts a finite
-inclusive minimum for long-term hybrid text with reranking. RAG applies
+`Memory::query_with_evidence` takes the same `tachikoma_core::QueryRequest`
+from MCP and offline evaluation. It wraps the existing `Query` and an
+optional `min_rerank_score`. A supplied minimum must be finite and applies
+only to long-term hybrid text with reranking. RAG applies
 it to successful rerank scores after both filtered routes and before
 the global cutoff, parent expansion and MCP attachment projection.
 The response retains the candidate trace. The accompanying

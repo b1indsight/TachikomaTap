@@ -136,14 +136,21 @@ async fn search(
     evidence: bool,
     minimum: Option<f64>,
 ) -> Result<Value> {
-    let request = serde_json::from_value(json!({
+    let mut args = json!({
         "namespace":"logseq", "scope":"long_term", "mode":"hybrid",
         "query": intent["query"], "filters": {"metadata":intent["metadata"]},
         "top_k":5, "rerank":true,
-    }))?;
+    });
+    if let Some(cutoff) = minimum {
+        ensure!(cutoff.is_finite(), "Expected finite minimum rerank score");
+        args["min_rerank_score"] = json!(cutoff);
+    }
+    let request = serde_json::from_value(args)?;
+    // A filtered query may skip the reranker entirely, even after warm-up.
+    models.input_bytes.store(0, Relaxed);
     let start = Instant::now();
     let (response, status) = memory
-        .query_with_evidence(request, minimum)
+        .query_with_evidence(request)
         .await
         .map_err(memory_error)?;
     let ms = start.elapsed().as_secs_f64() * 1000.;
@@ -155,7 +162,11 @@ async fn search(
         .filter(|(_, t)| t["rerank_score"].is_number())
         .map(|(id, _)| id)
         .collect();
-    ensure!(pool.values().any(|t| t["vector_rank"].is_number()));
+    // Replay checks the filtered depth against the frozen inventory.
+    ensure!(
+        (pool.is_empty() && intent["metadata"]["kind"].is_string())
+            || pool.values().any(|t| t["vector_rank"].is_number())
+    );
     ensure!(ranked.len() == pool.len().min(50));
     let hits: Vec<_> = response
         .blocks

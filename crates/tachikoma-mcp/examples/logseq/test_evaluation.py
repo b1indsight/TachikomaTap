@@ -303,6 +303,54 @@ class ScoreTest(unittest.TestCase):
             selection_id("s", "dev", None, 0.0), selection_id("s", "dev", None)
         )
 
+    def test_empty_filtered_pool_requires_empty_scope_and_no_rerank(self):
+        # A graph with only pages can still be asked a journals-only question.
+        # An empty trace in a populated scope would hide lost dense candidates.
+        sources = [{"kind": "pages", "blocks": [{"id": "s:1"}]}]
+        intent = {"query": "Diary", "metadata": {"kind": "journals"}}
+        label = {"scene": "no_answer", "gold": [], "split": "dev"}
+        row = {
+            "intent": intent,
+            "ordinal": 0,
+            "selection": "dev",
+            "trial": "control",
+            "pool_count": 0,
+            "pool": [],
+            "ranked": [],
+            "hits": [],
+            "trace": {},
+            "evidence_status": "insufficient",
+            "ms": 1,
+            "embed": 1,
+            "rerank": 0,
+            "input_bytes": 0,
+        }
+
+        def replay(candidate):
+            return report(
+                sources,
+                [(intent, label)],
+                [candidate],
+                selection="dev",
+                trial="control",
+                minimum=0.335,
+            )
+
+        self.assertEqual(replay(row)["dev"]["all"]["false_positive"], 0)
+        for invalid in (
+            dict(row, rerank=1),
+            dict(row, input_bytes=200),
+            dict(row, embed=0),
+            dict(row, evidence_status="accepted"),
+            dict(row, hits=["s:1"]),
+            dict(row, ranked=["s:1"]),
+        ):
+            with self.assertRaises(ValueError):
+                replay(invalid)
+        sources[0]["kind"] = "journals"
+        with self.assertRaises(ValueError):
+            replay(row)
+
     def test_expanded_pool_keeps_cutoffs_and_replay_boundaries(self):
         # At depth 100 the union may exceed 100 but only 50 children reach Jina.
         ids = [str(i) for i in range(151)]

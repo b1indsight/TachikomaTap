@@ -30,8 +30,11 @@ Keep its metrics separate from local-graph results.
 
 By default, `memory_query` returns ranked search results even for weak
 matches. To require a minimum score, use long-term hybrid text retrieval
-with models enabled and send a finite `min_rerank_score`. Other routes
-reject the option with `INVALID_QUERY_ROUTING`. For example, after saving
+with models enabled and send a finite `min_rerank_score`. Omit the field
+to disable the cutoff. Explicit JSON `null` fails argument validation.
+You can copy a `trace` rerank score back as an inclusive cutoff without
+rounding it. Other routes reject the option with `INVALID_QUERY_ROUTING`.
+For example, after saving
 the [weather notes](../../crates/tachikoma-mcp/examples/logseq/fixture/pages/A.md)
 in namespace `demo` with page metadata, try this MCP argument object.
 
@@ -58,7 +61,7 @@ without a status. A client requiring evidence should also withhold context
 if the status is missing. The [MCP test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
 uses controlled scores to check equality, a missing warranty date, an
 unrelated topic, filters and failures. Run
-`cargo test --locked --example shakespeare abstain_before_expanding_parents`.
+`cargo test --locked --example shakespeare -- abstain_before replay_trace_score`.
 
 ### Synthetic calibration and comparison
 
@@ -284,8 +287,11 @@ done
 ```
 
 The [trial definitions](../architecture/logseq-evaluation.md#offline-hybrid-comparisons)
-keep the final listwise budget at 50. Expect one query embedding and one
-reranker call per question. Check `setup.json` for indexing and warm-up calls.
+keep the final listwise budget at 50. Expect one query embedding per
+question. A populated pool uses one reranker call, even if every score
+falls below the minimum. A filter with no searchable children skips
+reranking and records zero input bytes. Check `setup.json` for indexing
+and warm-up calls.
 In each group, `pool` totals the deduplicated unions and `ranked` totals the
 passages sent to the reranker. `input_bytes` sums raw query and candidate
 UTF-8 bytes at that API, excluding formatting and tokenization. The three

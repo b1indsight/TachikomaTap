@@ -1838,8 +1838,6 @@ dependencies = [
  "axum",
  "reqwest",
  "rmcp",
- "schemars",
- "serde",
  "serde_json",
  "tachikoma-blackboard",
  "tachikoma-core",

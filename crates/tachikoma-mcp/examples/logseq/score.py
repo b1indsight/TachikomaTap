@@ -57,7 +57,7 @@ def validate_trace(result, kinds, metadata, trial, minimum=None):
     """Validate child IDs, stage containment and model costs before scoring."""
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if (
-        not 1 <= len(pool) <= 2 * TRIAL_DEPTH.get(trial, 50)
+        len(pool) > 2 * TRIAL_DEPTH.get(trial, 50)
         or len(ranked) != min(50, len(pool))
         or (
             minimum is None
@@ -72,18 +72,21 @@ def validate_trace(result, kinds, metadata, trial, minimum=None):
         or result["ms"] < 0
     ):
         raise ValueError("Invalid retrieval trace")
+    if not pool:
+        scope = metadata.get("kind")
+        if scope not in ("pages", "journals") or scope in kinds.values():
+            raise ValueError("Unexpected empty candidate pool")
     if minimum is not None or "trace" in result:
         validate_rerank(result, minimum)
     row = {key: result[key] for key in ("ms", "embed", "rerank")}
+    if any(
+        type(result[k]) is not int or result[k] != expected
+        for k, expected in (("embed", 1), ("rerank", int(bool(pool))))
+    ):
+        raise ValueError("Invalid model call counts")
     if trial:
-        if (
-            type(result["input_bytes"]) is not int
-            or result["input_bytes"] <= 0
-            or any(
-                type(result[k]) is not int or result[k] != 1
-                for k in ("embed", "rerank")
-            )
-        ):
+        size = result["input_bytes"]
+        if type(size) is not int or (size <= 0 if pool else size != 0):
             raise ValueError("Invalid trial costs")
         row.update(
             pool=len(pool), ranked=len(ranked), input_bytes=result["input_bytes"]
@@ -208,8 +211,10 @@ def report(
         available = scope_counts[scope] if scope else len(kinds)
         if result.get("trial") != trial:
             raise ValueError("Trial mismatch")
-        if len(result["pool"]) < min(TRIAL_DEPTH.get(trial, 50), available):
-            raise ValueError("Missing dense candidates")
+        if len(result["pool"]) < min(TRIAL_DEPTH.get(trial, 50), available) or (
+            not available and result["pool"]
+        ):
+            raise ValueError("Invalid dense candidate count")
         row = score(
             label, result, kinds, intent["metadata"], trial=trial, minimum=minimum
         )

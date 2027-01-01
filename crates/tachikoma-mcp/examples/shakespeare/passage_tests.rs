@@ -68,6 +68,9 @@ impl Reranker for Fixture {
         if query.contains("incomplete") {
             return Ok(vec![]);
         }
+        if query == "precision" {
+            return Ok(vec![f64::from(0.3608_f32); candidates.len()]);
+        }
         if query.contains("Quartz7") {
             return Ok(candidates
                 .iter()
@@ -217,6 +220,27 @@ async fn atomic_replacement_and_reranking_before_cutoff() -> Result<()> {
 }
 
 #[tokio::test]
+async fn replay_trace_score_as_inclusive_cutoff_over_http() -> Result<()> {
+    // Rounding the JSON number up by one ULP used to exclude the very
+    // passage whose score a client copied from the preceding response.
+    let db = Cluster::start()?;
+    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
+    let client = Client::connect(&daemon.url).await?;
+    client.save_document(scene("First", "Second")).await?;
+    let mut query = lexical("precision", 2);
+    query["mode"] = json!("hybrid");
+    query["rerank"] = json!(true);
+    let baseline = client.call("memory_query", query.clone()).await?;
+    query["min_rerank_score"] = baseline["trace"]["scene:1"]["rerank_score"].clone();
+    let gated = client.call("memory_query", query).await?;
+    assert_eq!(gated["evidence_status"], "accepted");
+    assert_eq!(gated["blocks"], baseline["blocks"]);
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
 async fn abstain_before_expanding_parents() -> Result<()> {
     let db = Cluster::start()?;
     let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
@@ -274,6 +298,17 @@ async fn abstain_before_expanding_parents() -> Result<()> {
     let result = client.call("memory_query", legacy).await?;
     assert!(result.get("evidence_status").is_none());
     assert_eq!(result["blocks"].as_array().unwrap().len(), 2);
+    // A non-finite number serialized as null must not disable the cutoff.
+    let mut invalid = query.clone();
+    invalid["min_rerank_score"] = Value::Null;
+    assert!(
+        client
+            .call("memory_query", invalid)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("null")
+    );
     // Flattening the original request must not let a misspelled cutoff
     // silently turn a gated query into an ordinary search.
     let mut typo = query.clone();
