@@ -134,6 +134,7 @@ async fn search(
     models: &Measured,
     intent: &Value,
     evidence: bool,
+    minimum: Option<f64>,
 ) -> Result<Value> {
     let request = serde_json::from_value(json!({
         "namespace":"logseq", "scope":"long_term", "mode":"hybrid",
@@ -141,7 +142,10 @@ async fn search(
         "top_k":5, "rerank":true,
     }))?;
     let start = Instant::now();
-    let response = memory.query(request).await.map_err(memory_error)?;
+    let (response, status) = memory
+        .query_with_evidence(request, minimum)
+        .await
+        .map_err(memory_error)?;
     let ms = start.elapsed().as_secs_f64() * 1000.;
     ensure!(response.degradation_reasons.is_empty() && response.rerank_skipped_reason.is_none());
     let trace = serde_json::to_value(&response.trace)?;
@@ -164,8 +168,14 @@ async fn search(
         "ranked": ranked, "ms": ms, "embed": models.queries.swap(0, Relaxed),
         "rerank": models.rankings.swap(0, Relaxed)
     });
-    if evidence {
+    if let Some(status) = status {
+        ensure!(hits.is_empty() == response.formatted_context.is_empty());
+        result["evidence_status"] = json!(status);
+    }
+    if evidence || minimum.is_some() {
         result["trace"] = trace;
+    }
+    if evidence {
         result["context"] = response.formatted_context.into();
     }
     Ok(result)
@@ -174,6 +184,12 @@ async fn search(
 #[tokio::main]
 async fn main() -> Result<()> {
     let selection = std::env::var("LOGSEQ_SELECTION")?;
+    let minimum = std::env::var("LOGSEQ_MIN_RERANK_SCORE").unwrap_or_default();
+    let minimum = if minimum.is_empty() {
+        None
+    } else {
+        Some(minimum.parse::<f64>()?)
+    };
     let models = Arc::new(Measured {
         inner: LocalModels::load(".")?,
         documents: 0.into(),
@@ -222,6 +238,7 @@ async fn main() -> Result<()> {
         &models,
         &json!({"query":"warm up","metadata":{}}),
         false,
+        minimum,
     )
     .await?;
     let mut setup = json!({
@@ -236,7 +253,7 @@ async fn main() -> Result<()> {
     let mut results = File::create_new("results.jsonl")?;
     for (ordinal, line) in fs::read_to_string("intents.jsonl")?.lines().enumerate() {
         let intent: Value = serde_json::from_str(line)?;
-        let mut value = search(&memory, &models, &intent, evidence).await?;
+        let mut value = search(&memory, &models, &intent, evidence, minimum).await?;
         // Persist the actual request after timing. No labels enter the worker.
         if !trial.is_empty() {
             value["trial"] = json!(memory.hybrid_trial);

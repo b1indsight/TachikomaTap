@@ -65,6 +65,21 @@ impl Embedder for Fixture {
 impl Reranker for Fixture {
     fn rerank(&self, query: &str, candidates: Vec<&str>) -> Result<Vec<f64>> {
         ensure!(!query.contains("unavailable"), "injected reranker failure");
+        if query.contains("incomplete") {
+            return Ok(vec![]);
+        }
+        if query.contains("Quartz7") {
+            return Ok(candidates
+                .iter()
+                .map(
+                    |s| match (s.contains("Quartz7"), query.contains("serial")) {
+                        (true, true) => 0.4,
+                        (true, false) => 0.39,
+                        _ => -0.1,
+                    },
+                )
+                .collect());
+        }
         Ok(candidates
             .iter()
             .map(|s| if s.contains("dream") { 1.0 } else { 0.0 })
@@ -202,6 +217,93 @@ async fn atomic_replacement_and_reranking_before_cutoff() -> Result<()> {
 }
 
 #[tokio::test]
+async fn abstain_before_expanding_parents() -> Result<()> {
+    let db = Cluster::start()?;
+    let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut doc = scene(
+        "Quartz7 serial number is printed on the box.",
+        "Wind station",
+    );
+    doc["metadata"] = json!({"kind":"pages"});
+    client.save_document(doc).await?;
+    let mut query = lexical("Where is the Quartz7 serial number printed?", 5);
+    query["mode"] = json!("hybrid");
+    query["rerank"] = json!(true);
+    query["filters"] = json!({"metadata":{"kind":"pages"}});
+    query["min_rerank_score"] = json!(0.4);
+    let accepted = client.call("memory_query", query.clone()).await?;
+    assert_eq!(accepted["evidence_status"], "accepted");
+    assert_eq!(accepted["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(accepted["blocks"][0]["passage_id"], "scene:1");
+    assert!(
+        accepted["formatted_context"]
+            .as_str()
+            .unwrap()
+            .contains("on the box")
+    );
+
+    // A related product mention must not expand the whole document when
+    // the requested fact is missing. Failures must remain distinguishable.
+    for (text, reason) in [
+        ("When does the Quartz7 warranty expire?", None),
+        ("Who is the diving instructor?", None),
+        ("incomplete", Some("reranker_unavailable")),
+        ("offline Quartz7", Some("embedding_unavailable")),
+    ] {
+        query["query"] = json!(text);
+        let result = client.call("memory_query", query.clone()).await?;
+        assert_eq!(
+            result["evidence_status"],
+            if reason.is_some() {
+                "unavailable"
+            } else {
+                "insufficient"
+            }
+        );
+        assert_eq!(result["degraded"], reason.is_some());
+        assert_eq!(result["degradation_reason"], json!(reason));
+        assert_eq!(result["blocks"], json!([]));
+        assert_eq!(result["formatted_context"], "");
+        assert_eq!(result["media_attachments"], json!([]));
+        assert!(!result["trace"].as_object().unwrap().is_empty());
+    }
+    query["query"] = json!("Quartz7 warranty");
+    let mut legacy = query.clone();
+    legacy.as_object_mut().unwrap().remove("min_rerank_score");
+    let result = client.call("memory_query", legacy).await?;
+    assert!(result.get("evidence_status").is_none());
+    assert_eq!(result["blocks"].as_array().unwrap().len(), 2);
+    // Flattening the original request must not let a misspelled cutoff
+    // silently turn a gated query into an ordinary search.
+    let mut typo = query.clone();
+    typo.as_object_mut().unwrap().remove("min_rerank_score");
+    typo["min_rerank_socre"] = json!(0.4);
+    assert!(
+        client
+            .call("memory_query", typo)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
+    );
+    query["filters"]["metadata"]["kind"] = json!("journals");
+    let empty = client.call("memory_query", query.clone()).await?;
+    assert_eq!(empty["evidence_status"], "insufficient");
+    assert_eq!(empty["trace"], json!({}));
+    assert_eq!(empty["formatted_context"], "");
+    assert_eq!(empty["degraded"], false);
+    query["rerank"] = json!(false);
+    assert_eq!(
+        client.rejection("memory_query", query).await?["code"],
+        "INVALID_QUERY_ROUTING"
+    );
+    client.close().await?;
+    daemon.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
 async fn query_inference_failures() -> Result<()> {
     let db = Cluster::start()?;
     let daemon = Daemon::with_models(&db.database(), Some(Arc::new(Fixture::default()))).await?;
@@ -256,6 +358,8 @@ async fn hybrid_rejects_mixed_revisions() -> Result<()> {
     let mut query = lexical("sleep replace", 1);
     query["mode"] = json!("hybrid");
     query["rerank"] = json!(true);
+    // Even a cutoff above all scores cannot hide an inconsistent snapshot.
+    query["min_rerank_score"] = json!(2.0);
     let replace = async {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),

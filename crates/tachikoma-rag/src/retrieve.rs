@@ -32,6 +32,15 @@ pub struct Trace {
     tier_rank: Option<usize>,
 }
 
+/// Retrieval support for an explicit minimum rerank score.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceStatus {
+    Accepted,
+    Insufficient,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub struct Response {
     pub blocks: Vec<Block>,
@@ -61,6 +70,21 @@ fn best_first(blocks: &mut [Block]) {
 }
 
 impl Response {
+    /// Keep the trace for diagnostics, but never score a fallback ranking
+    /// against a minimum defined on the reranker's scale.
+    pub(super) fn filter_evidence(&mut self, minimum: f64) -> EvidenceStatus {
+        if !self.degradation_reasons.is_empty() {
+            self.blocks.clear();
+            return EvidenceStatus::Unavailable;
+        }
+        self.blocks.retain(|hit| hit.score >= minimum);
+        if self.blocks.is_empty() {
+            EvidenceStatus::Insufficient
+        } else {
+            EvidenceStatus::Accepted
+        }
+    }
+
     /// Apply one global cutoff before parent expansion. Plain BM25 pools
     /// raw scores. Model queries keep notes separate until rank merging.
     pub(super) fn select(&mut self, query: &Query, notes: Option<Vec<Block>>) {

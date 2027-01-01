@@ -196,7 +196,7 @@ independent of this policy. Native clients can omit `Origin`. See the
 | `blackboard_delete` | Delete a short-term entry | `namespace`, `session_id`, `topic`, `key`, `expected_version?` | `deleted`, `session_cursor` |
 | `blackboard_flush` | Manually trigger auto-summarization for a session | `namespace`, `session_id`, `topics[]?` | `job_id`, `entries_captured` |
 | `memory_save` | Directly ingest a text or multimodal document | `namespace`, `source_id`, `title`, `agent_id`, `content`, `attachments[]?`, `tags[]?`, `metadata?`, `valid_from?` | `job_id`, `document_id`, `status` |
-| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
+| `memory_query` | Agent-routed query across short-term and/or long-term tiers | `namespace`, `session_id?`, `scope`, `mode`, `query_modality?` (default `text`), `query?`, `query_attachments[]?`, `filters?`, `top_k`, `rerank?` (default `false`), `min_rerank_score?`, `enable_query_captioning?` | `blocks[]` (ascending relevance), `formatted_context`, `media_attachments[]`, `evidence_status?`, `degraded`, `degradation_reason?`, `rerank_skipped_reason?` |
 | `memory_delete` | Remove a long-term document and its chunks | `namespace`, `document_id?`, `source_id?` | `deleted_documents`, `deleted_chunks` |
 | `memory_job_status` | Query async ingestion or summarization job state | `job_id` | `status`, `job_kind`, `document_id?`, `attempt_count`, `retry_at?`, `error?`, `sources?` |
 
@@ -420,7 +420,8 @@ for import, restart and retention.
 | `INVALID_QUERY_ROUTING` | Incompatible parameters (e.g., `mode: "lexical_bm25"` with no text query and `enable_query_captioning: false`) | Rejected synchronously with actionable routing guidance. |
 | `JOB_QUEUE_SATURATED` | Bounded ingestion/consolidation queue full under heavy load | `memory_save` / `blackboard_flush` returns retryable error; `blackboard_put` still succeeds and re-triggers consolidation later. |
 | `INFERENCE_ERROR` | Query encoding fails or yields an invalid vector in vector mode | Returns `stage: "embedding"`. Requests requiring models on a model-free server still fail routing. |
-| `degraded: true` + `degradation_reason` | Hybrid query encoding or requested reranking fails | `embedding_unavailable` retains BM25 candidates for optional reranking. `reranker_unavailable` preserves prior ranking and trace. The first failure is the primary reason. `degradation_reasons` lists all failures in order. |
+| `degraded: true` + `degradation_reason` | Hybrid query encoding or requested reranking fails | By default, `embedding_unavailable` retains BM25 candidates for optional reranking and `reranker_unavailable` preserves prior ranking. With a minimum score both withhold evidence. The trace and ordered failure reasons remain available. |
+| [`evidence_status`](../feature-walkthroughs/logseq.md#withhold-weak-evidence) | `min_rerank_score` supplied on reranked long-term hybrid text | `accepted` permits context use. `insufficient` and `unavailable` return empty blocks, context and attachments. Other routes reject the option. |
 | `rerank_skipped_reason` | Pure non-text query executed without text surrogate or `enable_query_captioning` | Not an error (`degraded: false`); explicitly tells the agent that native cross-modal vector scores were returned without text reranking. |
 
 ## Related Documents

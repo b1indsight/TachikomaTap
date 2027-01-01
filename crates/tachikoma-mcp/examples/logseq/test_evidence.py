@@ -186,6 +186,10 @@ class ChunkingTest(unittest.TestCase):
             {"s:1": Interval("s", 0, 3)},
         )
         self.assertEqual(stages(result, *args)["bm25"], ["s:1"])
+        empty = dict(result, hits=[], evidence_status="insufficient")
+        self.assertEqual(stages(empty, *args, minimum=1.1)["jina"], [])
+        with self.assertRaises(ValueError):
+            stages(empty, *args, minimum=1.0)
         for change in (
             {"lexical_rank": 2},
             {"vector_rank": None},
@@ -219,6 +223,7 @@ class ChunkingTest(unittest.TestCase):
             snapshot=self.root,
             split="dev",
             trial="control",
+            min_rerank_score=None,
             models=Path(os.environ["LOGSEQ_TEST_MODELS"]),
         )
         directory = self.root / "run"

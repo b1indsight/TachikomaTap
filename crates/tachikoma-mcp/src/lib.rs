@@ -46,6 +46,15 @@ struct Tools {
     shutdown: watch::Receiver<bool>,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct QueryRequest {
+    #[serde(flatten)]
+    request: Query,
+    /// Inclusive minimum for long_term hybrid text with rerank enabled.
+    min_rerank_score: Option<f64>,
+}
+
 fn invalid(message: &str) -> CallToolResult {
     CallToolResult::structured_error(json!({"code": "INVALID_INPUT", "message": message}))
 }
@@ -261,11 +270,15 @@ impl Tools {
     }
 
     #[tool(
-        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. For image, audio, video or mixed queries provide query_attachments. Add query text or enable_query_captioning for text ranking. Live notes require session_id. Metadata filters apply to documents."
+        description = "Use lexical_bm25 or metadata_exact. With local models, long_term and both support vector, hybrid and reranking. For image, audio, video or mixed queries provide query_attachments. Add query text or enable_query_captioning for text ranking. Live notes require session_id. Metadata filters apply to documents. For reranked long_term hybrid text, set min_rerank_score to withhold weak results. Use context only for evidence_status accepted. Insufficient means no evidence cleared the cutoff. Unavailable means inference degraded."
     )]
-    async fn memory_query(&self, Parameters(request): Parameters<Query>) -> CallToolResult {
-        match self.memory.query(request).await {
-            Ok(result) => {
+    async fn memory_query(&self, Parameters(request): Parameters<QueryRequest>) -> CallToolResult {
+        match self
+            .memory
+            .query_with_evidence(request.request, request.min_rerank_score)
+            .await
+        {
+            Ok((result, evidence)) => {
                 let attachments: Vec<_> = result
                     .blocks
                     .iter()
@@ -283,6 +296,9 @@ impl Tools {
                     "degradation_reason": result.degradation_reasons.first(),
                     "degradation_reasons": result.degradation_reasons
                 });
+                if let Some(status) = evidence {
+                    response["evidence_status"] = json!(status);
+                }
                 if let Some(reason) = result.rerank_skipped_reason {
                     response["rerank_skipped_reason"] = json!(reason);
                 }
