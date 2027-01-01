@@ -533,7 +533,7 @@ async fn cross_modal(db: Cluster, indexed: bool) -> Result<()> {
     title_hits(&reader).await?;
     db.sql("DO $$ BEGIN IF EXISTS (SELECT FROM shakespeare_demo.passages p
         JOIN shakespeare_demo.documents d USING(document_id)
-        WHERE d.title='設計 Atlas' AND asset_id IS NOT NULL AND tokens<>ARRAY['設','計','atlas','diagram',modality])
+        WHERE d.title='設計 Atlas' AND asset_id IS NOT NULL AND tokens<>ARRAY['設計','atlas','diagram',modality])
         THEN RAISE EXCEPTION 'heading or caption indexed incorrectly'; END IF; END $$")?;
     let reference = hits["media_attachments"]
         .as_array()
@@ -648,7 +648,7 @@ async fn rollback_and_delete_during_media_ingest() -> Result<()> {
 }
 
 async fn title_hits(client: &Client) -> Result<()> {
-    for (word, mode) in [("設", "lexical_bm25"), ("atlas", "hybrid")] {
+    for (word, mode) in [("設計", "lexical_bm25"), ("atlas", "hybrid")] {
         let mut q = search();
         q["mode"] = json!(mode);
         q["rerank"] = json!(false);

@@ -251,9 +251,9 @@ Only the demo keeps an exact vector snapshot, keyed by namespace, filters
 and checkpoint and built from already filtered rows.
 The extension-free demo owns an exclusive session lock for its exact cache.
 Production sessions share a lock and read PostgreSQL directly. To upgrade
-to version 6, the migration transaction also needs the exclusive lock.
+to version 7, the migration transaction also needs the exclusive lock.
 An active older writer prevents the upgrade. After two seconds the transaction
-rolls back. Disconnect old writers and retry. Version 6 sessions may coexist.
+rolls back. Disconnect old writers and retry. Version 7 sessions may coexist.
 After migration the service caps database lock waits at one second and keeps
 shorter configured limits.
 
@@ -290,10 +290,15 @@ in one transaction. Deletion locks that same document, cancels outstanding
 jobs, removes passages and deletes the reservation. Completed receipts keep
 their original UUID. Recreating the source allocates a new UUID.
 
-The core tokenizer treats each CJK character as an independent term.
-Both tiers lowercase complete alphanumeric runs before splitting long terms
-at UTF-8 boundaries. Explicit and implicit ingestion and migration use the
-same heading-then-body token composition. The native path encodes each term
+The [shared tokenizer](../../crates/tachikoma-core/src/lexical.rs) uses
+Jieba search mode with the default dictionary and HMM. It includes dictionary
+subwords, skips punctuation-only tokens, lowercases terms and filters exact
+matches in the Chinese list from `stop-words`. Non-CJK alphanumeric runs
+containing non-ASCII letters retain whole-word casing. Long terms split
+at UTF-8 boundaries within 1,000 bytes. Ingestion and migration tokenize
+the heading and body separately and retain repeated terms. Queries deduplicate
+terms. A query containing only stop words has no lexical hits. Embedding and
+reranking still receive the original query. The native path encodes each term
 as one ASCII word for the simple parser, including in C-locale databases.
 Both routes restrict candidate eligibility by namespace, JSON containment,
 all requested tags and optional source and document IDs before cutoff.
@@ -307,8 +312,9 @@ Only headings indented by up to three spaces count. Backtick and tilde
 fences protect code comments from heading detection.
 It recursively chooses paragraph, line (including list items), sentence,
 word or scalar boundaries. Parent regions are disjoint. Child overlap stays
-inside a parent and shrinks when needed to fit the next word. Both the
-splitter and overlap calculation use the tokenizer's CJK boundaries.
+inside a parent and shrinks when needed to fit the next word. The splitter
+and overlap calculation allow boundaries between CJK characters before
+Jieba analyzes each resulting passage.
 UTF-8 byte offsets refer to the input and overlap counts
 Unicode scalars. Explicit spans keep their caller-supplied byte ends,
 heading paths, metadata and validated overlaps. Existing rows without
@@ -367,9 +373,9 @@ The shared runtime produces Markdown and a separate native vector. Text spans
 and implicit chunks retain their positions. Each subsequent media passage has
 its own parent, null text offsets, zero overlap and caption as both content
 and `media_caption`. BM25 indexes heading and caption as two separate
-runs with the same tokenizer as text passages. The [v6 migration](../../crates/tachikoma-store-pg/src/migration.rs)
-updates only the media token arrays of v5 databases, preserving child IDs,
-original links, text tokens and vectors. Text reranking sees the caption. Parent expansion checks the revision and escapes the caption just
+runs with the same tokenizer as text passages. The [v7 migration](../../crates/tachikoma-store-pg/src/migration.rs)
+rebuilds text and media token arrays once, preserving child IDs, original
+links, offsets and vectors. Text reranking sees the caption. Parent expansion checks the revision and escapes the caption just
 like text. Only selected media passages expose references. Summary provenance
 remains in the immutable receipt and the corresponding document metadata.
 

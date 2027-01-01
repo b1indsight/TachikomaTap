@@ -287,6 +287,52 @@ async fn unversioned_text_and_receipts_survive_upgrade() -> Result<()> {
 }
 
 #[tokio::test]
+async fn v6_rebuilds_chinese_terms_without_moving_passages() -> Result<()> {
+    let db = Cluster::start()?;
+    let database = db.database();
+    let start = || Daemon::with_models(&database, Some(Arc::new(Fixture::default())));
+    let server = start().await?;
+    let client = Client::connect(&server.url).await?;
+    client.save_document(scene("向量的召回", "sleep")).await?;
+    let query = lexical("向量召回为什么下降？", 5);
+    let fresh = client.call("memory_query", query.clone()).await?;
+    assert_eq!(fresh["blocks"][0]["content"], "向量的召回");
+    client.close().await?;
+    server.stop().await?;
+
+    db.sql(
+        "SET search_path TO shakespeare_demo;
+        CREATE TABLE before_upgrade AS SELECT document_id, position, parent_id,
+            start_byte, end_byte, content, embedding, tokens FROM passages;
+        UPDATE passages SET tokens=ARRAY['hamlet','向','量','的','召','回'] WHERE position=1;
+        UPDATE memory_schema SET version=6",
+    )?;
+    let server = start().await?;
+    let client = Client::connect(&server.url).await?;
+    let upgraded = client.call("memory_query", query).await?;
+    assert_eq!(upgraded["blocks"], fresh["blocks"]);
+    db.sql(
+        "SET search_path TO shakespeare_demo;
+        DO $$ BEGIN IF (SELECT version FROM memory_schema) <> 7 OR EXISTS (
+            SELECT * FROM before_upgrade EXCEPT SELECT document_id, position, parent_id,
+                start_byte, end_byte, content, embedding, tokens FROM passages)
+            THEN RAISE EXCEPTION 'v6 passage migration mismatch'; END IF; END $$",
+    )?;
+
+    let mut stop_words = lexical("我 的 了", 1);
+    let hits = client.call("memory_query", stop_words.clone()).await?;
+    assert_eq!(hits["blocks"], json!([]));
+    for mode in ["hybrid", "vector"] {
+        stop_words["mode"] = json!(mode);
+        let hits = client.call("memory_query", stop_words.clone()).await?;
+        assert_eq!(hits["blocks"][0]["content"], "sleep");
+    }
+    client.close().await?;
+    server.stop().await?;
+    db.stop()
+}
+
+#[tokio::test]
 async fn recursive_parents_keep_heading_paths_and_offsets() -> Result<()> {
     let db = Cluster::start()?;
     let server = Daemon::start(&db.database()).await?;
@@ -492,7 +538,7 @@ async fn paged_upgrade_rolls_back_then_retries() -> Result<()> {
             "SET search_path TO shakespeare_demo;
             DO $$ BEGIN IF (SELECT count(*) FROM passages WHERE
                 tokens=CASE WHEN position=271 THEN ARRAY['title',repeat('x',1000),'x']
-                       WHEN position=270 THEN ARRAY['title','ος'] ELSE ARRAY['title','中','文','记','忆'] END)<>542
+                       WHEN position=270 THEN ARRAY['title','ος'] ELSE ARRAY['title','中文','记忆'] END)<>542
                 THEN RAISE EXCEPTION 'missing rows'; END IF; END $$",
         )?;
         client.close().await?;
@@ -804,9 +850,9 @@ async fn indexed_v2_rebuilds_context_sensitive_terms() -> Result<()> {
         "SET search_path TO shakespeare_demo, public;
         DO $$ BEGIN
         IF (SELECT last_value FROM token_writes) <> 257
-            OR (SELECT version FROM memory_schema) <> 6
+            OR (SELECT version FROM memory_schema) <> 7
             OR (SELECT count(*) FROM passages WHERE tokens = ARRAY['title','ος']) <> 257 THEN
-            RAISE EXCEPTION 'incomplete version 6 migration';
+            RAISE EXCEPTION 'incomplete version 7 migration';
         END IF;
         END $$",
     )?;

@@ -71,9 +71,11 @@ invalid indexes or mismatched checkpoints fail startup. For an unembedded
 demo corpus, re-save the original inputs through `Daemon::with_models`
 with the chosen checkpoint before upgrading. A checkpoint mismatch stops
 startup before versioned DDL or token updates. Failed migrations roll back.
-Version 3 also migrates existing indexed databases. It preserves passage
-IDs while rebuilding terms for context-sensitive lowercasing. Stop older
-daemons before upgrading.
+Stop older daemons before upgrading. The first open of a pre-v7 database
+rebuilds the BM25 terms for every text and media passage with Jieba search
+mode and Chinese stop-word filtering. Allow time and disk space for a
+transaction updating all passage rows. Passage IDs, offsets and embeddings
+stay intact. Subsequent opens skip the rebuild.
 Use `Daemon::start` or `Daemon::with_models` on a separate unindexed
 database for the extension-free [Shakespeare demo](../../README.md).
 See the [storage map](../architecture/memory-and-rag.md#implemented-text-storage)

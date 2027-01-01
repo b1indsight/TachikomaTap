@@ -7,7 +7,7 @@ use tachikoma_core::{
     models::{
         CaptionPurpose, DocumentSource, MAX_TEXT_BYTES, ModalityInput, ModalityPart, ModelRuntime,
     },
-    passage_tokens, words,
+    passage_tokens,
 };
 
 async fn caption(
@@ -87,7 +87,8 @@ pub(super) async fn prepare(
         || matches!(query.scope, tachikoma_core::Scope::ShortTerm)
         || query.top_k > super::retrieve::POOL
         || query.query.as_ref().is_some_and(|s| {
-            s.len() > MAX_TEXT_BYTES || (!s.trim().is_empty() && words(s).is_empty())
+            s.len() > MAX_TEXT_BYTES
+                || (!s.trim().is_empty() && !s.chars().any(char::is_alphanumeric))
         })
     {
         return Err(InvalidRoute(

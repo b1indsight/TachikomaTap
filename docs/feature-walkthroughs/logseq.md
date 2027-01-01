@@ -446,7 +446,7 @@ substantially increased input size even with the same candidate limit.
 
 ### Development comparison with the Logseq outline
 
-The `tree` run used the same 531 documents as `recursive`, including the
+The original character-tokenized `tree` run used the same 531 documents as `recursive`, including the
 361 restored long blocks. It produced 2,441 context parents and 6,222
 searchable children. All children were confined to a single original node.
 The table counts complete occurrences out of the same 49 on 38 positive
@@ -463,3 +463,24 @@ gained four and lost four. Parent expansion added two occurrences to the
 reranked five. The final context matched the original explicit baseline's
 total. All eight original union misses remained outside the tree union.
 The frozen labels do not test retrieval of the newly included long blocks.
+
+### Tree retrieval with Jieba search mode
+
+The [shared tokenizer](../../crates/tachikoma-core/src/lexical.rs) now uses
+`jieba-rs` 0.12.1 search mode with HMM and the 794-entry Chinese list from
+`stop-words` 0.10.2. A fresh `--chunking tree` run on the same development
+snapshot rebuilt the passage index and ran both models. All 6,222 children
+and their parent assignments matched after accounting for generated IDs.
+The vector rankings stayed identical for all 44 questions.
+
+| Tree tokenizer | BM25 | Vector | Union | RRF | Jina | Context | Questions complete in context |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Character baseline | 28 | 36 | 41 | 37 | 35 | 37 | 29 |
+| Jieba search with stop-word filtering | 48 | 36 | 49 | 49 | 44 | 47 | 36 |
+
+BM25 retained every prior hit and added 20. Vector search supplied the
+remaining occurrence. Jina's top five dropped five occurrences and parent
+expansion recovered three. The final context preserved every prior hit.
+These results measure coverage on identifier-based development questions.
+They do not measure answer quality, abstention on negative questions or
+generalization to free-form Chinese questions.
