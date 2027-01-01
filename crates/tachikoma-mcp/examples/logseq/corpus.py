@@ -99,6 +99,31 @@ def blocks(text):
     return rows
 
 
+def exclusion(body):
+    if not body:
+        return "empty"
+    if "\0" in body:
+        return "nul"
+    if "<|" in body:
+        return "reserved"
+    if len(body) > 300:
+        return "long"
+    return None
+
+
+def document(source, bodies, spans):
+    """Render one save identically at freeze time and during corpus comparisons."""
+    return {
+        "namespace": "logseq",
+        "source_id": source["source"],
+        "title": source["title"],
+        "agent_id": "local",
+        "metadata": {k: source[k] for k in ("kind", "date")},
+        "content": "\n".join(bodies),
+        "spans": spans,
+    }
+
+
 def inventory(root):
     """Freeze original block coordinates alongside one-based searchable span IDs."""
     sources = []
@@ -107,14 +132,20 @@ def inventory(root):
         rows = blocks(text)
         sid = f"d{number:04}"
         date = journal_date(title) if kind == "journals" else None
-        metadata = {"kind": kind, "date": date}
-        sources.append(dict(source=sid, title=title, blocks=rows, **metadata))
+        source = {
+            "source": sid,
+            "title": title,
+            "blocks": rows,
+            "kind": kind,
+            "date": date,
+        }
+        sources.append(source)
         spans = []
         chunks = []
         end = -1
         for row in rows:
             body = row["text"]
-            if not body or len(body) > 300 or "\0" in body or "<|" in body:
+            if exclusion(body):
                 continue
             path = [title] + [rows[i]["text"][:60] for i in row["parents"][-3:]]
             heading = " / ".join(path)
@@ -131,15 +162,58 @@ def inventory(root):
             chunks.append(body)
             row["id"] = f"{sid}:{len(spans)}"
         if chunks:
-            documents.append(
-                {
-                    "namespace": "logseq",
-                    "source_id": sid,
-                    "title": title,
-                    "agent_id": "local",
-                    "metadata": metadata,
-                    "content": "\n".join(chunks),
-                    "spans": spans,
-                }
-            )
+            documents.append(document(source, chunks, spans))
     return sources, documents
+
+
+def project(sources, frozen, arm):
+    """Map block occurrences to submitted bytes without reading judgments."""
+    documents = []
+    coordinates = []
+    originals = {doc["source_id"]: doc for doc in frozen}
+    for source in sources:
+        sid = source["source"]
+        original = originals.pop(sid, None)
+        spans = original["spans"] if original else []
+        baseline = []
+        bodies = []
+        cursor = 0
+        for index, block in enumerate(source["blocks"]):
+            body = block["text"]
+            row = {
+                "source": sid,
+                "index": index,
+                "line": block["line"],
+                "parents": block["parents"],
+            }
+            coordinates.append(row)
+            if "id" in block:
+                position = len(baseline)
+                start = spans[position - 1]["end"] + 1 if position else 0
+                if (
+                    position >= len(spans)
+                    or block["id"] != f"{sid}:{position + 1}"
+                    or spans[position]["end"] != start + len(body.encode())
+                    or spans[position]["metadata"]["line"] != block["line"]
+                ):
+                    raise ValueError("Inconsistent frozen span")
+                baseline.append(body)
+                row["id"] = block["id"]
+            else:
+                reason = exclusion(body)
+                if arm != "recursive" or reason != "long":
+                    row["skip"] = reason or "unindexed"
+                    continue
+            end = cursor + len(body.encode())
+            row.update(start=cursor, end=end)
+            cursor = end + 1
+            bodies.append(body)
+        if len(baseline) != len(spans) or (
+            original and document(source, baseline, spans) != original
+        ):
+            raise ValueError("Inconsistent frozen document")
+        if bodies:
+            documents.append(document(source, bodies, spans if arm == "spans" else []))
+    if originals or len(frozen) != len({d["source_id"] for d in frozen}):
+        raise ValueError("Unmatched frozen document")
+    return documents, coordinates

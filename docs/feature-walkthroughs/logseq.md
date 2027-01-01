@@ -308,3 +308,117 @@ zero BM25, zero vector, two hybrid, three reranked and three decomposed
 cases. The archive is a historical reference, so these observations do
 not isolate the cause of the list differences. This check exercises the
 unchanged default policy.
+
+## Compare chunking on identical questions
+
+Use the same build, pinned weights and private output conventions as above.
+For a synthetic run set `SNAP="$C/logseq-demo"` after the smoke-test freeze.
+For measured development comparisons use the authorized v2 snapshot.
+Run serially and use fresh names each time.
+
+```sh
+for arm in spans recursive-matched recursive; do
+  "$PYO3_PYTHON" -B "$D/evaluate.py" run --snapshot "$SNAP" --models "$MODELS" \
+    --split dev --trial control --chunking "$arm" --name "chunks-$arm" || exit 1
+done
+for arm in recursive-matched recursive; do
+  "$PYO3_PYTHON" -B "$D/evaluate.py" replay --snapshot "$SNAP" --split dev \
+    --trial control --chunking "$arm" --results "$C/logseq-chunks-$arm" \
+    --control "$C/logseq-chunks-spans" --name "paired-$arm" || exit 1
+done
+```
+
+Replay requires no inference. Omit `--control` for a standalone replay of
+any arm. A changed split, arm, file digest, layout or stage trace invalidates
+the result. Keep the entire run directory private. The [synthetic tests](../../crates/tachikoma-mcp/examples/logseq/test_evidence.py)
+exercise duplicate text, Unicode overlaps, skipped blocks, shared children
+and incomplete context. Run the optional end-to-end test with the release
+worker and offline weights to verify actual headings, long-only pages,
+multi-parent blocks and replay rejection.
+
+```sh
+LOGSEQ_TEST_MODELS="$MODELS" "$PYO3_PYTHON" -B -m unittest discover -s "$D"
+```
+
+Use [the coverage rules](../architecture/logseq-evaluation.md#offline-chunking-comparisons)
+when reading `summary.json`. Each stage reports full, partial and missing
+occurrences. Recall divides full occurrences by all required occurrences.
+The previous hybrid trial tables used question-level averages. Route
+`unique` counts full coverage absent from the other route. Union `combined`
+counts evidence completed only by combining the routes. Union `lost` counts
+all incomplete occurrences, then each stage reports changes relative to
+its predecessor. Paired `changes` compare the same stage to explicit spans.
+
+To audit a paired result locally, find entries in `coverage.jsonl` with
+`control[gold].union` other than `full`. Read the corresponding
+`facts[gold]` and `selected` sets. In `mapping.jsonl` look up that frozen
+ID and inspect the clipped child and parent byte ranges. Use
+`layout.jsonl` in the measured directory to check each child by source and
+one-based position. Passage IDs are local to an arm. Never upload these
+files, the original snapshot, model caches or diagnostics.
+
+### Development comparison of chunking policies
+
+The final v2 snapshot supplied the same 44 development questions, including
+38 positives with 49 required occurrences. No holdout questions were run.
+All three arms used BM25 and dense depths of 50, RRF with `k=60` and a
+50-child cutoff, then one listwise Jina call for the top five. The control
+reproduced the earlier run's exact missing occurrences at union, fusion and
+top five when joined by question ordinal and original source location.
+
+| Arm | Documents | Parents | Children | Original blocks indexed |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit spans | 527 | 527 | 5,674 | 5,674 |
+| Recursive, matched | 527 | 635 | 864 | 5,674 |
+| Recursive, expanded | 531 | 692 | 1,279 | 6,035 |
+
+The expanded corpus restored all 361 eligible bodies over 300 characters,
+including four long-only pages. Of those bodies, 198 intersected multiple
+children and 15 intersected multiple parents. Indexed child ranges covered
+all bytes of each restored body. All arms excluded 146 empty blocks. The
+frozen key only labels original indexed occurrences, so expansion measures
+the effect of changed surroundings and competition for retrieval slots.
+It cannot establish how well questions about the restored text would fare.
+
+Each cell shows complete occurrences out of 49 and recall. None of the
+required occurrences had partial coverage at any stage in these runs.
+
+| Stage | Explicit spans | Recursive, matched | Recursive, expanded |
+| --- | ---: | ---: | ---: |
+| BM25@50 | 30 (61.2%) | 37 (75.5%) | 37 (75.5%) |
+| Vector@50 | 36 (73.5%) | 29 (59.2%) | 30 (61.2%) |
+| Union | 41 (83.7%) | 41 (83.7%) | 41 (83.7%) |
+| RRF@50 | 38 (77.6%) | 40 (81.6%) | 39 (79.6%) |
+| Jina@5 | 36 (73.5%) | 35 (71.4%) | 35 (71.4%) |
+| Returned parents | 37 (75.5%) | 35 (71.4%) | 35 (71.4%) |
+
+| Arm | BM25 only | Vector only | Missed by union | Lost at RRF | Lost at Jina | Parent gains / losses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Explicit spans | 5 | 11 | 8 | 3 | 2 | 1 / 0 |
+| Recursive, matched | 12 | 4 | 8 | 1 | 5 | 0 / 0 |
+| Recursive, expanded | 11 | 4 | 8 | 2 | 4 | 0 / 0 |
+
+With identical bodies, recursive chunking gained three union occurrences
+and lost three. Two extra occurrences reached the reranker overall, but
+five fell out of the top five at that step. The final context gained
+three and lost five relative to spans. Expanding the recursive corpus
+then gained one union occurrence and lost another relative to matched.
+Two occurrences entered the final context and two left. Neither recursive
+arm improved final coverage on these questions.
+
+The eight original union misses followed four paths across the two
+recursive runs. The breakdown counts occurrences without exposing queries.
+
+| Count | Matched | Expanded |
+| ---: | --- | --- |
+| 4 | Missed both routes | Missed both routes |
+| 2 | BM25 only, retained through context | BM25 only, retained through context |
+| 1 | Both routes, dropped at Jina | Both routes, retained through context |
+| 1 | Missed both routes | BM25 only, dropped at RRF |
+
+As a check on the scoring rule, counting any same-page child in the union
+would have added five false positives to spans and three to each recursive
+arm. Each measured run used 44 query embeddings and 44 listwise calls.
+The raw query and candidate inputs to Jina totaled 264,803 bytes for spans,
+1,701,231 for matched and 1,752,121 for expanded. The larger children
+substantially increased input size even with the same candidate limit.

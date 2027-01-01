@@ -7,6 +7,7 @@ mod cluster;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     sync::{
@@ -18,7 +19,7 @@ use std::{
 use tachikoma_blackboard::Blackboard;
 use tachikoma_core::{Embedder, Reranker, Save, TextModels};
 use tachikoma_models::LocalModels;
-use tachikoma_rag::Memory;
+use tachikoma_rag::{Chunking, Memory};
 use tachikoma_store_pg::PgStore;
 use tokio::time::{sleep, timeout};
 
@@ -68,28 +69,68 @@ fn memory_error(error: tachikoma_rag::MemoryError) -> anyhow::Error {
     }
 }
 
-async fn ingest(memory: &Memory, save: Save) -> Result<()> {
-    let ids: Vec<_> = (1..=save.spans.len())
-        .map(|i| format!("{}:{i}", save.source_id))
-        .collect();
+async fn ingest(memory: &Memory, save: Save, recursive: bool) -> Result<Vec<String>> {
+    ensure!(save.spans.is_empty() == recursive, "Unexpected span policy");
+    let source = save.source_id.clone();
+    let spans = save.spans.len();
     let job = memory.save(save).await.map_err(memory_error)?;
     loop {
         let receipt = memory.status(job.job_id).await.map_err(memory_error)?;
         match receipt.status.as_str() {
             "queued" | "running" => sleep(Duration::from_millis(10)).await,
             "succeeded" => {
+                let ids = receipt.passage_ids;
+                ensure!(!ids.is_empty() && (recursive || ids.len() == spans));
+                ensure!(receipt.embedding_count as usize == ids.len());
                 ensure!(
-                    receipt.passage_ids == ids && receipt.embedding_count as usize == ids.len()
+                    ids.iter()
+                        .enumerate()
+                        .all(|(i, id)| *id == format!("{source}:{}", i + 1))
                 );
-                return Ok(());
+                return Ok(ids);
             }
             _ => anyhow::bail!("ingestion failed: {:?}", receipt.error),
         }
     }
 }
 
+/// Inspect the committed layout once, outside query timing. This database is
+/// private to the example and has no concurrent writers after ingestion.
+async fn export_layout(database: &str, mut receipts: BTreeSet<String>) -> Result<()> {
+    let (client, connection) = tokio_postgres::connect(database, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let rows = client
+        .query(
+            "SELECT source_id || ':' || position, row_to_json(layout)::text FROM (
+            SELECT source_id, position, revision, parent_id, parent_order, heading_path,
+                   start_byte, end_byte, overlap_prefix_len, content, joiner, suffix
+            FROM shakespeare_demo.documents JOIN shakespeare_demo.passages USING(document_id)
+            WHERE namespace='logseq' AND embedding IS NOT NULL
+        ) layout ORDER BY source_id, position",
+            &[],
+        )
+        .await?;
+    let mut file = File::create_new("layout.jsonl")?;
+    for row in rows {
+        ensure!(
+            receipts.remove(row.get::<_, &str>(0)),
+            "Unacknowledged passage"
+        );
+        writeln!(file, "{}", row.get::<_, &str>(1))?;
+    }
+    ensure!(receipts.is_empty(), "Missing indexed passage");
+    drop(client);
+    driver.await??;
+    Ok(())
+}
+
 /// Only query text and the requested metadata scope cross the scoring boundary.
-async fn search(memory: &Memory, models: &Measured, intent: &Value) -> Result<Value> {
+async fn search(
+    memory: &Memory,
+    models: &Measured,
+    intent: &Value,
+    evidence: bool,
+) -> Result<Value> {
     let request = serde_json::from_value(json!({
         "namespace":"logseq", "scope":"long_term", "mode":"hybrid",
         "query": intent["query"], "filters": {"metadata":intent["metadata"]},
@@ -114,10 +155,16 @@ async fn search(memory: &Memory, models: &Measured, intent: &Value) -> Result<Va
         .rev()
         .map(|b| b.passage_id)
         .collect();
-    Ok(
-        json!({"hits":hits,"pool_count":pool.len(),"pool":pool.keys().collect::<Vec<_>>(),"ranked":ranked,"ms":ms,
-        "embed":models.queries.swap(0, Relaxed),"rerank":models.rankings.swap(0, Relaxed)}),
-    )
+    let mut result = json!({
+        "hits": hits, "pool_count": pool.len(), "pool": pool.keys().collect::<Vec<_>>(),
+        "ranked": ranked, "ms": ms, "embed": models.queries.swap(0, Relaxed),
+        "rerank": models.rankings.swap(0, Relaxed)
+    });
+    if evidence {
+        result["trace"] = trace;
+        result["context"] = response.formatted_context.into();
+    }
+    Ok(result)
 }
 
 #[tokio::main]
@@ -132,34 +179,61 @@ async fn main() -> Result<()> {
     });
     let cluster = cluster::Cluster::start()?;
     let store = PgStore::connect(&cluster.database()).await?;
-    let (mut memory, writer) = Memory::start(
+    let arm = std::env::var("LOGSEQ_CHUNKING").unwrap_or_default();
+    let evidence = !arm.is_empty();
+    let recursive = match arm.as_str() {
+        "" | "spans" => false,
+        "recursive-matched" | "recursive" => true,
+        _ => anyhow::bail!("Unknown chunking policy"),
+    };
+    let chunking = Chunking::default();
+    let (mut memory, writer) = Memory::with_chunking(
         Arc::new(Blackboard::default()),
         Arc::new(store),
         Some(models.clone()),
+        chunking,
     );
     let trial = std::env::var("LOGSEQ_TRIAL").unwrap_or_default();
     if !trial.is_empty() {
         memory.hybrid_trial = serde_json::from_value(json!(trial))?;
     }
+    ensure!(!evidence || trial == "control");
+    let mut receipts = BTreeSet::new();
     for line in fs::read_to_string("documents.jsonl")?.lines() {
-        timeout(
+        let ids = timeout(
             Duration::from_secs(300),
-            ingest(&memory, serde_json::from_str(line)?),
+            ingest(&memory, serde_json::from_str(line)?, recursive),
         )
         .await??;
+        if evidence {
+            for id in ids {
+                ensure!(receipts.insert(id), "Repeated receipt");
+            }
+        }
     }
-    let warm = search(&memory, &models, &json!({"query":"warm up","metadata":{}})).await?;
-    fs::write(
-        "setup.json",
-        serde_json::to_vec(&json!({
-            "document_calls":models.documents.load(Relaxed), "model":models.model_id(),
-            "warm_embed":warm["embed"],"warm_rerank":warm["rerank"]
-        }))?,
-    )?;
+    if evidence {
+        export_layout(&cluster.database(), receipts).await?;
+    }
+    let warm = search(
+        &memory,
+        &models,
+        &json!({"query":"warm up","metadata":{}}),
+        false,
+    )
+    .await?;
+    let mut setup = json!({
+        "document_calls":models.documents.load(Relaxed), "model":models.model_id(),
+        "warm_embed":warm["embed"],"warm_rerank":warm["rerank"]
+    });
+    if evidence {
+        setup["chunking"] = json!(arm);
+        setup["defaults"] = json!(chunking);
+    }
+    fs::write("setup.json", serde_json::to_vec(&setup)?)?;
     let mut results = File::create_new("results.jsonl")?;
     for (ordinal, line) in fs::read_to_string("intents.jsonl")?.lines().enumerate() {
         let intent: Value = serde_json::from_str(line)?;
-        let mut value = search(&memory, &models, &intent).await?;
+        let mut value = search(&memory, &models, &intent, evidence).await?;
         // Persist the actual request after timing. No labels enter the worker.
         if !trial.is_empty() {
             value["trial"] = json!(memory.hybrid_trial);

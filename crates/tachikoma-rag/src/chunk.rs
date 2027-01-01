@@ -82,6 +82,7 @@ struct Child {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "retrieval-eval", derive(serde::Serialize))]
 pub struct Chunking {
     parent: usize,
     child: usize,
