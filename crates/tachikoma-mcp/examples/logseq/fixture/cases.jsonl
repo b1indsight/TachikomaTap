@@ -1,0 +1,8 @@
+{"intent":{"query":"哪里写着 Quartz7 的编号位置？","metadata":{}},"label":{"scene":"exact","gold":["d0000:2"],"split":"dev"}}
+{"intent":{"query":"寒冷天气里压力仪器为什么出故障？","metadata":{}},"label":{"scene":"semantic","gold":["d0000:3"],"split":"dev"}}
+{"intent":{"query":"浮标校准前后分别要做什么？","metadata":{}},"label":{"scene":"cross_block","gold":["d0000:4","d0000:5"],"split":"dev"}}
+{"intent":{"query":"纸鸢行动的出发检查和收尾步骤是什么？","metadata":{}},"label":{"scene":"cross_page","gold":["d0001:2","d0002:2"],"split":"dev"}}
+{"intent":{"query":"只看页面，雾灯备用电池存放在哪里？","metadata":{"kind":"pages"}},"label":{"scene":"metadata","gold":["d0001:3"],"split":"dev"}}
+{"intent":{"query":"值班潜水员的执照什么时候到期？","metadata":{}},"label":{"scene":"no_answer","gold":[],"split":"dev"}}
+{"intent":{"query":"前后两天对夜巡照明有什么偏好和理由？","metadata":{}},"label":{"scene":"decision","gold":["d0003:2","d0004:1"],"split":"holdout"}}
+{"intent":{"query":"现在要几点集合？","metadata":{}},"label":{"scene":"update","gold":["d0004:2"],"old":["d0003:3"],"split":"holdout"}}

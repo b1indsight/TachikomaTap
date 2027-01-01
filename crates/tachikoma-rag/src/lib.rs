@@ -14,6 +14,8 @@ pub use consolidation::{ConsolidationWorker, FlushReceipt};
 mod media;
 mod retrieve;
 mod validation;
+#[cfg(feature = "retrieval-eval")]
+pub use retrieve::HybridTrial;
 pub use retrieve::Response;
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
@@ -43,6 +45,9 @@ impl MemoryError {
 }
 
 pub struct Memory {
+    /// Offline experiments only. The service always uses the original policy.
+    #[cfg(feature = "retrieval-eval")]
+    pub hybrid_trial: HybridTrial,
     board: Arc<dyn BlackboardStore>,
     store: Arc<dyn LongTermStore>,
     models: Option<Inference>,
@@ -110,6 +115,8 @@ impl Memory {
         let (queue, worker) = direct::Queue::start(store.clone(), models.clone(), chunking);
         (
             Self {
+                #[cfg(feature = "retrieval-eval")]
+                hybrid_trial: HybridTrial::default(),
                 board,
                 store,
                 queue,
@@ -280,6 +287,8 @@ impl Memory {
                 &query,
                 &terms,
                 parts,
+                #[cfg(feature = "retrieval-eval")]
+                self.hybrid_trial,
             );
             match query.scope {
                 Scope::ShortTerm => {

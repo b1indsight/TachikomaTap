@@ -23,6 +23,7 @@ tachikoma-store-pg = { path = "../tachikoma-store-pg" }
 tokio.workspace = true
 
 [dev-dependencies]
+tachikoma-rag = { path = "../tachikoma-rag", features = ["retrieval-eval"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio-postgres = "0.7"
 async-trait.workspace = true
@@ -36,4 +37,8 @@ test = true
 [[bin]]
 name = "tachikoma-tap"
 path = "src/bin/tachikoma-tap/main.rs"
+required-features = ["models"]
+
+[[example]]
+name = "logseq"
 required-features = ["models"]

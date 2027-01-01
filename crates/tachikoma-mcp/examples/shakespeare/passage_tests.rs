@@ -425,3 +425,110 @@ async fn blocked_text_inference_reports_incomplete_shutdown() -> Result<()> {
     assert_eq!(Arc::strong_count(&model), 1);
     db.stop()
 }
+
+#[tokio::test]
+async fn hybrid_trials_recover_children_within_the_filtered_rerank_budget() -> Result<()> {
+    use tachikoma_blackboard::Blackboard;
+    use tachikoma_rag::{HybridTrial, Memory};
+    use tachikoma_store_pg::PgStore;
+
+    // A weak lexical match behind 50 repetitions also trails 50 dense-only
+    // hits. Neither route alone can admit this child at the original depth.
+    let db = Cluster::start()?;
+    let fixture = Arc::new(Fixture::default());
+    let daemon = Daemon::with_models(&db.database(), Some(fixture.clone())).await?;
+    let client = Client::connect(&daemon.url).await?;
+    let mut parts = vec!["sensor reset after a long dream"];
+    parts.extend(["sleep"; 50]);
+    parts.extend(["sensor sensor"; 50]);
+    // Keep both routes above 200 matches without displacing the rank-51 child.
+    parts.extend(["sensor maintenance notes from an unrelated voyage across the ocean"; 150]);
+    let mut end = 0;
+    let mut spans: Vec<_> = parts
+        .iter()
+        .map(|s| {
+            end += s.len() + 1;
+            json!({"end":end-1,"metadata":{}})
+        })
+        .collect();
+    // Only the heading distinguishes the second of two identical children.
+    spans[2]["heading_path"] = json!("dream");
+    let mut manual = scene("", "");
+    manual["content"] = json!(parts.join("\n"));
+    manual["spans"] = json!(spans);
+    client.save_document(manual).await?;
+    for (namespace, play, id) in [
+        ("shakespeare", "Macbeth", "old"),
+        ("other", "Hamlet", "foreign"),
+    ] {
+        let mut excluded = scene("dream sleep sensor sensor", "excluded");
+        excluded["source_id"] = json!(id);
+        excluded["namespace"] = json!(namespace);
+        excluded["metadata"]["play"] = json!(play);
+        client.save_document(excluded).await?;
+    }
+    client.close().await?;
+    daemon.stop().await?;
+
+    let store = PgStore::connect(&db.database()).await?;
+    let (mut memory, writer) = Memory::start(
+        Arc::new(Blackboard::default()),
+        Arc::new(store),
+        Some(fixture),
+    );
+    let mut request = json!({"namespace":"shakespeare","scope":"long_term","mode":"hybrid",
+        "query":"sensor","filters":{"metadata":{"play":"Hamlet"}},"top_k":1,"rerank":true});
+    for (trial, depth) in [
+        (HybridTrial::Control, 50),
+        (HybridTrial::Depth100, 100),
+        (HybridTrial::Depth200, 200),
+        (HybridTrial::Heading, 50),
+    ] {
+        memory.hybrid_trial = trial;
+        let result = memory
+            .query(serde_json::from_value(request.clone())?)
+            .await
+            .map_err(|_| anyhow::anyhow!("hybrid query failed"))?;
+        ensure!(result.degradation_reasons.is_empty());
+        ensure!(result.trace.keys().all(|k| k.starts_with("scene:")));
+        ensure!(!result.formatted_context.contains("excluded"));
+        let trace = serde_json::to_value(&result.trace)?;
+        for (field, expected) in [
+            ("lexical_rank", depth),
+            ("vector_rank", depth),
+            ("rerank_score", 50),
+        ] {
+            let count = trace
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|v| v[field].is_number())
+                .count();
+            assert_eq!(count, expected, "{field} count at depth {depth}");
+        }
+        match trial {
+            HybridTrial::Control => ensure!(!result.trace.contains_key("scene:1")),
+            HybridTrial::Heading => {
+                ensure!(result.blocks[0].passage_id == "scene:3");
+                ensure!(result.blocks[0].content == "sleep");
+            }
+            _ => {
+                ensure!(
+                    trace["scene:1"]["lexical_rank"] == 51 && trace["scene:1"]["vector_rank"] == 51
+                );
+                ensure!(result.blocks[0].passage_id == "scene:1");
+            }
+        }
+    }
+    // Removing only the explicit metadata constraint admits the old edition,
+    // while the namespace boundary continues to exclude the other manual.
+    request["filters"] = json!({});
+    let open = memory
+        .query(serde_json::from_value(request)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("unfiltered query failed"))?;
+    ensure!(open.trace.contains_key("old:1") && !open.trace.contains_key("foreign:1"));
+    drop(memory);
+    writer.await?;
+    db.stop()
+}

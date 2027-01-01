@@ -6,6 +6,18 @@ use tachikoma_core::{Block, LongTermStore, Query, Search, Tier, models::Modality
 
 pub(super) const POOL: usize = 50;
 
+/// Change one variable at a time without changing the fusion or listwise budget.
+#[cfg(feature = "retrieval-eval")]
+#[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridTrial {
+    #[default]
+    Control,
+    Depth100,
+    Depth200,
+    Heading,
+}
+
 #[derive(Default, Serialize)]
 pub struct Trace {
     lexical_rank: Option<usize>,
@@ -135,6 +147,7 @@ pub(super) async fn ranked(
     query: &Query,
     terms: &[String],
     parts: Vec<ModalityPart>,
+    #[cfg(feature = "retrieval-eval")] trial: HybridTrial,
 ) -> Result<Response, MemoryError> {
     use MemoryError::{Inference, InvalidRoute, Store};
     if query.lexical_only() && (models.is_none() || query.top_k > POOL) {
@@ -157,12 +170,20 @@ pub(super) async fn ranked(
     }
     let models = models.ok_or(InvalidRoute("Start with local models enabled"))?;
     let text = query.query.clone().unwrap_or_default();
+    let depth = POOL;
+    #[cfg(feature = "retrieval-eval")]
+    let (depth, heading) = match (query.mode.as_str(), query.query_modality.as_str(), trial) {
+        ("hybrid", "text", HybridTrial::Depth100) => (100, false),
+        ("hybrid", "text", HybridTrial::Depth200) => (200, false),
+        ("hybrid", "text", HybridTrial::Heading) => (depth, true),
+        _ => (depth, false),
+    };
     let lexical = async {
         if query.mode == "vector" {
             return Ok(vec![]);
         }
         store
-            .search(&query.namespace, &query.filters, Search::Bm25(terms), POOL)
+            .search(&query.namespace, &query.filters, Search::Bm25(terms), depth)
             .await
             .map_err(Store)
     };
@@ -190,7 +211,7 @@ pub(super) async fn ranked(
                         &query.namespace,
                         &query.filters,
                         Search::Vector(&vector, models.model_id()),
-                        POOL,
+                        depth,
                     )
                     .await
                     .map_err(Store)?;
@@ -206,18 +227,47 @@ pub(super) async fn ranked(
         }
     };
     if query.rerank && !result.blocks.is_empty() {
-        rerank(&mut result, models, text).await;
+        rerank(
+            &mut result,
+            models,
+            text,
+            #[cfg(feature = "retrieval-eval")]
+            heading,
+        )
+        .await;
     }
     Ok(result)
 }
 
 /// Only replace the previous scores if the entire listwise pass is valid.
-async fn rerank(result: &mut Response, models: Inference, text: String) {
+async fn rerank(
+    result: &mut Response,
+    models: Inference,
+    text: String,
+    #[cfg(feature = "retrieval-eval")] heading: bool,
+) {
     let candidates: Vec<_> = result
         .blocks
         .iter()
         .map(|hit| hit.content.as_str())
         .collect();
+    // Keep the complete child first. Only the model sees the bounded path.
+    #[cfg(feature = "retrieval-eval")]
+    let contextual;
+    #[cfg(feature = "retrieval-eval")]
+    let candidates = if heading {
+        contextual = result
+            .blocks
+            .iter()
+            .map(|hit| match hit.heading_path.as_deref() {
+                Some(path) if !path.trim().is_empty() => format!("{}\n{path:.160}", hit.content),
+                _ => hit.content.clone(),
+            })
+            .collect::<Vec<_>>();
+        contextual.iter().map(String::as_str).collect()
+    } else {
+        candidates
+    };
     let scores = models.rerank(text, candidates).await;
     match scores {
         Ok(scores)
