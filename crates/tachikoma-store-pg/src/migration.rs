@@ -50,16 +50,16 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         .await?;
     let version: i32 = row.get(0);
     ensure!(
-        (0..=6).contains(&version),
+        (0..=7).contains(&version),
         "Unsupported memory schema version {version}"
     );
     let checkpoint = row.get::<_, Option<&str>>(1);
-    if version < 6 && model.is_some() {
-        // A v5 writer would reintroduce caption-only tokens. Exclude it
-        // until COMMIT. The migration lock serializes new opens.
+    if version < 7 && model.is_some() {
+        // Exclude older writers until COMMIT so they cannot reintroduce
+        // character tokens. The migration lock serializes new opens.
         tx.batch_execute("SET LOCAL lock_timeout='2s'; SELECT pg_advisory_xact_lock(78643402)")
             .await
-            .context("Disconnect existing writers before upgrading memory to v6")?;
+            .context("Disconnect existing writers before upgrading memory to v7")?;
         tx.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
             .await?;
     }
@@ -75,10 +75,8 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
         tx.batch_execute(include_str!("v1.sql")).await?;
     }
     // From v3 the checkpoint distinguishes indexed databases from demos.
-    // Older rows need the same whole-word casing as new writes and queries.
     if version < 3 {
         tx.batch_execute(include_str!("v3.sql")).await?;
-        retokenize(tx, false).await?;
     }
     if version < 4 {
         tx.batch_execute(include_str!("v4.sql")).await?;
@@ -86,13 +84,11 @@ async fn migrate(tx: &Transaction<'_>, model: Option<&str>) -> Result<()> {
     if version < 5 {
         tx.batch_execute(include_str!("v5.sql")).await?;
     }
-    // Older schemas had no media children. Never retokenize existing text
-    // twice, or rebuild the same index entries at each startup.
-    if version == 5 {
-        retokenize(tx, true).await?;
-    }
-    if version < 6 {
-        tx.batch_execute("UPDATE memory_schema SET version=6")
+    // Rebuild both text and captions once, even when upgrading across
+    // multiple versions. Stored vectors and passage boundaries stay intact.
+    if version < 7 {
+        retokenize(tx).await?;
+        tx.batch_execute("UPDATE memory_schema SET version=7")
             .await?;
     }
     if let Some(model) = model {
@@ -150,22 +146,14 @@ async fn check_compatibility(
 
 /// Walk the immutable primary key once. Rebuild every legacy row with the
 /// current tokenizer, including ASCII identifiers beyond the lexeme limit.
-async fn retokenize(tx: &Transaction<'_>, media_only: bool) -> Result<()> {
-    // asset_id does not exist yet during the v3 text upgrade.
-    let filter = if media_only {
-        "asset_id IS NOT NULL AND"
-    } else {
-        ""
-    };
-    let select = format!(
-        "SELECT document_id, position, heading_path, content FROM passages
-             WHERE {filter} ($1::uuid IS NULL OR (document_id, position) > ($1, $2))
-             ORDER BY document_id, position LIMIT 128"
-    );
+async fn retokenize(tx: &Transaction<'_>) -> Result<()> {
+    let select = "SELECT document_id, position, heading_path, content FROM passages
+             WHERE $1::uuid IS NULL OR (document_id, position) > ($1, $2)
+             ORDER BY document_id, position LIMIT 128";
     let mut document = None::<Uuid>;
     let mut position = 0i32;
     loop {
-        let page = tx.query(&select, &[&document, &position]).await?;
+        let page = tx.query(select, &[&document, &position]).await?;
         let Some(last) = page.last() else {
             return Ok(());
         };

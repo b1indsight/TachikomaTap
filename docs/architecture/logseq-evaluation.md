@@ -56,7 +56,7 @@ and score reports remain unchanged when the trial flag is omitted.
 
 ## Offline chunking comparisons
 
-The v2 control trial accepts an optional `--chunking` policy. The three
+The v2 control trial accepts an optional `--chunking` policy. The four
 policies share frozen source order, query intents, metadata filters, weights,
 route limits, fusion and reranking. No policy enters the service API.
 
@@ -65,6 +65,7 @@ route limits, fusion and reranking. No policy enters the service API.
 | `spans` | Frozen indexed bodies | Original explicit spans |
 | `recursive-matched` | Identical bytes | Empty |
 | `recursive` | Same bodies plus eligible long blocks, including long-only pages | Empty |
+| `tree` | Identical bytes to `recursive` | One node per eligible Logseq bullet |
 
 `corpus.py` checks the frozen span ends and line numbers against each
 original occurrence. It records source, zero-based block index, one-based
@@ -74,6 +75,28 @@ bullet indentation. Both recursive arms preserve the page title and Markdown
 headings in that text. The [RAG splitter](memory-and-rag.md) determines
 heading paths instead of using explicit per-bullet ancestor prefixes. The
 matched comparison includes this change to the indexed headings.
+
+The [tree adapter](../../crates/tachikoma-mcp/examples/logseq/corpus.py)
+uses the frozen ancestor indices. It sizes subtrees from the leaves up,
+including newlines. In source order each root gets its own context parent.
+If a subtree exceeds 4,096 Unicode characters, the root body stands alone
+and the same rule applies to each child subtree. Skipped nodes contribute
+no body. If their branch has no enclosing parent, their children start
+independent branches.
+
+Each node has its own searchable text. Its heading starts with the page
+title and includes up to three nearest ancestor excerpts of 60 characters
+each, omitting empty, NUL and reserved-token excerpts. The document keeps
+its kind and journal date. Node metadata records the original line, all
+ancestor lines, branch root line and page references. Lineage is preserved
+even when different branches contain identical text.
+
+Only the `tree` worker opts into outline spans. The RAG splitter applies
+its usual character budgets inside each node. A long node can produce
+multiple children or parents. Overlap never crosses a node boundary.
+Within one parent, neighboring nodes rejoin with the original newline
+and share the first node's context heading. Replay verifies node byte
+ranges, headings, metadata and parent boundaries against the stored layout.
 
 `main.rs` verifies the save receipts against embedded rows in the private
 PostgreSQL instance. After ingestion it exports positions, revisions,

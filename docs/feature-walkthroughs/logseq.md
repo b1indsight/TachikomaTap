@@ -317,16 +317,37 @@ For measured development comparisons use the authorized v2 snapshot.
 Run serially and use fresh names each time.
 
 ```sh
-for arm in spans recursive-matched recursive; do
+for arm in spans recursive-matched recursive tree; do
   "$PYO3_PYTHON" -B "$D/evaluate.py" run --snapshot "$SNAP" --models "$MODELS" \
     --split dev --trial control --chunking "$arm" --name "chunks-$arm" || exit 1
 done
-for arm in recursive-matched recursive; do
+for arm in recursive-matched recursive tree; do
   "$PYO3_PYTHON" -B "$D/evaluate.py" replay --snapshot "$SNAP" --split dev \
     --trial control --chunking "$arm" --results "$C/logseq-chunks-$arm" \
     --control "$C/logseq-chunks-spans" --name "paired-$arm" || exit 1
 done
 ```
+
+Use `--chunking tree` to keep Logseq outline branches separate. Compare
+its standalone results with `recursive` for identical source text including
+long blocks. The paired replay above always uses `spans` as the reference.
+The [tree rules](../architecture/logseq-evaluation.md#offline-chunking-comparisons)
+keep a page as one document, split oversized branches at child boundaries
+and attach ancestor paths to the indexed nodes.
+
+For example, on a page named `Notes`, these three nodes share one parent.
+Each is independently searchable. The fourth node starts another parent.
+
+```markdown
+- Database
+  - [[PostgreSQL]]
+    - Enable the vector extension
+- Travel
+```
+
+In `layout.jsonl` the third node has heading
+`Notes / Database / [[PostgreSQL]]`, line 3, ancestor lines `[1, 2]` and
+branch line 1. The second node carries the reference `PostgreSQL`.
 
 Replay requires no inference. Omit `--control` for a standalone replay of
 any arm. A changed split, arm, file digest, layout or stage trace invalidates
@@ -422,3 +443,44 @@ arm. Each measured run used 44 query embeddings and 44 listwise calls.
 The raw query and candidate inputs to Jina totaled 264,803 bytes for spans,
 1,701,231 for matched and 1,752,121 for expanded. The larger children
 substantially increased input size even with the same candidate limit.
+
+### Development comparison with the Logseq outline
+
+The original character-tokenized `tree` run used the same 531 documents as `recursive`, including the
+361 restored long blocks. It produced 2,441 context parents and 6,222
+searchable children. All children were confined to a single original node.
+The table counts complete occurrences out of the same 49 on 38 positive
+development questions. Six negative questions were also run.
+
+| Policy | BM25 | Vector | Union | RRF | Jina | Context | Questions complete in context |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recursive, expanded | 37 | 30 | 41 | 39 | 35 | 35 | 27 |
+| Tree | 28 | 36 | 41 | 37 | 35 | 37 | 29 |
+
+Relative to the expanded recursive layout, the outline gained eight
+vector occurrences and lost two. BM25 gained one and lost ten. The union
+gained four and lost four. Parent expansion added two occurrences to the
+reranked five. The final context matched the original explicit baseline's
+total. All eight original union misses remained outside the tree union.
+The frozen labels do not test retrieval of the newly included long blocks.
+
+### Tree retrieval with Jieba search mode
+
+The [shared tokenizer](../../crates/tachikoma-core/src/lexical.rs) now uses
+`jieba-rs` 0.12.1 search mode with HMM and the 794-entry Chinese list from
+`stop-words` 0.10.2. A fresh `--chunking tree` run on the same development
+snapshot rebuilt the passage index and ran both models. All 6,222 children
+and their parent assignments matched after accounting for generated IDs.
+The vector rankings stayed identical for all 44 questions.
+
+| Tree tokenizer | BM25 | Vector | Union | RRF | Jina | Context | Questions complete in context |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Character baseline | 28 | 36 | 41 | 37 | 35 | 37 | 29 |
+| Jieba search with stop-word filtering | 48 | 36 | 49 | 49 | 44 | 47 | 36 |
+
+BM25 retained every prior hit and added 20. Vector search supplied the
+remaining occurrence. Jina's top five dropped five occurrences and parent
+expansion recovered three. The final context preserved every prior hit.
+These results measure coverage on identifier-based development questions.
+They do not measure answer quality, abstention on negative questions or
+generalization to free-form Chinese questions.

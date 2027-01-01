@@ -73,7 +73,7 @@ For an existing deployment stop old writers, back up the database and
 asset tree together, then start against the same paths. The store checks
 extensions, index definitions and checkpoint identity and applies its
 [transactional migrations](../architecture/memory-and-rag.md#implemented-text-storage)
-through schema version 6 in `shakespeare_demo`. Follow the
+through schema version 7 in `shakespeare_demo`. Follow the
 [upgrade procedure](postgres-memory.md#upgrade-and-verify) for older demo
 data. Failed migrations roll back. Restore the coordinated backup for a
 downgrade.

@@ -266,12 +266,14 @@ impl Memory {
                 .await
                 .map_err(Store)?;
         } else {
-            let mut terms = words(query.query.as_deref().unwrap_or_default());
-            if (!pure && terms.is_empty())
+            // A stopword-only query can still supply text to the vector model.
+            let text = query.query.as_deref().unwrap_or_default();
+            if (!pure && !text.chars().any(char::is_alphanumeric))
                 || !matches!(query.mode.as_str(), "lexical_bm25" | "vector" | "hybrid")
             {
                 return Err(InvalidRoute("Provide text and a supported retrieval mode"));
             }
+            let mut terms = words(text);
             terms.sort_unstable();
             terms.dedup();
             let session = || {

@@ -7,6 +7,8 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+DEFAULTS = {"parent": 4096, "child": 768, "overlap": 64}
+
 
 @contextmanager
 def directory(path):
@@ -166,6 +168,50 @@ def inventory(root):
     return sources, documents
 
 
+def tree_spans(source, locations):
+    """Keep one search unit per bullet and expand only its own outline branch."""
+    blocks = source["blocks"]
+    # A reverse traversal sizes subtrees without recursion limits. Count the
+    # separator following each included node, except at the end of a branch.
+    sizes = [0] * len(blocks)
+    for row in reversed(locations):
+        i = row["index"]
+        if "skip" not in row:
+            sizes[i] += len(blocks[i]["text"]) + 1
+        if row["parents"]:
+            sizes[row["parents"][-1]] += sizes[i]
+
+    spans = []
+    branch = None
+    for row in locations:
+        if "skip" in row:
+            continue
+        i = row["index"]
+        ancestors = row["parents"]
+        # Over-budget roots stand alone. Descend into each child subtree
+        # independently, including when an intermediate node was excluded.
+        if branch not in ancestors:
+            branch = i if sizes[i] - 1 <= DEFAULTS["parent"] else None
+        path = [source["title"]]
+        for parent in ancestors[-3:]:
+            text = blocks[parent]["text"]
+            if exclusion(text) in (None, "long"):
+                path.append(text[:60])
+        spans.append(
+            {
+                "end": row["end"],
+                "heading_path": " / ".join(path),
+                "metadata": {
+                    "line": row["line"],
+                    "parent_lines": [blocks[p]["line"] for p in ancestors],
+                    "branch_line": blocks[branch if branch is not None else i]["line"],
+                    "refs": blocks[i]["refs"],
+                },
+            }
+        )
+    return spans
+
+
 def project(sources, frozen, arm):
     """Map block occurrences to submitted bytes without reading judgments."""
     documents = []
@@ -177,6 +223,7 @@ def project(sources, frozen, arm):
         spans = original["spans"] if original else []
         baseline = []
         bodies = []
+        first = len(coordinates)
         cursor = 0
         for index, block in enumerate(source["blocks"]):
             body = block["text"]
@@ -201,7 +248,7 @@ def project(sources, frozen, arm):
                 row["id"] = block["id"]
             else:
                 reason = exclusion(body)
-                if arm != "recursive" or reason != "long":
+                if arm not in ("recursive", "tree") or reason != "long":
                     row["skip"] = reason or "unindexed"
                     continue
             end = cursor + len(body.encode())
@@ -213,7 +260,11 @@ def project(sources, frozen, arm):
         ):
             raise ValueError("Inconsistent frozen document")
         if bodies:
-            documents.append(document(source, bodies, spans if arm == "spans" else []))
+            if arm == "tree":
+                spans = tree_spans(source, coordinates[first:])
+            elif arm != "spans":
+                spans = []
+            documents.append(document(source, bodies, spans))
     if originals or len(frozen) != len({d["source_id"] for d in frozen}):
         raise ValueError("Unmatched frozen document")
     return documents, coordinates

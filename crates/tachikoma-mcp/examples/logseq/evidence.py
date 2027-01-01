@@ -8,9 +8,9 @@ from collections import Counter, defaultdict
 from itertools import groupby
 from typing import NamedTuple
 
+from corpus import DEFAULTS
 from score import validate_trace, verify_sequence
 
-DEFAULTS = {"parent": 4096, "child": 768, "overlap": 64}
 STAGES = ("bm25", "vector", "union", "rrf", "jina", "context")
 
 
@@ -20,7 +20,7 @@ class Interval(NamedTuple):
     end: int
 
 
-def index_layout(documents, layout):
+def index_layout(documents, layout, *, tree=False):
     """Check child slices and parent reconstruction, including gaps and overlap."""
     children, parents, owners, kinds = {}, {}, {}, {}
     groups = groupby(layout, key=lambda r: r["source_id"])
@@ -29,6 +29,9 @@ def index_layout(documents, layout):
             raise ValueError("Missing or reordered document")
         content = doc["content"].encode()
         spans = doc["spans"]
+        node = 0
+        branch = None
+        branch_title = None
         previous_end = 0
         first = 0
         revision = parent = None
@@ -48,11 +51,38 @@ def index_layout(documents, layout):
                 or not row["heading_path"].strip()
                 or not 0 <= overlap <= DEFAULTS["overlap"]
                 or overlap >= len(body)
-                or (not spans and len(body) > DEFAULTS["child"])
+                or ((tree or not spans) and len(body) > DEFAULTS["child"])
             ):
                 raise ValueError("Invalid indexed slice")
             revision = row["revision"]
-            if spans:
+            if tree:
+                # A node may span multiple children. Even its overlapping
+                # fragments must stay inside the node and carry its provenance.
+                while node < len(spans) and start >= spans[node]["end"]:
+                    node += 1
+                if node == len(spans):
+                    raise ValueError("Passage outside outline")
+                span = spans[node]
+                node_start = spans[node - 1]["end"] + 1 if node else 0
+                group = span["metadata"]["branch_line"]
+                if group != branch:
+                    branch_title = span["heading_path"]
+                if (
+                    start < node_start
+                    or end > span["end"]
+                    or row["heading_path"] != span["heading_path"]
+                    or row["metadata"] != span["metadata"]
+                    or row["parent_title"] != branch_title
+                    or (group != branch and parent == row["parent_id"])
+                    or (
+                        group == branch
+                        and start == node_start
+                        and parent != row["parent_id"]
+                    )
+                ):
+                    raise ValueError("Outline node mismatch")
+                branch = group
+            elif spans:
                 span = spans[position - 1]
                 if (
                     end != span["end"]
@@ -89,10 +119,9 @@ def index_layout(documents, layout):
             ):
                 raise ValueError("Invalid parent reconstruction")
             previous_end = end + len(suffix)
-            if (
-                not spans
-                and len(content[first:previous_end].decode()) > DEFAULTS["parent"]
-            ):
+            if (tree or not spans) and len(
+                content[first:previous_end].decode()
+            ) > DEFAULTS["parent"]:
                 raise ValueError("Oversized parent")
             key = f"{source}:{position}"
             children[key] = Interval(source, start, end)
@@ -100,7 +129,7 @@ def index_layout(documents, layout):
             owners[key] = parent
             kinds[key] = doc["metadata"]["kind"]
         if content[previous_end:].decode().strip() or (
-            spans and position != len(spans)
+            spans and not tree and position != len(spans)
         ):
             raise ValueError("Unaccounted document bytes")
     return children, parents, owners, kinds
@@ -268,7 +297,7 @@ def coverage_report(arm, docs, coordinates, setup, layout, inputs, results, sele
     ):
         raise ValueError("Chunking setup mismatch")
     verify_sequence(inputs, results, selection)
-    children, parents, owners, kinds = index_layout(docs, layout)
+    children, parents, owners, kinds = index_layout(docs, layout, tree=arm == "tree")
     bodies = {d["source_id"]: d["content"].encode() for d in docs}
     mapping = map_blocks(coordinates, children, parents)
     blocks = {b["id"]: b for b in mapping if "id" in b}

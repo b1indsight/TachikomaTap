@@ -13,7 +13,7 @@ pub(super) fn preflight(request: &Save, config: super::Chunking) -> Result<()> {
     for _ in &request.attachments {
         budget.media(&request.title, 1)?;
     }
-    if request.spans.is_empty() {
+    if config.automatic(request) {
         config.preflight(request, &mut budget)
     } else {
         check_spans(request, &mut budget)
@@ -57,7 +57,7 @@ fn check_spans(request: &Save, budget: &mut Budget) -> Result<()> {
 }
 
 fn split(request: &mut Save, config: super::Chunking, budget: &mut Budget) -> Result<Vec<Passage>> {
-    if request.spans.is_empty() {
+    if config.automatic(request) {
         return config.split(request, budget);
     }
     check_spans(request, budget)?;

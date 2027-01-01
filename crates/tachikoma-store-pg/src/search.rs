@@ -64,6 +64,7 @@ impl State {
                     )
                     .await?
             }
+            Search::Bm25([]) => return Ok(Vec::new()),
             Search::Bm25(terms) => {
                 let sql = if self.checkpoint.is_some() {
                     native("lexical_tokens <@> to_bm25query(lexemes($7), 'passages_bm25')")

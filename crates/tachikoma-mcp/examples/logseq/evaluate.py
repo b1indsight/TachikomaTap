@@ -277,7 +277,7 @@ def main():
         )
         command.add_argument("--trial", choices=TRIAL_DEPTH)
         command.add_argument(
-            "--chunking", choices=("spans", "recursive-matched", "recursive")
+            "--chunking", choices=("spans", "recursive-matched", "recursive", "tree")
         )
         command.add_argument("--snapshot", type=Path, required=True)
     for command in (run, freeze_cmd, replay, revise_cmd):

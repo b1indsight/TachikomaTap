@@ -71,7 +71,8 @@ async fn upgrade_waits_for_v3_session_and_preserves_old_jobs() -> Result<()> {
             &[],
         )
         .await?;
-    assert_eq!(version.get::<_, Vec<i32>>(0), [4, 5, 6]);
+    // The v7 rebuild includes the media tokens formerly updated in v6.
+    assert_eq!(version.get::<_, Vec<i32>>(0), [4, 5, 7]);
     let rows = check
         .query_one(
             "SELECT count(*),count(DISTINCT document_id)
