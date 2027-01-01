@@ -70,6 +70,45 @@ class ChunkingTest(unittest.TestCase):
         )
         self.assertEqual(coverage(mapping[4], ["p"], context=True), "missing")
 
+    def test_tree_keeps_lineage_without_indexing_skipped_ancestors(self):
+        (self.root / "journals" / "2026_01_02.md").write_text(
+            "- 根\n  - 父\n    - <|reserved\n      - 子\n        - [[指南]]\n"
+            "- 另一个主题\n  - [[指南]]\n"
+        )
+        sources, frozen = inventory(self.root)
+        docs, rows = project(sources, frozen, "tree")
+        expanded, coordinates = project(sources, frozen, "recursive")
+        self.assertEqual(rows, coordinates)
+        self.assertEqual([dict(d, spans=[]) for d in docs], expanded)
+        doc = docs[-1]
+        self.assertEqual(doc["metadata"], {"kind": "journals", "date": "2026-01-02"})
+        spans = doc["spans"]
+        self.assertEqual(spans[3]["heading_path"], "2026_01_02 / 父 / 子")
+        self.assertEqual(
+            spans[3]["metadata"],
+            {
+                "line": 5,
+                "parent_lines": [1, 2, 3, 4],
+                "branch_line": 1,
+                "refs": ["指南"],
+            },
+        )
+        self.assertEqual(spans[-1]["metadata"]["branch_line"], 6)
+        self.assertNotEqual(spans[-1]["end"], spans[3]["end"])
+
+    def test_tree_descends_only_when_subtree_exceeds_parent_limit(self):
+        # The first child subtree fits exactly, including one newline.
+        (self.root / "pages" / "A.md").write_text(
+            "- 根\n  - 甲\n    - " + "🧭" * 4094 + "\n  - 乙\n    - 末尾\n- 单独\n"
+        )
+        docs, _ = project(*inventory(self.root), "tree")
+        spans = docs[0]["spans"]
+        self.assertEqual(
+            [s["metadata"]["branch_line"] for s in spans], [1, 2, 2, 4, 4, 6]
+        )
+        self.assertEqual(spans[2]["end"], len(("根\n甲\n" + "🧭" * 4094).encode()))
+        self.assertEqual(spans[2]["heading_path"], "A / 根 / 甲")
+
     def test_overlapping_utf8_slices_and_actual_context(self):
         doc = {
             "source_id": "s",
@@ -169,10 +208,7 @@ class ChunkingTest(unittest.TestCase):
         self.assertEqual(rescued["jina"]["lost"], 1)
         self.assertEqual(rescued["context"]["gained"], 1)
 
-    @unittest.skipUnless(
-        os.getenv("LOGSEQ_TEST_MODELS"), "requires built worker and offline models"
-    )
-    def test_production_split_and_bound_replay(self):
+    def measured_inputs(self):
         intent = {"query": "Guide", "metadata": {}}
         label = {"gold": ["d0000:2", "d0000:3"], "scene": "cross_block", "split": "dev"}
         cases = [(intent, label)]
@@ -187,7 +223,45 @@ class ChunkingTest(unittest.TestCase):
         )
         directory = self.root / "run"
         directory.mkdir()
-        inputs = (args, directory, self.sources, cases, snapshot)
+        return args, directory, self.sources, cases, snapshot
+
+    @unittest.skipUnless(
+        os.getenv("LOGSEQ_TEST_MODELS"), "requires built worker and offline models"
+    )
+    def test_tree_stored_layout_and_replay(self):
+        inputs = (*self.measured_inputs(), "tree")
+        args, directory = inputs[:2]
+        measured = chunk_run(*inputs)
+        _, _, mapping = measured
+        self.assertTrue(
+            mapping[1]["children"].keys().isdisjoint(mapping[2]["children"])
+        )
+        self.assertEqual(mapping[1]["contexts"].keys(), mapping[2]["contexts"].keys())
+        # The indented Markdown heading belongs to the same Logseq root.
+        self.assertEqual(mapping[1]["contexts"].keys(), mapping[4]["contexts"].keys())
+        self.assertTrue(
+            mapping[1]["contexts"].keys().isdisjoint(mapping[5]["contexts"])
+        )
+        self.assertGreater(len(mapping[5]["contexts"]), 1)
+        self.assertEqual(coverage(mapping[5], mapping[5]["children"]), "full")
+        layout = read(directory / "layout.jsonl")
+        self.assertEqual([r["overlap_prefix_len"] for r in layout[:5]], [0] * 5)
+        self.assertEqual(max(r["overlap_prefix_len"] for r in layout), 64)
+        self.assertEqual(layout[1]["heading_path"], "A / # Guide")
+        self.assertEqual(layout[1]["metadata"]["parent_lines"], [1])
+        args.command = "replay"
+        self.assertEqual(chunk_run(*inputs), measured)
+        layout[1]["metadata"]["line"] = 999
+        with self.assertRaisesRegex(ValueError, "Outline node mismatch"):
+            index_layout(read(directory / "documents.jsonl"), layout, tree=True)
+
+    @unittest.skipUnless(
+        os.getenv("LOGSEQ_TEST_MODELS"), "requires built worker and offline models"
+    )
+    def test_production_split_and_bound_replay(self):
+        inputs = self.measured_inputs()
+        args, directory = inputs[:2]
+        intent = inputs[3][0][0]
         measured = chunk_run(*inputs, "recursive")
         summary, _, mapping = measured
         self.assertEqual(summary["evidence"], 2)

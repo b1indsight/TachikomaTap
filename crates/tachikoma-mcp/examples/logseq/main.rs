@@ -69,8 +69,11 @@ fn memory_error(error: tachikoma_rag::MemoryError) -> anyhow::Error {
     }
 }
 
-async fn ingest(memory: &Memory, save: Save, recursive: bool) -> Result<Vec<String>> {
-    ensure!(save.spans.is_empty() == recursive, "Unexpected span policy");
+async fn ingest(memory: &Memory, save: Save, arm: &str) -> Result<Vec<String>> {
+    ensure!(
+        save.spans.is_empty() == matches!(arm, "recursive" | "recursive-matched"),
+        "Unexpected span policy"
+    );
     let source = save.source_id.clone();
     let spans = save.spans.len();
     let job = memory.save(save).await.map_err(memory_error)?;
@@ -80,7 +83,7 @@ async fn ingest(memory: &Memory, save: Save, recursive: bool) -> Result<Vec<Stri
             "queued" | "running" => sleep(Duration::from_millis(10)).await,
             "succeeded" => {
                 let ids = receipt.passage_ids;
-                ensure!(!ids.is_empty() && (recursive || ids.len() == spans));
+                ensure!(!ids.is_empty() && (!matches!(arm, "" | "spans") || ids.len() == spans));
                 ensure!(receipt.embedding_count as usize == ids.len());
                 ensure!(
                     ids.iter()
@@ -103,7 +106,8 @@ async fn export_layout(database: &str, mut receipts: BTreeSet<String>) -> Result
         .query(
             "SELECT source_id || ':' || position, row_to_json(layout)::text FROM (
             SELECT source_id, position, revision, parent_id, parent_order, heading_path,
-                   start_byte, end_byte, overlap_prefix_len, content, joiner, suffix
+                   start_byte, end_byte, overlap_prefix_len, content, joiner, suffix,
+                   passages.metadata AS metadata, parent_title
             FROM shakespeare_demo.documents JOIN shakespeare_demo.passages USING(document_id)
             WHERE namespace='logseq' AND embedding IS NOT NULL
         ) layout ORDER BY source_id, position",
@@ -181,12 +185,11 @@ async fn main() -> Result<()> {
     let store = PgStore::connect(&cluster.database()).await?;
     let arm = std::env::var("LOGSEQ_CHUNKING").unwrap_or_default();
     let evidence = !arm.is_empty();
-    let recursive = match arm.as_str() {
-        "" | "spans" => false,
-        "recursive-matched" | "recursive" => true,
+    let chunking = match arm.as_str() {
+        "" | "spans" | "recursive-matched" | "recursive" => Chunking::default(),
+        "tree" => Chunking::default().with_outline_spans(),
         _ => anyhow::bail!("Unknown chunking policy"),
     };
-    let chunking = Chunking::default();
     let (mut memory, writer) = Memory::with_chunking(
         Arc::new(Blackboard::default()),
         Arc::new(store),
@@ -202,7 +205,7 @@ async fn main() -> Result<()> {
     for line in fs::read_to_string("documents.jsonl")?.lines() {
         let ids = timeout(
             Duration::from_secs(300),
-            ingest(&memory, serde_json::from_str(line)?, recursive),
+            ingest(&memory, serde_json::from_str(line)?, &arm),
         )
         .await??;
         if evidence {

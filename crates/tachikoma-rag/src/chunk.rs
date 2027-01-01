@@ -73,11 +73,13 @@ impl Budget {
 /// Only offsets and one shared heading per section are needed during preflight.
 struct Child {
     joiner_start: usize,
+    node: Option<usize>,
     start: usize,
     end: usize,
     suffix_end: usize,
     overlap: usize,
     parent_order: usize,
+    parent_heading: Rc<str>,
     heading: Rc<str>,
 }
 
@@ -87,6 +89,9 @@ pub struct Chunking {
     parent: usize,
     child: usize,
     overlap: usize,
+    #[cfg(feature = "retrieval-eval")]
+    #[serde(skip)]
+    outline: bool,
 }
 
 impl Default for Chunking {
@@ -95,6 +100,8 @@ impl Default for Chunking {
             parent: 4096,
             child: 768,
             overlap: 64,
+            #[cfg(feature = "retrieval-eval")]
+            outline: false,
         }
     }
 }
@@ -110,11 +117,30 @@ impl Chunking {
             parent,
             child,
             overlap,
+            #[cfg(feature = "retrieval-eval")]
+            outline: false,
         })
     }
 
+    /// Opt in only for evaluation saves with one span per outline node.
+    /// Adjacent nodes sharing a branch_line share a parent, never a vector.
+    #[cfg(feature = "retrieval-eval")]
+    pub fn with_outline_spans(mut self) -> Self {
+        self.outline = true;
+        self
+    }
+
+    pub(super) fn automatic(self, request: &Save) -> bool {
+        #[cfg(feature = "retrieval-eval")]
+        if self.outline {
+            return true;
+        }
+        request.spans.is_empty()
+    }
+
     pub(super) fn split(self, request: &Save, budget: &mut Budget) -> Result<Vec<Passage>> {
-        Ok(materialize(&request.content, self.layout(request, budget)?))
+        let children = self.layout(request, budget)?;
+        Ok(materialize(request, children))
     }
 
     pub(super) fn preflight(self, request: &Save, budget: &mut Budget) -> Result<()> {
@@ -123,12 +149,33 @@ impl Chunking {
 
     fn layout(self, request: &Save, budget: &mut Budget) -> Result<Vec<Child>> {
         ensure!(!request.content.trim().is_empty(), "Empty document");
-        let mut children = Vec::new();
-        let mut parent_order = 0;
-        sections(request, |mut offset, mut rest, heading| {
+        let mut children: Vec<Child> = Vec::new();
+        let mut split_section = |mut offset: usize,
+                                 mut rest: &str,
+                                 heading: Rc<str>,
+                                 node: Option<usize>,
+                                 continued: bool| {
+            // The first node supplies the shared context heading. Each
+            // descendant still gets its own path for BM25 and embedding.
+            let parent_heading = if continued {
+                children
+                    .last()
+                    .expect("previous outline node")
+                    .parent_heading
+                    .clone()
+            } else {
+                heading.clone()
+            };
+            let metadata_bytes = match node {
+                Some(i) => serde_json::to_vec(&request.spans[i].metadata)?.len(),
+                None => 0,
+            };
             while !rest.is_empty() {
                 let (parent, tail) = rest.split_at(boundary(rest, self.parent, 0));
                 let first = children.len();
+                let parent_order = children
+                    .last()
+                    .map_or(0, |last| last.parent_order + usize::from(!continued));
                 let mut cursor = 0;
                 let mut previous = 0;
                 while cursor < parent.len() {
@@ -141,14 +188,24 @@ impl Chunking {
                     // Whitespace alone carries no evidence, even if an overlap
                     // or the heading would otherwise make it searchable.
                     if !parent[cursor..end].trim().is_empty() {
-                        budget.charge(&heading, &heading, end - start)?;
+                        budget.charge(&heading, &parent_heading, end - start)?;
+                        budget.remaining = budget
+                            .remaining
+                            .checked_sub(metadata_bytes)
+                            .ok_or_else(|| anyhow::anyhow!("Passage allocation budget exceeded"))?;
                         children.push(Child {
-                            joiner_start: offset + previous.min(start),
+                            joiner_start: if continued && first == children.len() {
+                                offset - 1
+                            } else {
+                                offset + previous.min(start)
+                            },
+                            node,
                             start: offset + start,
                             end: offset + end,
                             suffix_end: offset + end,
                             overlap,
                             parent_order,
+                            parent_heading: parent_heading.clone(),
                             heading: heading.clone(),
                         });
                         previous = end;
@@ -159,12 +216,19 @@ impl Chunking {
                 // contribute neither searchable children nor context.
                 if let Some(last) = children[first..].last_mut() {
                     last.suffix_end = offset + parent.len();
-                    parent_order += 1;
                 }
                 offset += parent.len();
                 rest = tail;
             }
             Ok(())
+        };
+        #[cfg(feature = "retrieval-eval")]
+        if self.outline {
+            outline_sections(request, self.parent, split_section)?;
+            return Ok(children);
+        }
+        sections(request, |offset, body, heading| {
+            split_section(offset, body, heading, None, false)
         })?;
         Ok(children)
     }
@@ -194,14 +258,15 @@ impl Chunking {
 
 /// Keep gaps outside searchable text. Overlapping slices already contain
 /// the repeated prefix, so they never need a separator.
-fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
+fn materialize(request: &Save, children: Vec<Child>) -> Vec<Passage> {
+    let content = &request.content;
     let mut passages = Vec::with_capacity(children.len());
     for child in children {
         let text = &content[child.start..child.end];
         passages.push(Passage {
             original: None,
             parent_order: child.parent_order,
-            parent_title: child.heading.to_string(),
+            parent_title: child.parent_heading.to_string(),
             joiner: content[child.joiner_start..child.start].into(),
             suffix: content[child.end..child.suffix_end].into(),
             start_byte: child.start,
@@ -210,11 +275,60 @@ fn materialize(content: &str, children: Vec<Child>) -> Vec<Passage> {
             heading_path: child.heading.to_string(),
             overlap_prefix_len: child.overlap,
             tokens: passage_tokens(&child.heading, text),
-            metadata: Default::default(),
+            metadata: child
+                .node
+                .map(|i| request.spans[i].metadata.clone())
+                .unwrap_or_default(),
             vector: None,
         });
     }
     passages
+}
+
+/// Input ends are UTF-8 offsets. Each node starts a fresh overlap window.
+/// A node that exceeds the parent budget must be a branch of its own.
+#[cfg(feature = "retrieval-eval")]
+fn outline_sections(
+    request: &Save,
+    limit: usize,
+    mut visit: impl FnMut(usize, &str, Rc<str>, Option<usize>, bool) -> Result<()>,
+) -> Result<()> {
+    let mut start = 0;
+    let mut branch = None;
+    let mut length = 0;
+    for (i, span) in request.spans.iter().enumerate() {
+        let text = request
+            .content
+            .get(start..span.end)
+            .ok_or_else(|| anyhow::anyhow!("Invalid outline boundary"))?;
+        ensure!(
+            !text.trim().is_empty() && span.overlap_prefix_len == 0,
+            "Invalid outline node"
+        );
+        ensure!(
+            span.end == request.content.len() || request.content.as_bytes()[span.end] == b'\n',
+            "Missing node separator"
+        );
+        let line = span
+            .metadata
+            .get("branch_line")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("Missing branch line"))?;
+        let continued = branch == Some(line);
+        if continued {
+            length += 1 + text.chars().count();
+            ensure!(length <= limit, "Oversized outline branch");
+        } else {
+            branch = Some(line);
+            length = text.chars().count();
+        }
+        let heading = span.heading_path.as_deref().unwrap_or(&request.title);
+        ensure!(!heading.trim().is_empty(), "Missing outline heading");
+        visit(start, text, Rc::from(heading), Some(i), continued)?;
+        start = span.end + 1;
+    }
+    ensure!(start == request.content.len() + 1, "Incomplete outline");
+    Ok(())
 }
 
 /// Visit sections one at a time, so even a deep repeated path is checked
@@ -309,4 +423,53 @@ fn boundary(text: &str, budget: usize, level: usize) -> usize {
     };
     cut.filter(|&i| level == 3 || !prefix[..i].trim().is_empty())
         .unwrap_or_else(|| boundary(text, budget, level + 1))
+}
+
+#[cfg(all(test, feature = "retrieval-eval"))]
+#[test]
+fn outline_overlap_is_local_and_context_preserves_node_separators() -> Result<()> {
+    let mut request: Save = serde_json::from_value(serde_json::json!({
+        "namespace": "manual", "source_id": "guide", "agent_id": "reader",
+        "title": "Notes", "content": "根\n甲乙丙丁戊己\n尾",
+        "spans": [
+            {"end": 3, "metadata": {"branch_line": 1}},
+            {"end": 22, "heading_path": "Notes / 根", "metadata": {"branch_line": 1, "line": 2}},
+            {"end": 26, "metadata": {"branch_line": 3}}
+        ]
+    }))?;
+    let config = Chunking::new(8, 4, 1)?;
+    assert!(!config.automatic(&request));
+    let tree = config.with_outline_spans();
+    let children = tree.split(&request, &mut Budget::new(&request)?)?;
+    let layout: Vec<_> = children
+        .iter()
+        .map(|child| {
+            (
+                child.parent_order,
+                child.joiner.as_str(),
+                child.content.as_str(),
+                child.overlap_prefix_len,
+            )
+        })
+        .collect();
+    assert_eq!(
+        layout,
+        [
+            (0, "", "根", 0),
+            (0, "\n", "甲乙丙丁", 0),
+            (0, "", "丁戊己", 1),
+            (1, "", "尾", 0)
+        ]
+    );
+    assert_eq!(children[2].metadata["line"], 2);
+    assert_eq!(children[2].heading_path, "Notes / 根");
+    assert_eq!(children[2].parent_title, "Notes");
+    request.spans[2]
+        .metadata
+        .insert("branch_line".into(), 1.into());
+    assert!(
+        tree.preflight(&request, &mut Budget::new(&request)?)
+            .is_err()
+    );
+    Ok(())
 }
