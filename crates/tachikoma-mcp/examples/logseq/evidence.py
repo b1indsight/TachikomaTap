@@ -9,7 +9,13 @@ from itertools import groupby
 from typing import NamedTuple
 
 from corpus import DEFAULTS
-from score import validate_trace, verify_sequence
+from score import (
+    aggregate,
+    passage_order,
+    retrieval_metrics,
+    validate_trace,
+    verify_sequence,
+)
 
 STAGES = ("bm25", "vector", "union", "rrf", "jina", "context")
 
@@ -164,15 +170,11 @@ CONTEXT = re.compile(
 )
 
 
-def stages(result, intent, kinds, children):
+def stages(result, intent, kinds, children, minimum=None):
     """Recover both ordered routes and check the actual cutoffs with numeric ties."""
-    checked = validate_trace(result, kinds, intent["metadata"], "control")
+    checked = validate_trace(result, kinds, intent["metadata"], "control", minimum)
     trace = result["trace"]
-    if (
-        result.get("trial") != "control"
-        or checked.get("filter_leak")
-        or trace.keys() != set(result["pool"])
-    ):
+    if result.get("trial") != "control" or checked.get("filter_leak"):
         raise ValueError("Unexpected control trace")
     routes = {}
     fusion = Counter()
@@ -197,26 +199,13 @@ def stages(result, intent, kinds, children):
     if len(routes["vector"]) != min(available, 50) or fusion.keys() != trace.keys():
         raise ValueError("Incomplete candidate union")
 
-    def order(key):
-        source, position = key.rsplit(":", 1)
-        return source, int(position)
-
-    ranked = sorted(fusion, key=lambda key: (-fusion[key], order(key)))[:50]
-    scores = {
-        key: t["rerank_score"]
-        for key, t in trace.items()
-        if t["rerank_score"] is not None
-    }
-    if (
-        scores.keys() != set(ranked)
-        or scores.keys() != set(result["ranked"])
-        or not all(math.isfinite(s) for s in scores.values())
-        or sorted(scores, key=lambda key: (-scores[key], order(key)))[:5]
-        != result["hits"]
-        or result["input_bytes"]
-        != len(intent["query"].encode())
-        + sum(children[k].end - children[k].start for k in ranked)
-    ):
+    ranked = sorted(fusion, key=lambda key: (-fusion[key], passage_order(key)))[:50]
+    expected_bytes = 0
+    if ranked:
+        expected_bytes = len(intent["query"].encode()) + sum(
+            children[k].end - children[k].start for k in ranked
+        )
+    if set(ranked) != set(result["ranked"]) or result["input_bytes"] != expected_bytes:
         raise ValueError("Invalid fusion or rerank cutoff")
     return dict(**routes, union=result["pool"], rrf=ranked, jina=result["hits"])
 
@@ -286,7 +275,9 @@ def summarize(facts):
     return totals
 
 
-def coverage_report(arm, docs, coordinates, setup, layout, inputs, results, selection):
+def coverage_report(
+    arm, docs, coordinates, setup, layout, inputs, results, selection, minimum=None
+):
     """Resolve the answer key only after checking run and corpus identity."""
     if (
         setup["chunking"] != arm
@@ -302,8 +293,9 @@ def coverage_report(arm, docs, coordinates, setup, layout, inputs, results, sele
     mapping = map_blocks(coordinates, children, parents)
     blocks = {b["id"]: b for b in mapping if "id" in b}
     rows = []
+    questions = []
     for (intent, label), result in zip(inputs, results, strict=True):
-        selected = stages(result, intent, kinds, children)
+        selected = stages(result, intent, kinds, children, minimum)
         selected["context"] = context_parents(result, owners, parents, bodies)
         facts = {
             gold: {
@@ -312,6 +304,13 @@ def coverage_report(arm, docs, coordinates, setup, layout, inputs, results, sele
             }
             for gold in label["gold"]
         }
+        matched = sum(f["jina"] == "full" for f in facts.values())
+        questions.append(
+            dict(
+                ms=result["ms"],
+                **retrieval_metrics(result["hits"], matched, len(facts)),
+            )
+        )
         rows.append(
             {"ordinal": result["ordinal"], "selected": selected, "facts": facts}
         )
@@ -329,6 +328,7 @@ def coverage_report(arm, docs, coordinates, setup, layout, inputs, results, sele
             "children": len(children),
             "skipped": Counter(b["skip"] for b in coordinates if "skip" in b),
             "questions": len(inputs),
+            "retrieval": aggregate(questions),
             "positives": sum(bool(row["facts"]) for row in rows),
             "evidence": len(facts),
             "stages": summarize(facts),

@@ -26,6 +26,140 @@ with no evidence. The [behavior tests](../../crates/tachikoma-mcp/examples/logse
 need neither weights nor PostgreSQL. The fixture tests plumbing with a tiny pool.
 Keep its metrics separate from local-graph results.
 
+## Withhold weak evidence
+
+By default, `memory_query` returns ranked search results even for weak
+matches. To require a minimum score, use long-term hybrid text retrieval
+with models enabled and send a finite `min_rerank_score`. Omit the field
+to disable the cutoff. Explicit JSON `null` fails argument validation.
+You can copy a `trace` rerank score back as an inclusive cutoff without
+rounding it. Other routes reject the option with `INVALID_QUERY_ROUTING`.
+For the pinned offline model, start with **0.02** when preserving evidence
+is the priority. After saving
+the [weather notes](../../crates/tachikoma-mcp/examples/logseq/fixture/pages/A.md)
+in namespace `demo` with page metadata, try this MCP argument object.
+
+```json
+{
+  "namespace": "demo", "scope": "long_term", "mode": "hybrid",
+  "query": "Quartz7 的保修期到哪天？", "filters": {"metadata": {"kind": "pages"}},
+  "rerank": true, "top_k": 5, "min_rerank_score": 0.02
+}
+```
+
+Check for tool errors first. On a successful opted-in call, branch on
+`evidence_status`. Never feed the diagnostic `trace` to the prompt.
+
+| Status | Meaning and action |
+| --- | --- |
+| `accepted` | One or more children scored at least the minimum. Inspect the cited evidence before answering. Parent text can include adjacent material. |
+| `insufficient` | No child passed, or the filtered search found nothing. Report insufficient evidence in this scope. |
+| `unavailable` | Embedding or reranking degraded. Check `degradation_reasons` and retry or report the failure. |
+
+Both non-accepted outcomes return empty `blocks`, `formatted_context` and
+`media_attachments`. Omitting the minimum keeps the original response
+without a status. A client requiring evidence should also withhold context
+if the status is missing. The [MCP test](../../crates/tachikoma-mcp/examples/shakespeare/passage_tests.rs)
+uses controlled scores to check equality, a missing warranty date, an
+unrelated topic, filters and failures. Run
+`cargo test --locked --example shakespeare -- abstain_before replay_trace_score`.
+
+### Synthetic calibration and comparison
+
+#### Checking the 0.02 cutoff
+
+With the smoke-test environment and `demo` snapshot above, freeze the
+[additional cases](../../crates/tachikoma-mcp/examples/logseq/abstention/cases.jsonl)
+once. Run both layouts on each snapshot.
+
+```sh
+"$PYO3_PYTHON" -B "$D/evaluate.py" freeze --abstention --name pairs
+for snapshot in pairs demo; do
+  for arm in spans tree; do
+    "$PYO3_PYTHON" -B "$D/evaluate.py" run --models "$MODELS" \
+      --snapshot "$C/logseq-$snapshot" --split all --trial control \
+      --chunking "$arm" --min-rerank-score 0.02 --name "$snapshot-$arm-002" || exit 1
+  done
+done
+```
+
+Both layouts retained every labeled child on all 21 answerable questions
+(Hit, Recall and Complete@5 all 100%). They withheld context on 8 of 15
+unanswerable questions. All seven questions about missing attributes of
+known topics still returned results. For example, a matching product
+name alone cannot establish a warranty date. Check the cited text.
+
+We chose 0.02 after examining all 36 synthetic cases, including the
+holdout. These results describe the same sample. Validate on fresh data
+before relying on the cutoff for another corpus.
+
+#### Original 0.335 calibration and comparison
+
+Reuse the `pairs` and `demo` snapshots above. The additional fixture
+has 12 development and 16 held-out questions with disjoint evidence
+sources. Each split has equal numbers of positives and negatives. Half
+the negatives ask for a missing attribute of a known topic. Keep the
+existing eight questions separate as a regression check.
+
+```sh
+compare_abstention() {
+  snapshot=$1
+  split=$2
+  arm=$3
+  shift 3
+  for variant in off on; do
+    name="$snapshot-$split-$arm-$variant"
+    if [ "$variant" = on ]; then set -- "$@" --min-rerank-score 0.335; fi
+    "$PYO3_PYTHON" -B "$D/evaluate.py" run --models "$MODELS" \
+      --snapshot "$C/logseq-$snapshot" --split "$split" --trial control \
+      --name "$name" "$@" || return 1
+    "$PYO3_PYTHON" -B "$D/evaluate.py" replay --results "$C/logseq-$name" \
+      --snapshot "$C/logseq-$snapshot" --split "$split" --trial control \
+      --name "$name-replay" "$@" || return 1
+  done
+}
+compare_abstention pairs dev spans --chunking spans
+compare_abstention pairs dev tree --chunking tree
+compare_abstention pairs holdout default
+compare_abstention pairs holdout tree --chunking tree
+compare_abstention demo all default
+compare_abstention demo all tree --chunking tree
+```
+
+The pinned offline Jina model returns listwise cosine similarities.
+Rank fusion only measures positions. Neither score is a probability that
+the question can be answered. On development spans and tree, the lowest
+score needed to retain every labeled child was 0.33564. We froze 0.335,
+the highest thousandth preserving all three development metrics without
+new false refusals, before running the other sets. One missing duration
+scored 0.469. Even this small set has overlapping scores.
+
+Each cell shows cutoff off → on. False positives count negatives returning
+any child. False refusals count positives returning none. Hit, Recall and
+Complete at five are percentages over all positives, including refusals.
+For tree, count only full coverage of an original occurrence by returned
+children. Read `overall.all` for default spans and `retrieval` for chunking.
+
+| Sample | Layout | False positives | False refusals | Hit / Recall / Complete @5 (%) | Warm p50 / p95 (ms) |
+| --- | --- | --- | --- | --- | --- |
+| Dev (12) | spans | 6/6 → 1/6 | 0/6 → 0/6 | 100 / 100 / 100 → 100 / 100 / 100 | 91.07 / 93.14 → 90.74 / 92.29 |
+| Dev (12) | tree | 6/6 → 1/6 | 0/6 → 0/6 | 100 / 100 / 100 → 100 / 100 / 100 | 90.60 / 91.39 → 90.42 / 91.29 |
+| Holdout (16) | default | 8/8 → 2/8 | 0/8 → 0/8 | 100 / 100 / 100 → 75 / 75 / 75 | 90.71 / 91.50 → 90.46 / 92.42 |
+| Holdout (16) | tree | 8/8 → 2/8 | 0/8 → 0/8 | 100 / 100 / 100 → 75 / 75 / 75 | 90.83 / 92.60 → 90.39 / 91.57 |
+| Smoke (8) | default | 1/1 → 0/1 | 0/7 → 1/7 | 100 / 100 / 100 → 71.43 / 50 / 28.57 | 84.35 / 85.18 → 84.71 / 85.23 |
+| Smoke (8) | tree | 1/1 → 0/1 | 0/7 → 1/7 | 100 / 100 / 100 → 71.43 / 50 / 28.57 | 85.04 / 86.39 → 84.11 / 84.94 |
+
+Both layouts rejected all four unrelated holdout negatives but admitted
+two of four missing attributes. Two multi-fact positives retained only
+a heading. Expanded tree parents contained the facts, yet the selected
+children missed them. On the smoke set, the paraphrased pressure question
+was refused and an update retained only the outdated time. Every measured
+query used one embedding and one rerank call. Timings include context
+assembly and exclude setup and MCP transport. These small samples cannot
+establish a latency improvement or a safe global floor. Recalibrate on
+representative development data when changing model, clipping, candidate
+pool or corpus. The historical private graph was not rerun.
+
 ## Private inventory and repeat runs
 
 Use only an authorized local graph outside synced output directories. Supply
@@ -154,8 +288,8 @@ context receive no credit. Equivalent unlabelled evidence can be missed.
 * `latest` measures a current or latest hit. `expired` and `earlier` flag any
   old result at five for explicit updates and latest mentions respectively.
   Both can coexist with a hit. `filter_leak` checks any wrong-scope candidate
-  on filtered queries. `false_positive` is any result on negatives. A top-k
-  ranker has no explicit abstention threshold here.
+  on filtered queries. `false_positive` is any result on negatives.
+  `false_refusal` is an empty result on positives.
 * `p50_ms` and `p95_ms` use nearest ranks of serial memory calls after one
   warm-up. They include context assembly and exclude setup, indexing, RPC,
   serialization and scoring. Small groups have noisy tails. `embed` and
@@ -182,8 +316,11 @@ done
 ```
 
 The [trial definitions](../architecture/logseq-evaluation.md#offline-hybrid-comparisons)
-keep the final listwise budget at 50. Expect one query embedding and one
-reranker call per question. Check `setup.json` for indexing and warm-up calls.
+keep the final listwise budget at 50. Expect one query embedding per
+question. A populated pool uses one reranker call, even if every score
+falls below the minimum. A filter with no searchable children skips
+reranking and records zero input bytes. Check `setup.json` for indexing
+and warm-up calls.
 In each group, `pool` totals the deduplicated unions and `ranked` totals the
 passages sent to the reranker. `input_bytes` sums raw query and candidate
 UTF-8 bytes at that API, excluding formatting and tokenization. The three
@@ -284,7 +421,7 @@ question lost its only hit, lowering that group's recall from 3/4 to 2/4.
 The other 18 positives tied. Both runs recovered both latest mentions,
 also returning earlier evidence once. There were no explicit updates.
 All ten filtered cases respected scope and all three negatives returned
-results. The benchmark has no abstention step and cannot measure expired
+results. This baseline ran without abstention and cannot measure expired
 evidence here. The small groups and automatic labels limit generalization.
 
 | Trial | Misses | Union total | Rerank bytes | p50 / p95 ms |

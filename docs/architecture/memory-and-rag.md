@@ -593,8 +593,21 @@ boundary. The [runtime](local-models-and-mcp.md#b-text-only-jina-reranking)
 can shorten the excerpts further to fit the formatted token budget.
 Only the model sees excerpts.
 Original passages and trace IDs stay aligned with the returned scores.
-Model errors or invalid scores preserve the previous ranking and report
+By default, model errors or invalid scores preserve the previous ranking and report
 `reranker_unavailable`. The synchronous evaluation fixture keeps full inputs.
+
+`Memory::query_with_evidence` takes the same `tachikoma_core::QueryRequest`
+from MCP and offline evaluation. It wraps the existing `Query` and an
+optional `min_rerank_score`. A supplied minimum must be finite and applies
+only to long-term hybrid text with reranking. RAG applies
+it to successful rerank scores after both filtered routes and before
+the global cutoff, parent expansion and MCP attachment projection.
+The response retains the candidate trace. The accompanying
+`EvidenceStatus` is `Accepted` for surviving blocks and `Insufficient`
+for no survivors, including an empty pool. Any inference degradation
+takes precedence and returns `Unavailable` with empty evidence. Errors
+propagate normally. `None` returns no decision and powers the existing
+`Memory::query` contract. See [calibration and trade-offs](../feature-walkthroughs/logseq.md#withhold-weak-evidence).
 
 RAG checks every candidate's internal save revision before merging lexical
 and vector evidence. Conflicting revisions of one document, or a selected

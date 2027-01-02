@@ -255,6 +255,102 @@ class ScoreTest(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 report(sources, inputs, rows, selection="frozen-dev")
 
+    def test_replay_requires_exact_evidence_prefix(self):
+        # A truncated result file can look like abstention. Rebuild the
+        # expected prefix including equal scores and numeric position ties.
+        ids = ["s:2", "s:10", "s:3"]
+        kinds = dict.fromkeys(ids, "pages")
+        trace = {
+            key: {"rerank_score": value}
+            for key, value in zip(ids, (0.4, 0.4, 0.39), strict=True)
+        }
+        result = {
+            "pool": ids,
+            "ranked": ids,
+            "hits": ids[:2],
+            "trace": trace,
+            "evidence_status": "accepted",
+            "ms": 2,
+            "embed": 1,
+            "rerank": 1,
+        }
+        label = {"gold": ids[:2], "scene": "cross_block"}
+        row = score(label, result, kinds, {}, minimum=0.4)
+        self.assertEqual(row["complete"], 1)
+        empty = dict(result, hits=[], evidence_status="insufficient")
+        row = score(label, empty, kinds, {}, minimum=0.5)
+        self.assertEqual(
+            (row["false_refusal"], row["hit"], row["recall"], row["complete"]),
+            (1, 0, 0, 0),
+        )
+        self.assertEqual(
+            score({"gold": []}, empty, kinds, {}, minimum=0.5)["false_positive"], 0
+        )
+        for invalid in (
+            empty,
+            dict(result, hits=ids),
+            dict(result, hits=ids[:1]),
+            dict(result, hits=ids[1::-1]),
+            dict(result, hits=ids[:1] * 2),
+            dict(result, evidence_status="unavailable"),
+            dict(result, trace={}),
+            dict(result, ranked=ids[:2]),
+            dict(result, trace={**trace, "s:3": {"rerank_score": float("nan")}}),
+        ):
+            with self.assertRaises(ValueError):
+                score(label, invalid, kinds, {}, minimum=0.4)
+        self.assertNotEqual(
+            selection_id("s", "dev", None, 0.0), selection_id("s", "dev", None)
+        )
+
+    def test_empty_filtered_pool_requires_empty_scope_and_no_rerank(self):
+        # A graph with only pages can still be asked a journals-only question.
+        # An empty trace in a populated scope would hide lost dense candidates.
+        sources = [{"kind": "pages", "blocks": [{"id": "s:1"}]}]
+        intent = {"query": "Diary", "metadata": {"kind": "journals"}}
+        label = {"scene": "no_answer", "gold": [], "split": "dev"}
+        row = {
+            "intent": intent,
+            "ordinal": 0,
+            "selection": "dev",
+            "trial": "control",
+            "pool_count": 0,
+            "pool": [],
+            "ranked": [],
+            "hits": [],
+            "trace": {},
+            "evidence_status": "insufficient",
+            "ms": 1,
+            "embed": 1,
+            "rerank": 0,
+            "input_bytes": 0,
+        }
+
+        def replay(candidate):
+            return report(
+                sources,
+                [(intent, label)],
+                [candidate],
+                selection="dev",
+                trial="control",
+                minimum=0.335,
+            )
+
+        self.assertEqual(replay(row)["dev"]["all"]["false_positive"], 0)
+        for invalid in (
+            dict(row, rerank=1),
+            dict(row, input_bytes=200),
+            dict(row, embed=0),
+            dict(row, evidence_status="accepted"),
+            dict(row, hits=["s:1"]),
+            dict(row, ranked=["s:1"]),
+        ):
+            with self.assertRaises(ValueError):
+                replay(invalid)
+        sources[0]["kind"] = "journals"
+        with self.assertRaises(ValueError):
+            replay(row)
+
     def test_expanded_pool_keeps_cutoffs_and_replay_boundaries(self):
         # At depth 100 the union may exceed 100 but only 50 children reach Jina.
         ids = [str(i) for i in range(151)]

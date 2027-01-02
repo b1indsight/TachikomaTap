@@ -21,7 +21,7 @@ existing [memory API](memory-and-rag.md). It has no service endpoint.
   `LocalModels`. The worker receives documents, query intents and an opaque
   digest of the snapshot manifest hash and requested split. No answer keys
   enter the worker.
-  It calls `Memory::query` with hybrid retrieval, reranking and long-term
+  It calls `Memory::query_with_evidence` with hybrid retrieval, reranking and long-term
   scope. It rejects degraded responses and incomplete reranking, reverses
   best-last blocks and records IDs, pools, timing and model calls. For v2 the
   worker records the selection digest, exact input intent, zero-based
@@ -33,6 +33,17 @@ existing [memory API](memory-and-rag.md). It has no service endpoint.
   unique IDs, correct pool sizes and top hits drawn from the reranked set.
   Keep the original results private and immutable. Digests
   detect accidental input changes and do not authenticate an untrusted run.
+
+The optional `--min-rerank-score` binds the cutoff to the selection digest
+and chunking configuration. The worker records the decision and trace.
+Both scoring paths reconstruct the eligible top five from complete finite
+scores, breaking ties by source and numeric position. Only the exact
+prefix with the matching decision passes. A filtered pool may be empty
+only when the frozen inventory has no searchable children in that scope.
+Both replay paths then require one embedding, zero rerank calls and,
+for trials, zero reranker input bytes. Original runs keep their
+full-length checks and bindings. Chunking reports also include per-question
+`retrieval` metrics using full child coverage of each required occurrence.
 
 See the [walkthrough](../feature-walkthroughs/logseq.md) for boundaries and metrics.
 

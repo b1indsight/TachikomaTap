@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -40,11 +41,13 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def freeze(root, synthetic, limit):
+def freeze(root, synthetic, limit, *, abstention=False):
     """Snapshot once. Keep the scoring key separate from retrieval inputs."""
-    sources, docs = inventory(HERE / "fixture" if synthetic else graph())
+    fixture = HERE / ("abstention" if abstention else "fixture")
+    synthetic = synthetic or abstention
+    sources, docs = inventory(fixture if synthetic else graph())
     if synthetic:
-        cases = [(r["intent"], r["label"]) for r in read(HERE / "fixture/cases.jsonl")]
+        cases = [(r["intent"], r["label"]) for r in read(fixture / "cases.jsonl")]
     else:
         cases = select(sources, limit)
     return save_snapshot(root, sources, docs, cases, synthetic, limit)
@@ -101,7 +104,7 @@ def load(root, split, *, version=2):
     return manifest, sources, selected
 
 
-def measure(root, output, inputs, models, selection, trial, arm=None):
+def measure(root, output, inputs, models, selection, trial, arm=None, minimum=None):
     """Use local weights and a fresh cluster. A short alias fits Unix socket paths."""
     for line in MODEL_MANIFEST.read_text().splitlines():
         expected, name = line.split()
@@ -117,6 +120,7 @@ def measure(root, output, inputs, models, selection, trial, arm=None):
         LOGSEQ_SELECTION=selection,
         LOGSEQ_CHUNKING=arm or "",
         LOGSEQ_TRIAL=trial or "",
+        LOGSEQ_MIN_RERANK_SCORE="" if minimum is None else repr(minimum),
         PYTHONPATH=sysconfig.get_path("purelib"),
         PYTHONDONTWRITEBYTECODE="1",
         HF_HUB_OFFLINE="1",
@@ -158,11 +162,13 @@ def private_directory(name):
     return path
 
 
-def selection_id(snapshot, split, trial):
+def selection_id(snapshot, split, trial, minimum=None):
     """Keep the original v2 binding for historical runs without trials."""
     binding = f"{snapshot}:{split}"
     if trial:
         binding += f":{trial}"
+    if minimum is not None:
+        binding += f":min_rerank_score={minimum!r}"
     return hashlib.sha256(binding.encode()).hexdigest()
 
 
@@ -186,6 +192,8 @@ def chunk_run(args, directory, sources, inputs, snapshot, arm):
         "models": digest(MODEL_MANIFEST),
         "version": 1,
     }
+    if args.min_rerank_score is not None:
+        config["min_rerank_score"] = args.min_rerank_score
     selection = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
     if args.command == "run":
         write(directory / "documents.jsonl", docs)
@@ -198,6 +206,7 @@ def chunk_run(args, directory, sources, inputs, snapshot, arm):
             selection,
             args.trial,
             arm,
+            args.min_rerank_score,
         )
         write(directory / "coordinates.jsonl", coordinates)
     files = [
@@ -229,6 +238,7 @@ def chunk_run(args, directory, sources, inputs, snapshot, arm):
         inputs,
         results,
         selection,
+        args.min_rerank_score,
     )
 
 
@@ -255,7 +265,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     freeze_cmd = commands.add_parser("freeze")
-    freeze_cmd.add_argument("--synthetic", action="store_true")
+    datasets = freeze_cmd.add_mutually_exclusive_group()
+    datasets.add_argument("--synthetic", action="store_true")
+    datasets.add_argument(
+        "--abstention",
+        action="store_true",
+        help="Use synthetic evidence and absence pairs",
+    )
     freeze_cmd.add_argument("--limit", type=int, default=12)
     revise_cmd = commands.add_parser("revise")
     revise_cmd.add_argument("--from-v1", type=Path, required=True)
@@ -276,6 +292,7 @@ def main():
             "--split", choices=["dev", "holdout", "all"], default="dev"
         )
         command.add_argument("--trial", choices=TRIAL_DEPTH)
+        command.add_argument("--min-rerank-score", type=float)
         command.add_argument(
             "--chunking", choices=("spans", "recursive-matched", "recursive", "tree")
         )
@@ -291,14 +308,19 @@ def main():
             if args.command == "freeze":
                 if args.limit < 1:
                     raise ValueError("Expected a positive sample limit")
-                summary = freeze(output, args.synthetic, args.limit)
+                summary = freeze(
+                    output, args.synthetic, args.limit, abstention=args.abstention
+                )
             elif args.command == "revise":
                 summary = revise(output, args.from_v1.resolve())
             else:
                 root = args.snapshot.resolve()
                 legacy = args.command == "replay" and args.legacy_v1
-                if legacy and args.trial:
-                    raise ValueError("Trials require v2")
+                minimum = args.min_rerank_score
+                if minimum is not None and not math.isfinite(minimum):
+                    raise ValueError("Expected finite minimum rerank score")
+                if legacy and (args.trial or minimum is not None):
+                    raise ValueError("Trials and evidence cutoffs require v2")
                 manifest, sources, inputs = load(
                     root, args.split, version=1 if legacy else 2
                 )
@@ -313,7 +335,7 @@ def main():
                     summary = compare_chunks(args, output, sources, inputs, snapshot)
                     summary["split"] = args.split
                 else:
-                    selection = selection_id(snapshot, args.split, args.trial)
+                    selection = selection_id(snapshot, args.split, args.trial, minimum)
                     control = None
                     if args.command == "run":
                         results = output
@@ -325,13 +347,14 @@ def main():
                             args.models.resolve(),
                             selection,
                             args.trial,
+                            minimum=minimum,
                         )
                     else:
                         results = args.results
                         if args.control:
                             control = (
                                 read_run(args.control, snapshot, inputs),
-                                selection_id(snapshot, args.split, "control"),
+                                selection_id(snapshot, args.split, "control", minimum),
                             )
                     summary = report(
                         sources,
@@ -340,7 +363,10 @@ def main():
                         control=control,
                         selection=None if legacy else selection,
                         trial=args.trial,
+                        minimum=minimum,
                     )
+                if minimum is not None:
+                    summary["min_rerank_score"] = minimum
                 if args.trial:
                     summary["trial"] = args.trial
                 summary["synthetic"] = manifest["synthetic"]

@@ -170,6 +170,27 @@ pub struct Query {
     pub rerank: bool,
 }
 
+/// Flat request shared by MCP and offline retrieval. Only omission disables
+/// the cutoff. In particular, JSON null can represent a non-finite JS number.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRequest {
+    #[serde(flatten)]
+    pub query: Query,
+    /// Inclusive minimum for long_term hybrid text with rerank enabled.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_minimum",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "f64")]
+    pub min_rerank_score: Option<f64>,
+}
+
+fn deserialize_minimum<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(de).map(Some)
+}
+
 impl Query {
     /// Plain BM25 keeps the demo's raw-score ordering across both tiers.
     pub fn lexical_only(&self) -> bool {

@@ -16,11 +16,11 @@ mod retrieve;
 mod validation;
 #[cfg(feature = "retrieval-eval")]
 pub use retrieve::HybridTrial;
-pub use retrieve::Response;
+pub use retrieve::{EvidenceStatus, Response};
 use std::{collections::HashSet, fmt::Write, sync::Arc};
 use tachikoma_core::{
-    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query, Save, Scope,
-    Search, TextModels, words,
+    BlackboardStore, Block, Deleted, Filters, Job, LongTermStore, MemoryDelete, Query,
+    QueryRequest, Save, Scope, Search, TextModels, words,
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -219,9 +219,41 @@ impl Memory {
     }
 
     /// Validate routing before searching either tier, then put the best hit last.
-    pub async fn query(&self, mut query: Query) -> Result<Response, MemoryError> {
+    pub async fn query(&self, query: Query) -> Result<Response, MemoryError> {
+        let request = QueryRequest {
+            query,
+            min_rerank_score: None,
+        };
+        Ok(self.query_with_evidence(request).await?.0)
+    }
+
+    /// Optionally require a minimum score on reranked long-term hybrid text.
+    /// Only accepted evidence enters context. None keeps ordinary search
+    /// and its degraded fallbacks, without an evidence decision.
+    pub async fn query_with_evidence(
+        &self,
+        request: QueryRequest,
+    ) -> Result<(Response, Option<EvidenceStatus>), MemoryError> {
         use MemoryError::{InvalidRoute, Store};
+        let QueryRequest {
+            mut query,
+            min_rerank_score,
+        } = request;
         validation::query(&query)?;
+        if let Some(minimum) = min_rerank_score {
+            if !minimum.is_finite() {
+                return Err(MemoryError::InvalidInput("min_rerank_score must be finite"));
+            }
+            if query.query_modality != "text"
+                || !matches!(query.scope, Scope::LongTerm)
+                || query.mode != "hybrid"
+                || !query.rerank
+            {
+                return Err(InvalidRoute(
+                    "min_rerank_score requires long_term hybrid text with reranking",
+                ));
+            }
+        }
         let parts = if query.query_modality == "text" {
             if !query.query_attachments.is_empty() || query.enable_query_captioning {
                 return Err(InvalidRoute(
@@ -320,12 +352,13 @@ impl Memory {
                     .push("query_caption_unavailable");
             }
         }
+        let evidence = min_rerank_score.map(|minimum| response.filter_evidence(minimum));
         response.select(&query, notes);
         response.formatted_context =
             format_context(self.store.as_ref(), &query.namespace, &response.blocks)
                 .await
                 .map_err(Store)?;
-        Ok(response)
+        Ok((response, evidence))
     }
 }
 

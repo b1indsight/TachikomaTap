@@ -21,13 +21,48 @@ TOTALS = {
 }
 
 
-def validate_trace(result, kinds, metadata, trial):
+def passage_order(key):
+    """Match RAG's source and numeric passage position tie break."""
+    source, position = key.rsplit(":", 1)
+    return source, int(position)
+
+
+def validate_rerank(result, minimum):
+    """Explain every short list from a complete, finite set of rerank scores."""
+    trace = result["trace"]
+    scores = {
+        key: t["rerank_score"]
+        for key, t in trace.items()
+        if t["rerank_score"] is not None
+    }
+    if (
+        trace.keys() != set(result["pool"])
+        or scores.keys() != set(result["ranked"])
+        or any(
+            type(s) not in (int, float) or not math.isfinite(s) for s in scores.values()
+        )
+    ):
+        raise ValueError("Invalid rerank scores")
+    ordered = sorted(scores, key=lambda key: (-scores[key], passage_order(key)))
+    if minimum is not None:
+        ordered = [key for key in ordered if scores[key] >= minimum]
+        status = "accepted" if ordered else "insufficient"
+        if result.get("evidence_status") != status:
+            raise ValueError("Inconsistent evidence status")
+    if result["hits"] != ordered[:5]:
+        raise ValueError("Invalid rerank cutoff")
+
+
+def validate_trace(result, kinds, metadata, trial, minimum=None):
     """Validate child IDs, stage containment and model costs before scoring."""
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
     if (
-        not 1 <= len(pool) <= 2 * TRIAL_DEPTH.get(trial, 50)
+        len(pool) > 2 * TRIAL_DEPTH.get(trial, 50)
         or len(ranked) != min(50, len(pool))
-        or len(hits) != min(5, len(ranked))
+        or (
+            minimum is None
+            and (len(hits) != min(5, len(ranked)) or "evidence_status" in result)
+        )
         or any(
             not isinstance(ids, list) or len(set(ids)) != len(ids)
             for ids in (pool, ranked, hits)
@@ -37,16 +72,21 @@ def validate_trace(result, kinds, metadata, trial):
         or result["ms"] < 0
     ):
         raise ValueError("Invalid retrieval trace")
+    if not pool:
+        scope = metadata.get("kind")
+        if scope not in ("pages", "journals") or scope in kinds.values():
+            raise ValueError("Unexpected empty candidate pool")
+    if minimum is not None or "trace" in result:
+        validate_rerank(result, minimum)
     row = {key: result[key] for key in ("ms", "embed", "rerank")}
+    if any(
+        type(result[k]) is not int or result[k] != expected
+        for k, expected in (("embed", 1), ("rerank", int(bool(pool))))
+    ):
+        raise ValueError("Invalid model call counts")
     if trial:
-        if (
-            type(result["input_bytes"]) is not int
-            or result["input_bytes"] <= 0
-            or any(
-                type(result[k]) is not int or result[k] != 1
-                for k in ("embed", "rerank")
-            )
-        ):
+        size = result["input_bytes"]
+        if type(size) is not int or (size <= 0 if pool else size != 0):
             raise ValueError("Invalid trial costs")
         row.update(
             pool=len(pool), ranked=len(ranked), input_bytes=result["input_bytes"]
@@ -56,13 +96,25 @@ def validate_trace(result, kinds, metadata, trial):
     return row
 
 
-def score(label, result, kinds, metadata, *, trial=None):
+def retrieval_metrics(hits, matched, required):
+    """Count empty positives as false refusals and ranking misses."""
+    if not required:
+        return {"false_positive": int(bool(hits))}
+    return {
+        "false_refusal": int(not hits),
+        "hit": int(matched > 0),
+        "recall": matched / required,
+        "complete": int(matched == required),
+    }
+
+
+def score(label, result, kinds, metadata, *, trial=None, minimum=None):
     """A hit must be a ranked evidence block. Credit each required fact once."""
     gold = set(label["gold"])
-    row = validate_trace(result, kinds, metadata, trial)
+    row = validate_trace(result, kinds, metadata, trial, minimum)
     pool, ranked, hits = (result[name] for name in ("pool", "ranked", "hits"))
+    row.update(retrieval_metrics(hits, len(gold.intersection(hits)), len(gold)))
     if not gold:
-        row["false_positive"] = int(bool(hits))
         return row
 
     if trial:
@@ -78,11 +130,8 @@ def score(label, result, kinds, metadata, *, trial=None):
     row.update(
         union_recall=len(gold.intersection(pool)) / len(gold),
         candidate_recall=len(gold.intersection(ranked)) / len(gold),
-        hit=int(bool(positions)),
-        recall=len(positions) / len(gold),
         mrr=1 / positions[0] if positions else 0,
         ndcg=sum(1 / math.log2(i + 1) for i in positions) / ideal,
-        complete=int(gold.issubset(hits)),
     )
     if label["scene"] in ("latest_mention", "update"):
         row["latest"] = row["hit"]
@@ -127,7 +176,9 @@ def verify_sequence(inputs, results, selection):
             raise ValueError("Detached or truncated result")
 
 
-def report(sources, inputs, results, *, selection, trial=None, control=None):
+def report(
+    sources, inputs, results, *, selection, trial=None, control=None, minimum=None
+):
     """Keep scope-specific denominators separate and reject incomplete runs."""
     if trial is not None and (trial not in TRIAL_DEPTH or selection is None):
         raise ValueError("Invalid trial")
@@ -137,7 +188,14 @@ def report(sources, inputs, results, *, selection, trial=None, control=None):
             raise ValueError("Expected a candidate trial")
         control, control_selection = control
         # A paired comparison must pass every standalone control replay check.
-        report(sources, inputs, control, trial="control", selection=control_selection)
+        report(
+            sources,
+            inputs,
+            control,
+            trial="control",
+            selection=control_selection,
+            minimum=minimum,
+        )
     kinds = {
         row["id"]: source["kind"]
         for source in sources
@@ -153,9 +211,13 @@ def report(sources, inputs, results, *, selection, trial=None, control=None):
         available = scope_counts[scope] if scope else len(kinds)
         if result.get("trial") != trial:
             raise ValueError("Trial mismatch")
-        if len(result["pool"]) < min(TRIAL_DEPTH.get(trial, 50), available):
-            raise ValueError("Missing dense candidates")
-        row = score(label, result, kinds, intent["metadata"], trial=trial)
+        if len(result["pool"]) < min(TRIAL_DEPTH.get(trial, 50), available) or (
+            not available and result["pool"]
+        ):
+            raise ValueError("Invalid dense candidate count")
+        row = score(
+            label, result, kinds, intent["metadata"], trial=trial, minimum=minimum
+        )
         if control is not None and label["gold"]:
             # Each paired query has the same denominator for both rankings.
             old = len(set(label["gold"]).intersection(control[i]["hits"]))

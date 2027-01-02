@@ -186,6 +186,10 @@ class ChunkingTest(unittest.TestCase):
             {"s:1": Interval("s", 0, 3)},
         )
         self.assertEqual(stages(result, *args)["bm25"], ["s:1"])
+        empty = dict(result, hits=[], evidence_status="insufficient")
+        self.assertEqual(stages(empty, *args, minimum=1.1)["jina"], [])
+        with self.assertRaises(ValueError):
+            stages(empty, *args, minimum=1.0)
         for change in (
             {"lexical_rank": 2},
             {"vector_rank": None},
@@ -211,7 +215,15 @@ class ChunkingTest(unittest.TestCase):
     def measured_inputs(self):
         intent = {"query": "Guide", "metadata": {}}
         label = {"gold": ["d0000:2", "d0000:3"], "scene": "cross_block", "split": "dev"}
-        cases = [(intent, label)]
+        # The journal scope has no children. Its skipped rerank must not
+        # inherit input bytes from the preceding populated page query.
+        cases = [
+            (intent, label),
+            (
+                {"query": "Diary", "metadata": {"kind": "journals"}},
+                {"gold": [], "scene": "no_answer", "split": "dev"},
+            ),
+        ]
         save_snapshot(self.root, self.sources, self.frozen, cases, True, 1)
         snapshot = digest(self.root / "manifest.json")
         args = Namespace(
@@ -219,6 +231,7 @@ class ChunkingTest(unittest.TestCase):
             snapshot=self.root,
             split="dev",
             trial="control",
+            min_rerank_score=None,
             models=Path(os.environ["LOGSEQ_TEST_MODELS"]),
         )
         directory = self.root / "run"
@@ -231,7 +244,14 @@ class ChunkingTest(unittest.TestCase):
     def test_tree_stored_layout_and_replay(self):
         inputs = (*self.measured_inputs(), "tree")
         args, directory = inputs[:2]
+        args.min_rerank_score = 0.335
         measured = chunk_run(*inputs)
+        empty = read(directory / "results.jsonl")[1]
+        self.assertEqual(empty["evidence_status"], "insufficient")
+        self.assertEqual((empty["trace"], empty["context"]), ({}, ""))
+        self.assertEqual(
+            (empty["embed"], empty["rerank"], empty["input_bytes"]), (1, 0, 0)
+        )
         _, _, mapping = measured
         self.assertTrue(
             mapping[1]["children"].keys().isdisjoint(mapping[2]["children"])
@@ -261,7 +281,6 @@ class ChunkingTest(unittest.TestCase):
     def test_production_split_and_bound_replay(self):
         inputs = self.measured_inputs()
         args, directory = inputs[:2]
-        intent = inputs[3][0][0]
         measured = chunk_run(*inputs, "recursive")
         summary, _, mapping = measured
         self.assertEqual(summary["evidence"], 2)
@@ -274,7 +293,7 @@ class ChunkingTest(unittest.TestCase):
         layout = read(directory / "layout.jsonl")
         self.assertIn("A / Guide / Second", {r["heading_path"] for r in layout})
         self.assertEqual(max(r["overlap_prefix_len"] for r in layout), 64)
-        self.assertEqual(read(directory / "intents.jsonl"), [intent])
+        self.assertEqual(read(directory / "intents.jsonl"), [q for q, _ in inputs[3]])
         args.command = "replay"
         self.assertEqual(chunk_run(*inputs, "recursive"), measured)
         with self.assertRaisesRegex(ValueError, "Changed chunking"):
