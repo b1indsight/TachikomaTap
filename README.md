@@ -22,9 +22,10 @@ For a multi-passage save, `memory_query` returns individual matches in
 The strongest match appears last. A passage can carry a `heading_path`
 for both BM25 and embedding, defaulting to the saved title.
 
-For long-term hybrid text with reranking, optionally set
-[`min_rerank_score`](docs/feature-walkthroughs/logseq.md#withhold-weak-evidence)
-to withhold weak passages. Check `evidence_status` before using context.
+For long-term hybrid text with reranking, try
+[`"min_rerank_score": 0.02`](docs/feature-walkthroughs/logseq.md#withhold-weak-evidence)
+to filter weak matches while prioritizing recall on the pinned model.
+When using this cutoff, check `evidence_status` before using context.
 Leaving the cutoff unset preserves ordinary search and degraded fallbacks.
 
 Run the same end-to-end check with `cargo test --example shakespeare`.

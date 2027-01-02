@@ -34,7 +34,8 @@ with models enabled and send a finite `min_rerank_score`. Omit the field
 to disable the cutoff. Explicit JSON `null` fails argument validation.
 You can copy a `trace` rerank score back as an inclusive cutoff without
 rounding it. Other routes reject the option with `INVALID_QUERY_ROUTING`.
-For example, after saving
+For the pinned offline model, start with **0.02** when preserving evidence
+is the priority. After saving
 the [weather notes](../../crates/tachikoma-mcp/examples/logseq/fixture/pages/A.md)
 in namespace `demo` with page metadata, try this MCP argument object.
 
@@ -42,7 +43,7 @@ in namespace `demo` with page metadata, try this MCP argument object.
 {
   "namespace": "demo", "scope": "long_term", "mode": "hybrid",
   "query": "Quartz7 的保修期到哪天？", "filters": {"metadata": {"kind": "pages"}},
-  "rerank": true, "top_k": 5, "min_rerank_score": 0.335
+  "rerank": true, "top_k": 5, "min_rerank_score": 0.02
 }
 ```
 
@@ -65,14 +66,42 @@ unrelated topic, filters and failures. Run
 
 ### Synthetic calibration and comparison
 
-Use the smoke-test environment above. The [additional fixture](../../crates/tachikoma-mcp/examples/logseq/abstention/cases.jsonl)
+#### Checking the 0.02 cutoff
+
+With the smoke-test environment and `demo` snapshot above, freeze the
+[additional cases](../../crates/tachikoma-mcp/examples/logseq/abstention/cases.jsonl)
+once. Run both layouts on each snapshot.
+
+```sh
+"$PYO3_PYTHON" -B "$D/evaluate.py" freeze --abstention --name pairs
+for snapshot in pairs demo; do
+  for arm in spans tree; do
+    "$PYO3_PYTHON" -B "$D/evaluate.py" run --models "$MODELS" \
+      --snapshot "$C/logseq-$snapshot" --split all --trial control \
+      --chunking "$arm" --min-rerank-score 0.02 --name "$snapshot-$arm-002" || exit 1
+  done
+done
+```
+
+Both layouts retained every labeled child on all 21 answerable questions
+(Hit, Recall and Complete@5 all 100%). They withheld context on 8 of 15
+unanswerable questions. All seven questions about missing attributes of
+known topics still returned results. For example, a matching product
+name alone cannot establish a warranty date. Check the cited text.
+
+We chose 0.02 after examining all 36 synthetic cases, including the
+holdout. These results describe the same sample. Validate on fresh data
+before relying on the cutoff for another corpus.
+
+#### Original 0.335 calibration and comparison
+
+Reuse the `pairs` and `demo` snapshots above. The additional fixture
 has 12 development and 16 held-out questions with disjoint evidence
 sources. Each split has equal numbers of positives and negatives. Half
 the negatives ask for a missing attribute of a known topic. Keep the
 existing eight questions separate as a regression check.
 
 ```sh
-"$PYO3_PYTHON" -B "$D/evaluate.py" freeze --abstention --name pairs
 compare_abstention() {
   snapshot=$1
   split=$2
